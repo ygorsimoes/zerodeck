@@ -1,9 +1,13 @@
 /// Parity tests ported from `crates/zerodeck-release` unit tests.
 namespace release
 
+priv fn try_validate_release_json_text(name: str, text: str) -> Result<(str, str), str> {
+    try { .Ok(validate_release_json_text(name, text)?) } catch { e => .Err(ManifestError.message(e)) }
+}
+
 test "parity release parse_accepts_a_valid_manifest" {
     let valid = "{\"schema\":1,\"version\":\"0.1.0\",\"build_id\":\"v0.1.0-abc\"}"
-    match validate_release_json_text("release.json", valid) {
+    match try_validate_release_json_text("release.json", valid) {
         .Ok((version, build_id)) => {
             assert version == "0.1.0"
             assert build_id == "v0.1.0-abc"
@@ -14,7 +18,7 @@ test "parity release parse_accepts_a_valid_manifest" {
 
 test "parity release parse_rejects_unknown_schema" {
     let raw = "{\"schema\":2,\"version\":\"0.1.0\",\"build_id\":\"x\"}"
-    match validate_release_json_text("release.json", raw) {
+    match try_validate_release_json_text("release.json", raw) {
         .Err(err) => assert err.contains("schema 1"),
         .Ok(_) => assert false,
     }
@@ -22,7 +26,7 @@ test "parity release parse_rejects_unknown_schema" {
 
 test "parity release parse_rejects_empty_build_id" {
     let raw = "{\"schema\":1,\"version\":\"0.1.0\",\"build_id\":\"  \"}"
-    match validate_release_json_text("release.json", raw) {
+    match try_validate_release_json_text("release.json", raw) {
         .Err(err) => assert err.contains("empty build_id"),
         .Ok(_) => assert false,
     }

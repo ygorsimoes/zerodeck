@@ -1,0 +1,197 @@
+/// CLI handlers for release tagging, publication, attestation, verification, planning and cut commands.
+namespace release
+
+priv fn run_publish_command(
+    cmd: str,
+    globals: GlobalOpts,
+    token: str,
+    args: [str],
+) needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    gateway_fetch.HostResolver,
+    tls_native.TlsClient,
+    trust_crypto.SodiumHost,
+    std.sys.Random,
+} {
+    if cmd == "tag" {
+        let cfg = make_api_config(globals, token)
+        require_api_token(cfg.clone(), "release creation")
+        let tag: str = require_arg(args, "--tag")
+        let target: str = optional_arg(args, "--target-commitish").unwrap_or("")
+        let channel: str = optional_arg(args, "--channel").unwrap_or("stable")
+        if channel != "stable" && channel != "beta" {
+            usage_and_exit("--channel must be stable or beta")
+        }
+        let name: str = optional_arg(args, "--name").unwrap_or(tag.clone())
+        let body_text: str = match optional_arg(args, "--body") {
+            .Some(path) => read_body_file(path),
+            .None => optional_arg(args, "--body-text").unwrap_or(""),
+        }
+        let draft: bool = !arg_present(args, "--no-draft")
+        let prerelease: bool = channel == "beta" || arg_present(args, "--prerelease")
+        match tag_release(cfg, tag.clone(), target, name, body_text, draft, prerelease) {
+            .Ok(release_obj) => write_stdout("release: id=${release_obj.id} tag=${release_obj.tag_name} draft=${release_obj.draft}"),
+            .Err(err) => fail_and_exit("tag failed: ${err}"),
+        }
+    } else if cmd == "publish" {
+        let cfg = make_api_config(globals, token)
+        let release_id: u64 = parse_u64_flag(args, "--release-id")
+        let tag: str = require_arg(args, "--tag")
+        let dist: str = require_arg(args, "--dist")
+        let publish_flag: bool = arg_present(args, "--publish")
+        let prerelease: bool = arg_present(args, "--prerelease")
+        let from_draft: bool = arg_present(args, "--from-draft")
+        let body_text: Option<str> = match optional_arg(args, "--body") {
+            .Some(path) => .Some(read_body_file(path)),
+            .None => .None,
+        }
+        let confirmed: bool = match std.sys.Env.var("IMMUTABLE_RELEASES_CONFIRMED") {
+            .Some(v) => v == "1",
+            .None => false,
+        }
+        let profile: Option<str> = optional_arg(args, "--profile")
+        let source_sha: Option<str> = optional_arg(args, "--source-sha")
+        let opts = PublishOptions {
+            release_id,
+            tag,
+            dist,
+            publish: publish_flag,
+            prerelease,
+            from_draft,
+            body_text,
+            immutable_confirmed: confirmed,
+            profile,
+            source_sha,
+        }
+        match publish_release(cfg, opts) {
+            .Ok(outcome) => write_stdout("publish: published=${outcome.published} changed=${outcome.changed}"),
+            .Err(err) => fail_and_exit("publish failed: ${err}"),
+        }
+    } else if cmd == "attest" {
+        let output: Option<str> = optional_arg(args, "--output")
+        let opts = AttestOptions {
+            dist: require_arg(args, "--dist"),
+            tag: require_arg(args, "--tag"),
+            version: require_arg(args, "--version"),
+            build_id: require_arg(args, "--build-id"),
+            source_sha: require_arg(args, "--source-sha"),
+            expires: parse_u64_flag(args, "--expires"),
+            sequence: parse_u64_flag(args, "--sequence"),
+            key: require_arg(args, "--key"),
+            output,
+        }
+        match attest_release(opts) {
+            .Ok(outcome) => write_stdout("zerodeck-release: signed ${outcome.descriptor} and ${outcome.signature}"),
+            .Err(err) => fail_and_exit("attest failed: ${err}"),
+        }
+    } else if cmd == "verify" {
+        let cfg = make_api_config(globals, token)
+        require_api_token(cfg.clone(), "release verification")
+        let channel: str = require_arg(args, "--channel")
+        let operation: str = require_arg(args, "--operation")
+        let tag: str = require_arg(args, "--tag")
+        let release_id: u64 = parse_u64_flag(args, "--release-id")
+        match verify_postconditions(cfg, operation.clone(), tag.clone(), release_id, channel, globals.root.clone()) {
+            .Ok(release) => write_stdout("release: ${tag} satisfies ${operation} postconditions (draft=${release.draft}, immutable=${release.immutable})"),
+            .Err(err) => fail_and_exit("verify failed: ${err}"),
+        }
+    } else if cmd == "verify-descriptor" {
+        let descriptor: str = match optional_arg(args, "--descriptor") {
+            .Some(p) => p,
+            .None => require_arg(args, "--input"),
+        }
+        let signature: str = require_arg(args, "--signature")
+        let keys: str = match optional_arg(args, "--keys") {
+            .Some(p) => p,
+            .None => require_arg(args, "--trusted-root"),
+        }
+        let expected_tag: Option<str> = optional_arg(args, "--tag")
+        let now_secs: u64 = match parse_optional_u64_flag(args, "--now") {
+            .Some(n) => n,
+            .None => wall_secs(),
+        }
+        let sequence_floor: Option<u64> = parse_optional_u64_flag(args, "--sequence-floor")
+        match verify_release_descriptor(descriptor, signature, keys, expected_tag, now_secs, sequence_floor) {
+            .Ok(d) => write_stdout("zerodeck-release: verified ${d.tag} descriptor (sequence ${d.sequence}, expires ${d.expires})"),
+            .Err(err) => fail_and_exit("verify-descriptor failed: ${err}"),
+        }
+    } else if cmd == "plan" {
+        let cfg = make_api_config(globals, token)
+        let channel: str = require_arg(args, "--channel")
+        let sha_opt: Option<str> = optional_arg(args, "--sha")
+        let source: str = match sha_opt {
+            .Some(s) => s,
+            .None => {
+                match git_run(globals.root.clone(), ["rev-parse", "origin/main"]) {
+                    .Ok(out) => out.trim().clone(),
+                    .Err(err) => {
+                        fail_and_exit("plan failed: ${err}")
+                        ""
+                    }
+                }
+            }
+        }
+        let version_opt: Option<str> = optional_arg(args, "--version")
+        match compute_plan_remote(cfg, globals.root.clone(), channel, source, version_opt) {
+            .Ok(plan) => {
+                let text: str = write_plan_json(plan)
+                match optional_arg(args, "--output") {
+                    .Some(path) => {
+                        let bytes: [u8] = text
+                        let res: Result<(), std.sys.IoError> = try {
+                            std.sys.Fs.write_durable(path.clone(), bytes, .Stable)?
+                            .Ok(())
+                        } catch {
+                            err => .Err(err),
+                        }
+                        match res {
+                            .Ok(()) => write_stdout("wrote ${path}"),
+                            .Err(err) => fail_and_exit("plan output failed: ${err.kind}"),
+                        }
+                    }
+                    .None => write_stdout(text.trim().clone()),
+                }
+            }
+            .Err(err) => fail_and_exit("plan failed: ${err}"),
+        }
+    } else if cmd == "cut" {
+        let cfg = make_api_config(globals, token)
+        require_api_token(cfg.clone(), "release cut")
+        let channel: str = require_arg(args, "--channel")
+        let operation: str = require_arg(args, "--operation")
+        let sha: Option<str> = optional_arg(args, "--sha")
+        let version: Option<str> = optional_arg(args, "--version")
+        let tag: Option<str> = optional_arg(args, "--tag")
+        let offline: bool = arg_present(args, "--offline")
+        let opts = CutOptions {
+            root: globals.root.clone(),
+            channel,
+            operation,
+            sha,
+            version,
+            tag,
+            offline,
+        }
+        match cut_release(cfg, opts) {
+            .Ok(outcome) => write_stdout(cut_outcome_json(outcome).trim().clone()),
+            .Err(err) => fail_and_exit("cut failed: ${err}"),
+        }
+    } else if cmd == "promote-image-aliases" {
+        let cfg = make_api_config(globals, token)
+        require_api_token(cfg.clone(), "image alias promotion")
+        let tag: str = require_arg(args, "--tag")
+        let digest: str = require_arg(args, "--digest")
+        let image_version: str = require_arg(args, "--image-version")
+        let docker_bin: str = env_first(["ZERODECK_DOCKER_BIN"], "docker")
+        match promote_image_aliases_with(cfg, docker_bin, tag.clone(), digest, image_version) {
+            .Ok(()) => write_stdout("image aliases promoted for ${tag}"),
+            .Err(err) => fail_and_exit("promote-image-aliases failed: ${err}"),
+        }
+    }
+}

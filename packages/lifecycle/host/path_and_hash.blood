@@ -3,15 +3,11 @@ namespace host
 
 /// Saturating unsigned addition (`u64::MAX` on overflow).
 pub fn sat_add(a: u64, b: u64) -> u64 {
-    if a > U64_MAX - b {
-        U64_MAX
-    } else {
-        a + b
-    }
+    primitives.sat_add(a, b)
 }
 
 /// Checked unsigned addition; returns `.None` on overflow.
-pub fn checked_add(a: u64, b: u64) -> Option<u64> {
+priv fn checked_add(a: u64, b: u64) -> Option<u64> {
     if a > U64_MAX - b {
         .None
     } else {
@@ -20,7 +16,7 @@ pub fn checked_add(a: u64, b: u64) -> Option<u64> {
 }
 
 /// Saturating unsigned multiplication (`u64::MAX` on overflow).
-pub fn sat_mul(a: u64, b: u64) -> u64 {
+priv fn sat_mul(a: u64, b: u64) -> u64 {
     if a == 0u64 || b == 0u64 {
         return 0u64
     }
@@ -32,43 +28,28 @@ pub fn sat_mul(a: u64, b: u64) -> u64 {
 }
 
 /// Lowercases one ASCII byte, leaving all other bytes unchanged.
-pub fn ascii_lower_byte(b: u8) -> u8 {
-    if b >= 65u8 && b <= 90u8 {
-        b + 32u8
-    } else {
-        b
-    }
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    std.text.ascii_lower(b)
 }
 
 /// True for ASCII lowercase hexadecimal digits (`0-9`, `a-f`).
-pub fn is_lower_hex_byte(b: u8) -> bool {
-    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+priv fn is_lower_hex_byte(b: u8) -> bool {
+    std.enc.is_lower_hex_byte(b)
 }
 
 /// True for ASCII hexadecimal digits in either case.
-pub fn is_ascii_hex_byte(b: u8) -> bool {
-    is_lower_hex_byte(ascii_lower_byte(b))
+priv fn is_ascii_hex_byte(b: u8) -> bool {
+    std.enc.is_lower_hex_byte(std.text.ascii_lower(b))
 }
 
 priv fn is_ascii_alnum(b: u8) -> bool {
     (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
 }
 
-priv fn is_ascii_digit(b: u8) -> bool {
-    b >= 48u8 && b <= 57u8
-}
 
 /// Validates a 64-character lowercase hex SHA-256 digest.
 pub fn is_valid_sha256(value: str) -> bool {
-    if value.len() != 64u64 {
-        return false
-    }
-    for i in 0u64..64u64 {
-        if !is_lower_hex_byte(value.byte(i)) {
-            return false
-        }
-    }
-    true
+    primitives.is_valid_sha256(value)
 }
 
 /// Validates a 64-character ASCII hex SHA-256 digest (either case).
@@ -104,7 +85,7 @@ pub fn sha256_matches_ci(actual: str, expected: str) -> bool {
 }
 
 /// Lowercases a 64-character hex SHA-256 string.
-pub fn to_lower_sha256(raw: str) -> Option<str> {
+priv fn to_lower_sha256(raw: str) -> Option<str> {
     if !is_valid_sha256_any_case(raw) {
         return .None
     }
@@ -131,7 +112,7 @@ pub fn has_control_char(value: str) -> bool {
 }
 
 /// True when any `'/'`-separated segment is exactly `..`.
-pub fn has_parent_traversal(path: str) -> bool {
+priv fn has_parent_traversal(path: str) -> bool {
     for part in path.split("/") {
         if part == ".." {
             return true
@@ -157,7 +138,7 @@ pub fn is_absolute_normalized(path: str) -> bool {
 }
 
 /// Returns `true` when `name` is a single plain filename/directory component.
-pub fn is_plain_component(name: str) -> bool {
+priv fn is_plain_component(name: str) -> bool {
     if name.is_empty() || name == "." || name == ".." {
         return false
     }
@@ -182,11 +163,7 @@ pub fn str_slice(s: str, start: u64, end: u64) -> str {
     for i in start..hi {
         out.push_byte(s.byte(i))
     }
-    try {
-        out.into_str()?
-    } catch {
-        std.Malformed { .. } => "",
-    }
+    (out.into_str() ?? "")
 }
 
 /// Strips trailing slashes (keeping `"/"` intact) for prefix/overlap comparisons.
@@ -219,7 +196,7 @@ pub fn path_is_within(path: str, root: str) -> bool {
 }
 
 /// True when either path equals or contains the other on a segment boundary.
-pub fn paths_overlap(a: str, b: str) -> bool {
+priv fn paths_overlap(a: str, b: str) -> bool {
     path_is_within(a, b) || path_is_within(b, a)
 }
 
@@ -278,7 +255,7 @@ pub fn path_join(base: str, rel: str) -> str {
 }
 
 /// True when `list` contains an element equal to `needle`.
-pub fn str_vec_contains(list: Vec<str>, needle: str) -> bool {
+priv fn str_vec_contains(list: Vec<str>, needle: str) -> bool {
     for item in list {
         if item == needle {
             return true
@@ -295,6 +272,6 @@ pub fn is_forbidden_host_path_in_root(path: str, canonical_root: str) -> bool {
 
 /// Root-less fallback check delegating to `backup.is_forbidden_path`.
 /// Prefer `is_forbidden_host_path_in_root` whenever `canonical_root` is known.
-pub fn is_forbidden_host_path(path: str) -> bool {
+priv fn is_forbidden_host_path(path: str) -> bool {
     backup.is_forbidden_path(path)
 }

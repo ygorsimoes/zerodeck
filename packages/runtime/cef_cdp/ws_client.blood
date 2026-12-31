@@ -4,7 +4,7 @@ namespace cef_cdp
 // --- Non-blocking RFC 6455 loopback WebSocket client for CDP ---
 
 /// Progress result of one non-blocking `WsCdpClient.step` turn.
-pub enum WsEvalStep {
+priv enum WsEvalStep {
     Pending,
     Done,
     Failed { err: steam.CefError },

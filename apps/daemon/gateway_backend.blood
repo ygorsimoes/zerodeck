@@ -32,10 +32,10 @@ priv fn backend_build_rpc(
     if legacy_call {
         let kwargs = match args_json {
             .Some(raw) => raw,
-            .None => "{}".clone(),
+            .None => "{}",
         }
         let args = "[${std.json.encode(plugin_name)},${std.json.encode(method_name)},${kwargs}]"
-        return ("loader/call_legacy_plugin_method".clone(), args, true)
+        return ("loader/call_legacy_plugin_method", args, true)
     }
     let rest = match args_json {
         .Some(raw) => match (try std.json.Value.parse(raw)) {
@@ -51,7 +51,7 @@ priv fn backend_build_rpc(
                         b.push_str(std.json.encode(items[i].clone()))
                     }
                     b.push_byte(93u8)
-                    try { b.into_str()? } catch { _ => "[]".clone() }
+                    try { b.into_str()? } catch { std.Malformed { .. } => "[]" }
                 } else {
                     "[${std.json.encode(plugin_name.clone())},${std.json.encode(method_name.clone())},${std.json.encode(v)}]"
                 }
@@ -60,7 +60,7 @@ priv fn backend_build_rpc(
         },
         .None => "[${std.json.encode(plugin_name)},${std.json.encode(method_name)}]",
     }
-    ("loader/call_plugin_method".clone(), rest, false)
+    ("loader/call_plugin_method", rest, false)
 }
 
 /// Non-blocking legacy HTTP RPC admission used by `GatewayServer`: admits the request into
@@ -77,8 +77,9 @@ priv fn backend_start_plugin_locked(
     std.sys.Clock,
     std.sys.Net,
     std.sys.Process,
+    std.sys.Poll,
 } {
-    let api_version = backend_plugin_api_version(coord.clone(), plugin_name.clone()) ?? 1i64
+    let api_version = backend_plugin_api_version(coord, plugin_name.clone()) ?? 1i64
     let (route, rpc_args, _legacy_flag) = backend_build_rpc(plugin_name.clone(), method_name.clone(), args_json, legacy, api_version)
     let now_ns = std.sys.Clock.now()
     let call_id = coord.http_call_seq + 1u64
@@ -92,6 +93,12 @@ priv fn backend_start_plugin_locked(
             },
         },
         .Joined | .Queued => .Pending { call_id },
+        .DeferredSettingsAck => .Ready {
+            reply: gateway_http.PluginCallHttpReply {
+                status: 500u16,
+                body: "{\"success\":false,\"result\":\"unexpected deferred settings route\"}",
+            },
+        },
         .InvokePlugin { ipc_id, plugin_name: pname, method_name: mname, args_json: fargs, key: _, legacy: lflag } => {
             let outs = dispatch_invoke_plugin(mut workers, mut coord, now_ns, ipc_id, pname, mname, fargs, lflag)
             queue_deferred_ws(mut coord, outs)
@@ -116,9 +123,10 @@ priv fn backend_call_plugin_locked(
     std.sys.Clock,
     std.sys.Net,
     std.sys.Process,
+    std.sys.Poll,
     std.sys.Stdio,
 } {
-    let api_version = backend_plugin_api_version(coord.clone(), plugin_name.clone()) ?? 1i64
+    let api_version = backend_plugin_api_version(coord, plugin_name.clone()) ?? 1i64
     let (route, rpc_args, _legacy_flag) = backend_build_rpc(plugin_name.clone(), method_name.clone(), args_json, legacy, api_version)
     let now_ns = std.sys.Clock.now()
     let call_id = coord.http_call_seq + 1u64
@@ -140,6 +148,12 @@ priv fn backend_call_plugin_locked(
         .Queued => {
             coord.promote_waiting()
         }
+        .DeferredSettingsAck => {
+            finished = .Some(gateway_http.PluginCallHttpReply {
+                status: 500u16,
+                body: "{\"success\":false,\"result\":\"unexpected deferred settings route\"}",
+            })
+        }
         .InvokePlugin { ipc_id, plugin_name: pname, method_name: mname, args_json: fargs, key: _, legacy: lflag } => {
             let outs = dispatch_invoke_plugin(mut workers, mut coord, now_ns, ipc_id, pname, mname, fargs, lflag)
             queue_deferred_ws(mut coord, outs)
@@ -155,7 +169,7 @@ priv fn backend_call_plugin_locked(
                 finished = .Some(r)
                 break
             }
-            finished = .Some(backend_error_reply("CallTimeoutError".clone(), "plugin call timed out".clone()))
+            finished = .Some(backend_error_reply("CallTimeoutError", "plugin call timed out"))
             break
         }
         let n = workers.len_linear()
@@ -165,7 +179,7 @@ priv fn backend_call_plugin_locked(
             if !replies.is_empty() {
                 let pname = workers.items[i].info.name.clone()
                 for rep in replies {
-                    let outs = coord.complete_ipc(now, pname.clone(), rep)
+                    let outs = coord.complete_ipc(now, pname, rep)
                     queue_deferred_ws(mut coord, outs)
                 }
                 if coord.take_completed_http_rpc(call_id) is .Some(r) {
@@ -205,6 +219,7 @@ pub layer DaemonGatewayBackend(runtime: DaemonRuntime): gateway_http.GatewayBack
     std.sys.Clock,
     std.sys.Net,
     std.sys.Process,
+    std.sys.Poll,
     std.sys.Stdio,
 } {
     fn cef_status() -> Option<str> {
@@ -212,14 +227,14 @@ pub layer DaemonGatewayBackend(runtime: DaemonRuntime): gateway_http.GatewayBack
             return .None
         }
         let now_ns = std.sys.Clock.now()
-        let out = cef_status_json(st.coord.clone(), now_ns)
+        let out = cef_status_json(st.coord, now_ns)
         runtime.put(st)
         out
     }
 
     fn cef_bootstrap(body: str) -> Result<str, (u16, str)> {
         let .Some(st) = runtime.take() else {
-            return .Err((503u16, "CEF supervisor is not running".clone()))
+            return .Err((503u16, "CEF supervisor is not running"))
         }
         let now_ns = std.sys.Clock.now()
         let out = cef_bootstrap_route(mut st.coord, body, now_ns)
@@ -229,7 +244,7 @@ pub layer DaemonGatewayBackend(runtime: DaemonRuntime): gateway_http.GatewayBack
 
     fn cef_reset() -> Result<str, (u16, str)> {
         let .Some(st) = runtime.take() else {
-            return .Err((503u16, "CEF supervisor is not running".clone()))
+            return .Err((503u16, "CEF supervisor is not running"))
         }
         let now_ns = std.sys.Clock.now()
         let out = cef_reset_route(mut st.coord, now_ns)
@@ -254,7 +269,7 @@ pub layer DaemonGatewayBackend(runtime: DaemonRuntime): gateway_http.GatewayBack
             mut st.workers,
             plugin_name.clone(),
             method_name.clone(),
-            args_json.clone(),
+            args_json,
             legacy,
         )
         runtime.put(st)
@@ -280,7 +295,7 @@ pub layer DaemonGatewayBackend(runtime: DaemonRuntime): gateway_http.GatewayBack
             mut st.workers,
             plugin_name.clone(),
             method_name.clone(),
-            args_json.clone(),
+            args_json,
             legacy,
         )
         runtime.put(st)

@@ -1,0 +1,356 @@
+/// Block B2 daemon reactor tests: deadline-driven scheduling, TTL-gated update-status lstat,
+/// async coalescing settings persistence off the reactor, and early /healthz + live /readyz.
+namespace daemon
+
+priv struct LstatCountState {
+    calls: u64,
+}
+
+priv struct LstatCountHandle {
+    inner: std.sync.Shared<std.sync.Mutex<LstatCountState>>,
+}
+
+priv fn LstatCountHandle.new() -> LstatCountHandle {
+    LstatCountHandle {
+        inner: std.sync.Shared.new<std.sync.Mutex<LstatCountState>>(
+            std.sync.Mutex.new<LstatCountState>(LstatCountState { calls: 0u64 }),
+        ),
+    }
+}
+
+priv fn LstatCountHandle.share(h: LstatCountHandle) -> LstatCountHandle {
+    LstatCountHandle { inner: std.sync.Shared.share<std.sync.Mutex<LstatCountState>>(h.inner) }
+}
+
+priv fn LstatCountHandle.release(move h: LstatCountHandle) {
+    let LstatCountHandle { inner } = move h
+    std.sync.Shared.release_with<std.sync.Mutex<LstatCountState>>(
+        move inner,
+        |move m: std.sync.Mutex<LstatCountState>| {
+            let _ = std.sync.Mutex.into_inner<LstatCountState>(move m)
+        },
+    )
+}
+
+priv fn LstatCountHandle.bump(h: LstatCountHandle) {
+    std.sync.Shared.with<std.sync.Mutex<LstatCountState>, ()>(
+        h.inner,
+        |m: std.sync.Mutex<LstatCountState>| {
+            std.sync.Mutex.with<LstatCountState, ()>(m, |mut st: LstatCountState| {
+                st.calls = st.calls + 1u64
+            })
+        },
+    )
+}
+
+priv fn LstatCountHandle.count(h: LstatCountHandle) -> u64 {
+    std.sync.Shared.with<std.sync.Mutex<LstatCountState>, u64>(
+        h.inner,
+        |m: std.sync.Mutex<LstatCountState>| -> u64 {
+            std.sync.Mutex.with<LstatCountState, u64>(m, |mut st: LstatCountState| -> u64 { st.calls })
+        },
+    )
+}
+
+priv layer CountingLstatFs(h: LstatCountHandle): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        h.bump()
+        std.sys.Fs.stat(path)?
+    }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        h.bump()
+        std.sys.Fs.stat_os(path)?
+    }
+    ..
+}
+
+priv fn b2_empty_wait_inputs(now_ns: u64) -> ReactorWaitInputs {
+    ReactorWaitInputs {
+        now_ns,
+        ws_active_count: 0u64,
+        ws_deadline_ns: .None,
+        pending_count: 0u64,
+        pending_deadline_ns: .None,
+        settings_deadline_ns: .None,
+        watch_deadline_ns: .None,
+        update_status_deadline_ns: .None,
+        reconcile_deadline_ns: .None,
+        has_in_flight_worker_calls: false,
+        has_active_install_jobs: false,
+        has_active_admin_jobs: false,
+        startup_probe_pending: false,
+        cef_enabled: false,
+        has_active_cef_io: false,
+        has_active_fetch: false,
+        has_pending_http_rpcs: false,
+        draining: false,
+    }
+}
+
+test "B28-E-01 idle reactor uses coarse 1000ms fallback tick with no periodic 5ms wakeups" {
+    let now_ns: u64 = 10_000_000_000u64
+    let plan = compute_reactor_wait_plan(b2_empty_wait_inputs(now_ns))
+    assert plan.idle
+    assert plan.next_deadline_ns is .None
+    assert plan.http_wait_ms == REACTOR_FALLBACK_TICK_MS
+    assert plan.http_wait_ms == 1_000u64
+    assert plan.ws_wait_ns == 0u64
+
+    // Simulated 10s idle interval wakeup comparison: 5ms fixed tick vs 1000ms fallback.
+    let window_ms: u64 = 10_000u64
+    let wakeups_before = window_ms / 5u64
+    let wakeups_after = window_ms / plan.http_wait_ms
+    assert wakeups_before == 2_000u64
+    assert wakeups_after == 10u64
+    assert wakeups_after * 200u64 == wakeups_before
+}
+
+test "B28-E-01 reactor wait plan picks earliest deadline across all timer sources" {
+    let now_ns: u64 = 10_000_000_000u64
+    let inputs = b2_empty_wait_inputs(now_ns)
+    inputs.ws_deadline_ns = .Some(now_ns + 250_000_000u64)
+    inputs.pending_deadline_ns = .Some(now_ns + 120_000_000u64)
+    inputs.update_status_deadline_ns = .Some(now_ns + 500_000_000u64)
+    inputs.watch_deadline_ns = .Some(now_ns + 300_000_000u64)
+    inputs.reconcile_deadline_ns = .Some(now_ns + 900_000_000u64)
+    let p1 = compute_reactor_wait_plan(inputs)
+    assert !p1.idle
+    assert p1.next_deadline_ns == .Some(now_ns + 120_000_000u64)
+    assert p1.http_wait_ms == 120u64
+    assert p1.ws_wait_ns == 0u64
+
+    let inputs2 = b2_empty_wait_inputs(now_ns)
+    inputs2.settings_deadline_ns = .Some(now_ns + 25_000_000u64)
+    inputs2.pending_deadline_ns = .Some(now_ns + 120_000_000u64)
+    let p2 = compute_reactor_wait_plan(inputs2)
+    assert p2.http_wait_ms == 25u64
+
+    // Active idle WS connection parks in WsLoop (capped at 5ms) with non-blocking HTTP check.
+    let inputs3 = b2_empty_wait_inputs(now_ns)
+    inputs3.ws_active_count = 1u64
+    inputs3.ws_deadline_ns = .Some(now_ns + 15_000_000_000u64)
+    let p3 = compute_reactor_wait_plan(inputs3)
+    assert !p3.idle
+    assert p3.http_wait_ms == 0u64
+    assert p3.ws_wait_ns == REACTOR_ACTIVE_WS_CAP_NS
+
+    // In-flight worker RPC tightens WS cap to 1ms so replies stay responsive.
+    let inputs4 = b2_empty_wait_inputs(now_ns)
+    inputs4.ws_active_count = 1u64
+    inputs4.has_in_flight_worker_calls = true
+    let p4 = compute_reactor_wait_plan(inputs4)
+    assert p4.http_wait_ms == 0u64
+    assert p4.ws_wait_ns == REACTOR_ACTIVE_IO_CAP_NS
+}
+
+test "B28-E-01 refresh_update_status_at performs zero lstat syscalls within TTL" {
+    let counter = LstatCountHandle.new()
+    let layer_counter = counter.share()
+    defer counter.release()
+    defer layer_counter.release()
+    provide { std.sys.MemFs, CountingLstatFs(layer_counter) } {
+        std.sys.Fs.make_dir_all("/state")?
+        std.sys.Fs.write("/state/update-check.json", std.bytes.of_str("{\"schema\":1,\"outcome\":\"up_to_date\"}"))?
+        let coord = CallCoordinator.new()
+        let t0: u64 = 5_000_000_000u64
+        init_update_status(mut coord, .Some("/state/update-check.json"), t0)
+        assert counter.count() == 1u64
+        assert update_status_next_deadline_ns(coord) == .Some(t0 + UPDATE_STATUS_TTL_NS)
+
+        let i: u64 = 1u64
+        while i <= 200u64 {
+            refresh_update_status_at(mut coord, t0 + i * 4_000_000u64, false)
+            i = i + 1u64
+        }
+        // Zero extra lstat calls before the 1s TTL expires.
+        assert counter.count() == 1u64
+
+        // Re-stats once TTL elapses.
+        refresh_update_status_at(mut coord, t0 + UPDATE_STATUS_TTL_NS, false)
+        assert counter.count() == 2u64
+
+        // Force bypasses the TTL gate.
+        refresh_update_status_at(mut coord, t0 + UPDATE_STATUS_TTL_NS + 1_000_000u64, true)
+        assert counter.count() == 3u64
+    }
+}
+
+test "B28-E-01 watch_next_deadline_ns returns None with no active debug plugins" {
+    let coord = CallCoordinator.new()
+    let watch = WatchRuntimeState.new()
+    assert watch_next_deadline_ns(watch, coord, false, 1_000_000_000u64) is .None
+    assert watch_next_deadline_ns(watch, coord, true, 1_000_000_000u64) is .None
+}
+
+test "B28-E-16 loader/set_setting marks settings_dirty without synchronous durable write" {
+    let fs = FailFsHandle.new()
+    let fs_layer = fs.share()
+    defer fs.release()
+    defer fs_layer.release()
+    provide {
+        std.sys.MemFs,
+        FailFs(fs_layer),
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.SystemEnv,
+        gateway_fetch.LiteralResolver,
+        gateway_fetch.DisabledFetchTls,
+    } {
+        std.sys.Fs.make_dir_all("/settings")?
+        std.sys.Fs.write("/settings/loader.json", std.bytes.of_str("{}"))?
+        fs.add_rule("rename_os", "loader.json", 1u64, std.os.EIO)
+
+        let coord = CallCoordinator.new()
+        coord.plugin_manager_ready = true
+        coord.settings_dir = "/settings"
+        coord.settings_json = "{}"
+
+        let res = dispatch_route(
+            mut coord,
+            "loader/set_setting",
+            "[\"demo.theme\",\"dark\"]",
+            1u64,
+            "[]",
+            .None,
+            .None,
+            1_000_000_000u64,
+        )
+        assert res is .Ok("true")
+        assert coord.settings_dirty
+        assert coord.settings_json.contains("\"dark\"")
+        // Dispatch must not call write_loader_settings_json synchronously.
+        assert fs.failures() == 0u64
+    }
+}
+
+test "B28-E-16 async settings writer coalesces mutations and flushes durably on shutdown" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-b2-settings-async")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let settings_dir = "${td.path()}/settings"
+        std.sys.Fs.make_dir_all(settings_dir.clone())?
+
+        let coord = CallCoordinator.new()
+        coord.settings_dir = settings_dir.clone()
+        coord.settings_json = "{\"a\":1}"
+        coord.settings_dirty = true
+
+        let cmd_ch = std.sync.Channel.unbounded<SettingsWriteCmd>()
+        let cmd_sink = std.sync.Channel.sink<SettingsWriteCmd>(cmd_ch)
+        let res_ch = std.sync.Channel.unbounded<SettingsWriteResult>()
+        let res_sink = std.sync.Channel.sink<SettingsWriteResult>(res_ch)
+        let st = AsyncSettingsState.new()
+
+        scope {
+            let writer = fork {
+                run_settings_writer_loop(cmd_ch, res_sink)
+            }
+            // Kick off write #1 with {"a":1}.
+            step_async_settings_persist(mut coord, settings_dir.clone(), mut st, cmd_sink, res_ch, 1_000_000_000u64)
+            assert st.in_flight
+            // Mutate twice while write #1 is in flight; both must coalesce into follow-up flush.
+            coord.settings_json = "{\"a\":2,\"b\":3}"
+            coord.settings_dirty = true
+            step_async_settings_persist(mut coord, settings_dir.clone(), mut st, cmd_sink, res_ch, 1_001_000_000u64)
+            coord.settings_json = "{\"a\":2,\"b\":4,\"c\":5}"
+            coord.settings_dirty = true
+
+            // Shutdown flush waits for write #1 and must flush the latest snapshot without losing updates.
+            flush_and_stop_settings_writer(mut coord, settings_dir.clone(), mut st, cmd_sink, res_ch, 1_002_000_000u64)
+            std.tasks.Task.join_ok<()>(move writer)
+        }
+        std.sync.Sink.release<SettingsWriteCmd>(move cmd_sink)
+        std.sync.Channel.release<SettingsWriteCmd>(move cmd_ch)
+        std.sync.Sink.release<SettingsWriteResult>(move res_sink)
+        std.sync.Channel.release<SettingsWriteResult>(move res_ch)
+
+        assert !coord.settings_dirty
+        let on_disk = std.sys.Fs.read_text("${settings_dir}/loader.json")?
+        assert on_disk.contains("\"c\":5")
+        assert on_disk.contains("\"b\":4")
+        assert on_disk.contains("\"a\":2")
+    }
+}
+
+test "B28-E-08 live /readyz reports python_host_ready and additive startup_phases truthfully" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        gateway_fetch.LiteralResolver,
+        gateway_fetch.DisabledFetchTls,
+        gateway_http.NoPluginAssets,
+        gateway_http.NoGatewayBackend,
+    } {
+        let auth = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let gw_cfg = test_gateway_cfg("b2-readyz-test", "inv-b2", auth.clone(), false, false)
+        gw_cfg.frontend_ready = true
+        let srv_cfg = test_server_cfg(16u64, 1000u64)
+        let queue = gateway_http.WsDetachQueue.new()
+        defer queue.release()
+        let server = gateway_http.GatewayServer.open(srv_cfg, gw_cfg, queue)?
+        defer server.close()
+        let port = server.port()
+
+        let h_resp = ""
+        let r1_resp = ""
+        let r2_resp = ""
+        let phases = gateway_http.StartupPhases.new()
+        phases.preflight_ms = 1u64
+        phases.discovery_ms = 2u64
+        phases.listener_ms = 3u64
+        server.update_readiness(gateway_http.LiveReadiness {
+            python_host_ready: false,
+            frontend_ready: true,
+            safe_mode: false,
+            plugins_ready: 0u64,
+            plugins_starting: 1u64,
+            plugins_failed: 0u64,
+            startup_phases: phases.clone(),
+        })
+        scope {
+            let client = fork {
+                let h = v_send_raw_and_read(port, "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+                let r1 = v_send_raw_and_read(port, "GET /readyz HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nX-Decky-Auth: ${auth}\r\nConnection: close\r\n\r\n")
+                std.sys.Clock.sleep(std.time.millis(60i64))
+                let r2 = v_send_raw_and_read(port, "GET /readyz HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nX-Decky-Auth: ${auth}\r\nConnection: close\r\n\r\n")
+                (h.1, r1.1, r2.1)
+            }
+            let t0 = std.sys.Clock.now()
+            let updated = false
+            while std.sys.Clock.now() - t0 < 200_000_000u64 {
+                let _ = try server.step()
+                if !updated && std.sys.Clock.now() - t0 >= 30_000_000u64 {
+                    updated = true
+                    phases.python_probe_done = true
+                    phases.python_probe_ms = 18u64
+                    phases.workers_ready = 1u64
+                    phases.workers_starting = 0u64
+                    server.update_readiness(gateway_http.LiveReadiness {
+                        python_host_ready: true,
+                        frontend_ready: true,
+                        safe_mode: false,
+                        plugins_ready: 1u64,
+                        plugins_starting: 0u64,
+                        plugins_failed: 0u64,
+                        startup_phases: phases.clone(),
+                    })
+                }
+            }
+            let out = std.tasks.Task.join_ok<(str, str, str)>(move client)
+            h_resp = out.0
+            r1_resp = out.1
+            r2_resp = out.2
+        }
+        assert h_resp.contains("200 OK")
+        assert h_resp.contains("{\"status\":\"ok\"}")
+        assert r1_resp.contains("\"python_host_ready\":false")
+        assert r1_resp.contains("\"plugins_starting\":1")
+        assert r1_resp.contains("\"python_probe_done\":false")
+        assert r2_resp.contains("\"python_host_ready\":true")
+        assert r2_resp.contains("\"plugins_ready\":1")
+        assert r2_resp.contains("\"python_probe_done\":true")
+    }
+}

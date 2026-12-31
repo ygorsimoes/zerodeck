@@ -1,15 +1,11 @@
 /// `zerodeck-recover` entry point (also supports `recover-boot` subcommand).
 namespace recover
 
-fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     b.push_str(s)
     b.push_str("\n")
-    try {
-        std.sys.Stdio.write_out(b.view_of())?
-    } catch {
-        std.sys.IoError { .. } => {}
-    }
+    let _ = std.sys.Stdio.write_out(b.view_of()) ?? ()
 }
 
 /// Entry point for `zerodeck-recover` / `recover-boot`: parses argv, prints help or version, or

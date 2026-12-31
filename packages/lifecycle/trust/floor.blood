@@ -102,19 +102,32 @@ priv fn check_clock_and_expiry(
     .Ok(now_s)
 }
 
+@derive(Copy, Eq)
+priv enum RootKind {
+    TrustedRoot,
+    PreviewRoot,
+}
+
+priv fn RootKind.as_str(kind: RootKind) -> str {
+    match kind {
+        .TrustedRoot => "trusted_root",
+        .PreviewRoot => "preview_root",
+    }
+}
+
 priv fn check_pinned_root(
     existing_root: Option<str>,
     candidate_root: str,
-    kind: str,
+    kind: RootKind,
 ) -> Result<str, RejectReason> {
-    if !is_valid_sha256(candidate_root) {
-        return .Err(.InvalidDigest { field: kind.clone(), value: candidate_root.clone() })
+    if !primitives.is_valid_sha256(candidate_root) {
+        return .Err(.InvalidDigest { field: kind.as_str(), value: candidate_root.clone() })
     }
     match existing_root {
         .Some(accepted) => {
             if accepted != candidate_root {
                 return .Err(.RootChanged {
-                    kind: kind.clone(),
+                    kind: kind.as_str(),
                     expected: accepted.clone(),
                     actual: candidate_root.clone(),
                 })
@@ -126,10 +139,10 @@ priv fn check_pinned_root(
 }
 
 priv fn check_min_updater(min_updater: str, updater_version: str) -> Result<(), RejectReason> {
-    let .Some(req) = parse_semver(min_updater) else {
+    let .Some(req) = primitives.parse_semver(min_updater) else {
         return .Err(.InvalidVersion { field: "min_updater", value: min_updater.clone() })
     }
-    let .Some(cur) = parse_semver(updater_version) else {
+    let .Some(cur) = primitives.parse_semver(updater_version) else {
         return .Err(.InvalidVersion { field: "updater_version", value: updater_version.clone() })
     }
     if cmp_semver(req, cur) > 0i32 {
@@ -171,7 +184,7 @@ pub fn accept(existing: TrustState, candidate: TrustCandidate, now_ns: u64) -> A
                 .Ok(t) => t,
                 .Err(r) => return .Reject(r),
             }
-            let root = match check_pinned_root(existing.trusted_root, trusted_root, "trusted_root") {
+            let root = match check_pinned_root(existing.trusted_root, trusted_root, .TrustedRoot) {
                 .Ok(r) => r,
                 .Err(err) => return .Reject(err),
             }
@@ -185,7 +198,7 @@ pub fn accept(existing: TrustState, candidate: TrustCandidate, now_ns: u64) -> A
                     floor,
                 })
             }
-            let .Some(cand_ver) = parse_semver(version) else {
+            let .Some(cand_ver) = primitives.parse_semver(version) else {
                 return .Reject(.InvalidVersion { field: "version", value: version.clone() })
             }
             match check_min_updater(min_updater, updater_version) {
@@ -194,7 +207,7 @@ pub fn accept(existing: TrustState, candidate: TrustCandidate, now_ns: u64) -> A
             }
             match installed_version {
                 .Some(inst_raw) => {
-                    let .Some(inst_ver) = parse_semver(inst_raw) else {
+                    let .Some(inst_ver) = primitives.parse_semver(inst_raw) else {
                         return .Reject(.InvalidVersion { field: "installed_version", value: inst_raw.clone() })
                     }
                     if cmp_semver(cand_ver, inst_ver) < 0i32 && !allow_downgrade {
@@ -236,7 +249,7 @@ pub fn accept(existing: TrustState, candidate: TrustCandidate, now_ns: u64) -> A
                 .Ok(t) => t,
                 .Err(r) => return .Reject(r),
             }
-            let root = match check_pinned_root(existing.trusted_root, trusted_root, "trusted_root") {
+            let root = match check_pinned_root(existing.trusted_root, trusted_root, .TrustedRoot) {
                 .Ok(r) => r,
                 .Err(err) => return .Reject(err),
             }
@@ -248,7 +261,7 @@ pub fn accept(existing: TrustState, candidate: TrustCandidate, now_ns: u64) -> A
                     floor,
                 })
             }
-            if parse_semver(version).is_none() {
+            if primitives.parse_semver(version).is_none() {
                 return .Reject(.InvalidVersion { field: "version", value: version.clone() })
             }
             match check_min_updater(min_updater, updater_version) {
@@ -278,7 +291,7 @@ pub fn accept(existing: TrustState, candidate: TrustCandidate, now_ns: u64) -> A
                 .Ok(t) => t,
                 .Err(r) => return .Reject(r),
             }
-            let root = match check_pinned_root(existing.preview_root, preview_root, "preview_root") {
+            let root = match check_pinned_root(existing.preview_root, preview_root, .PreviewRoot) {
                 .Ok(r) => r,
                 .Err(err) => return .Reject(err),
             }
@@ -341,11 +354,11 @@ pub fn accept(existing: TrustState, candidate: TrustCandidate, now_ns: u64) -> A
                 .Ok(t) => t,
                 .Err(r) => return .Reject(r),
             }
-            let root = match check_pinned_root(existing.preview_root, preview_root, "preview_root") {
+            let root = match check_pinned_root(existing.preview_root, preview_root, .PreviewRoot) {
                 .Ok(r) => r,
                 .Err(err) => return .Reject(err),
             }
-            if pr == 0u64 || !is_valid_sha256(digest) {
+            if pr == 0u64 || !primitives.is_valid_sha256(digest) {
                 return .Reject(.InvalidDigest { field: "preview_digest", value: digest.clone() })
             }
             let key = revocation_key(pr, digest)
@@ -370,7 +383,7 @@ pub fn accept(existing: TrustState, candidate: TrustCandidate, now_ns: u64) -> A
 ///
 /// An explicit pin overrides the channel selection, but MUST still pass `accept` so it can never
 /// bypass the monotonic trust floor (sequence, root, clock, expiry, `min_updater`).
-pub fn resolve_selection(
+priv fn resolve_selection(
     existing: TrustState,
     selection: Selection,
     channel_candidate: Option<TrustCandidate>,

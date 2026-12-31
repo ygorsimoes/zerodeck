@@ -1,0 +1,133 @@
+/// CLI handlers for qualification predicate and provenance commands.
+namespace release
+
+priv fn run_qualify_command(
+    cmd: str,
+    globals: GlobalOpts,
+    token: str,
+    args: [str],
+) needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Clock,
+    trust_crypto.SodiumHost,
+} {
+    if cmd == "qualify" {
+        let dist: str = require_arg(args, "--dist")
+        let tag: str = require_arg(args, "--tag")
+        let profile: str = require_arg(args, "--profile")
+        if !qualification_profile_valid(profile.clone()) {
+            fail_and_exit("qualify failed: unknown profile: ${profile}")
+        }
+        let source_sha: str = require_arg(args, "--source-sha")
+        let source_ref: str = require_arg(args, "--source-ref")
+        let release_id: str = optional_arg(args, "--release-id").unwrap_or("")
+        let run_id: u64 = parse_u64_flag(args, "--run-id")
+        let run_attempt: u64 = match parse_optional_u64_flag(args, "--run-attempt") {
+            .Some(n) => n,
+            .None => 1u64,
+        }
+        let harness_sha: str = require_arg(args, "--harness-sha")
+        let expected_manual: str = require_arg(args, "--expected-manual-sha256")
+        let expected_managed: str = require_arg(args, "--expected-managed-sha256")
+        let scenarios_file: Option<str> = optional_arg(args, "--scenarios-file")
+        let scenarios: Vec<str> = match scenarios_file.clone() {
+            .Some(path) => {
+                let text: str = read_text_file_or_fail(path.clone())
+                match parse_lifecycle_result(text) {
+                    .Ok(result) => {
+                        if result.suite != QUALIFICATION_SUITE {
+                            fail_and_exit("qualify failed: unsupported qualification suite: ${result.suite}")
+                        }
+                        if result.profile != profile {
+                            fail_and_exit("qualify failed: lifecycle result profile ${result.profile} does not match --profile ${profile}")
+                        }
+                        result.scenarios
+                    }
+                    .Err(err) => {
+                        fail_and_exit("qualify failed: ${err}")
+                        Vec.new<str>()
+                    }
+                }
+            }
+            .None => {
+                let listed: Vec<str> = collect_arg_values(args, "--scenario")
+                if listed.len() == 0u64 {
+                    fail_and_exit("qualify failed: qualification needs at least one scenario")
+                }
+                listed
+            }
+        }
+        let completed_at: u64 = match parse_optional_u64_flag(args, "--completed-at") {
+            .Some(n) => n,
+            .None => wall_secs(),
+        }
+        let output: str = require_arg(args, "--output")
+        let input = PredicateInput {
+            dist,
+            tag,
+            profile,
+            source_sha,
+            source_ref,
+            release_id,
+            run_id,
+            run_attempt,
+            harness_sha,
+            scenarios,
+            completed_at,
+            expected_manual_sha256: expected_manual,
+            expected_managed_sha256: expected_managed,
+        }
+        match build_predicate(input) {
+            .Ok(predicate) => match write_predicate_file(output.clone(), predicate) {
+                .Ok(()) => write_stdout("wrote ${output}"),
+                .Err(err) => fail_and_exit("qualify failed: ${err}"),
+            },
+            .Err(err) => fail_and_exit("qualify failed: ${err}"),
+        }
+    } else if cmd == "verify-predicate" {
+        let input: str = require_arg(args, "--input")
+        match read_and_verify_predicate(input.clone()) {
+            .Ok(_) => write_stdout("predicate ${input} is valid"),
+            .Err(err) => fail_and_exit("verify-predicate failed: ${err}"),
+        }
+    } else if cmd == "provenance" {
+        if args.len() < 1u64 {
+            usage_and_exit("usage: zerodeck-release provenance <verify-build|verify-qualification> ...")
+        }
+        let sub: str = args[0]
+        let file: str = require_arg(args, "--file")
+        let tag: str = require_arg(args, "--tag")
+        let source_sha: str = require_arg(args, "--source-sha")
+        let source_ref: str = require_arg(args, "--source-ref")
+        let gh_bin: str = env_first(["GH_BIN", "ZERODECK_GH_BIN"], globals.gh_bin.clone())
+        if sub == "verify-build" {
+            match verify_build_provenance(gh_bin, globals.repo.clone(), file.clone(), tag, source_sha, source_ref) {
+                .Ok(()) => write_stdout("build provenance verified for ${file}"),
+                .Err(err) => fail_and_exit("provenance verify-build failed: ${ProvenanceError.message(err)}"),
+            }
+        } else if sub == "verify-qualification" {
+            let profile: str = require_arg(args, "--profile")
+            let expected = QualificationExpectation {
+                source_sha,
+                source_ref,
+                release_id: .None,
+                release: .None,
+            }
+            match verify_qualification_provenance(gh_bin, globals.repo.clone(), file.clone(), tag, profile, expected) {
+                .Ok(predicate) => write_stdout("qualification provenance verified for ${file} (${predicate.profile})"),
+                .Err(err) => {
+                    if err.is_missing() {
+                        std.sys.Stdio.eprintln("provenance verify-qualification: ${ProvenanceError.message(err)}")
+                        std.sys.Process.exit(33u8)
+                    }
+                    fail_and_exit("provenance verify-qualification failed: ${ProvenanceError.message(err)}")
+                }
+            }
+        } else {
+            usage_and_exit("unknown provenance subcommand: ${sub}")
+        }
+    }
+}

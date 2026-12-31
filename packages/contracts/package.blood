@@ -15,6 +15,7 @@ Package {
                 "packages/contracts/plugin.blood"
                 "packages/contracts/error.blood"
                 "packages/contracts/version.blood"
+                "packages/contracts/primitives.blood"
             ]
         }
         Batch {

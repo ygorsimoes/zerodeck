@@ -3,7 +3,7 @@ namespace steam_bundle
 
 /// Parsed loopback host category; only `127.x.x.x`, `[::1]`, and `localhost` are accepted.
 @derive(Copy, Eq)
-pub enum LoopbackHostKind {
+priv enum LoopbackHostKind {
     /// IPv4 loopback address; the first octet is always `127`.
     Ipv4 { a: u8, b: u8, c: u8, d: u8 },
     /// Bracketed IPv6 loopback `[::1]`.
@@ -23,13 +23,6 @@ pub struct LoopbackEndpoint {
     pub path: str,
 }
 
-priv fn ascii_lower(b: u8) -> u8 {
-    if b >= 0x41u8 && b <= 0x5Au8 { b + 0x20u8 } else { b }
-}
-
-priv fn is_ascii_digit(b: u8) -> bool {
-    b >= 0x30u8 && b <= 0x39u8
-}
 
 priv fn eq_ascii_ci_bytes(a: [u8], b: [u8]) -> bool {
     if a.len() != b.len() {
@@ -37,7 +30,7 @@ priv fn eq_ascii_ci_bytes(a: [u8], b: [u8]) -> bool {
     }
     let i: u64 = 0u64
     while i < a.len() {
-        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+        if std.text.ascii_lower(a[i]) != std.text.ascii_lower(b[i]) {
             return false
         }
         i = i + 1u64
@@ -53,7 +46,7 @@ priv fn parse_port_u16(raw: [u8]) -> Option<u16> {
     let i: u64 = 0u64
     while i < raw.len() {
         let b = raw[i]
-        if !is_ascii_digit(b) {
+        if !std.text.is_ascii_digit(b) {
             return .None
         }
         val = val * 10u64 + (b - 0x30u8).to_u64()
@@ -77,7 +70,7 @@ priv fn parse_ipv4_loopback(host: [u8]) -> Option<LoopbackHostKind> {
         let val: u64 = 0u64
         while i < host.len() && host[i] != 0x2Eu8 {
             let b = host[i]
-            if !is_ascii_digit(b) || digits >= 3u64 {
+            if !std.text.is_ascii_digit(b) || digits >= 3u64 {
                 return .None
             }
             val = val * 10u64 + (b - 0x30u8).to_u64()
@@ -239,7 +232,7 @@ pub fn parse_loopback_ws_endpoint(raw: str) -> Result<LoopbackEndpoint, steam.Ce
 }
 
 /// Returns `true` when `raw` is a loopback `http://` URL without userinfo.
-pub fn is_loopback_http_url(raw: str) -> bool {
+priv fn is_loopback_http_url(raw: str) -> bool {
     parse_loopback_http_endpoint(raw) is .Ok(_)
 }
 

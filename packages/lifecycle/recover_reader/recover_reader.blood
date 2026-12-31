@@ -7,13 +7,13 @@
 namespace recover_reader
 
 /// Schema version of the v1 recovery journal.
-pub const JOURNAL_SCHEMA: u32 = 1u32
+priv const JOURNAL_SCHEMA: u32 = 1u32
 /// Maximum recovery journal size accepted by the reader (1 MiB).
 pub const MAX_JOURNAL_BYTES: u64 = 1024u64 * 1024u64
 
 /// One file mutation target described by a journal entry.
 @derive(Eq)
-pub struct Entry {
+priv struct Entry {
     pub path: str,
     pub mode: u32,
     pub existed: bool,
@@ -22,7 +22,7 @@ pub struct Entry {
 
 /// One retained backup reference for a target path.
 @derive(Eq)
-pub struct BackupRef {
+priv struct BackupRef {
     pub path: str,
     pub backup: str,
     pub mode: u32,
@@ -156,7 +156,7 @@ pub fn is_forbidden_path_in_root(path: str, canonical_root: str) -> bool {
 /// Root-less fallback check for standalone fixtures where no `canonical_root` is available
 /// (mirrors `backup.is_forbidden_path`). Prefer `is_forbidden_path_in_root` when the canonical
 /// update root is known.
-pub fn is_forbidden_path(path: str) -> bool {
+priv fn is_forbidden_path(path: str) -> bool {
     let suffix = "/state/trust.json"
     if path == "state/trust.json" {
         return true
@@ -196,7 +196,7 @@ pub fn parse_in_root(bytes: [u8], max_bytes: u64, canonical_root: str) -> Result
 }
 
 /// Parses a schema-v1 journal independently from the controller kernel.
-pub fn parse(bytes: [u8], max_bytes: u64) -> Result<Journal, JournalError> {
+priv fn parse(bytes: [u8], max_bytes: u64) -> Result<Journal, JournalError> {
     parse_with_root(bytes, max_bytes, .None)
 }
 
@@ -306,7 +306,7 @@ priv fn parse_with_root(bytes: [u8], max_bytes: u64, canonical_root: Option<str>
         if !absolute_normalized(target_path) {
             return .Err(.InvalidPath { path: target_path })
         }
-        if trust_target_in_root(target_path, canonical_root.clone()) {
+        if trust_target_in_root(target_path, canonical_root) {
             return .Err(.ForbiddenPath { path: target_path })
         }
         if unique_paths.contains_str(target_path) {
@@ -381,7 +381,7 @@ priv fn parse_with_root(bytes: [u8], max_bytes: u64, canonical_root: Option<str>
 
 /// Deterministic pretty encoding matching the controller writer bytes (`mutating` /
 /// `committing` only) for differential round-trip tests.
-pub fn to_bytes(j: Journal) -> Vec<u8> {
+priv fn to_bytes(j: Journal) -> Vec<u8> {
     let writer = std.json.Writer.new()
     writer.begin_object()
     writer.key("schema")
@@ -463,7 +463,7 @@ priv fn backup_targets_in_root(j: Journal, canonical_root: Option<str>) -> Vec<s
     let paths = Vec.with_capacity<str>(j.backups.len())
     for entry in j.backups {
         // Defense in depth: never restore monotonic trust state.
-        if !trust_target_in_root(entry.path, canonical_root.clone()) {
+        if !trust_target_in_root(entry.path, canonical_root) {
             paths.push(entry.path.clone())
         }
     }
@@ -481,7 +481,7 @@ pub fn decide_recovery_in_root(j: RecoveryState, canonical_root: str) -> Recover
 /// - `last-committed` confirms only with an equal canonical UUID;
 /// - ambiguous markers do nothing;
 /// - trust (`state/trust.json`) is never restored (ADR 0017).
-pub fn decide_recovery(j: RecoveryState) -> RecoveryAction {
+priv fn decide_recovery(j: RecoveryState) -> RecoveryAction {
     decide_recovery_with_root(j, .None)
 }
 
@@ -500,6 +500,6 @@ priv fn decide_recovery_with_root(j: RecoveryState, canonical_root: Option<str>)
 }
 
 /// Idempotent reconciliation entry point: repeated calls yield the same action.
-pub fn reconcile(j: RecoveryState) -> RecoveryAction {
+priv fn reconcile(j: RecoveryState) -> RecoveryAction {
     decide_recovery(j)
 }

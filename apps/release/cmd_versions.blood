@@ -1,0 +1,309 @@
+/// CLI handlers for version, archive, manifest, candidate and release-body commands.
+namespace release
+
+priv fn run_pin_command(
+    globals: GlobalOpts,
+    args: [str],
+) needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    gateway_fetch.HostResolver,
+    tls_native.TlsClient,
+} {
+    let result: PinCommandResult = pin_command(args, globals.root.clone())
+    for line in result.stdout {
+        write_stdout(line)
+    }
+    for line in result.stderr {
+        std.sys.Stdio.eprintln(line)
+    }
+    if result.exit_code != 0u8 {
+        std.sys.Process.exit(result.exit_code)
+    }
+}
+
+priv fn run_versions_command(
+    cmd: str,
+    globals: GlobalOpts,
+    token: str,
+    args: [str],
+) needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    gateway_fetch.HostResolver,
+    tls_native.TlsClient,
+    trust_crypto.SodiumHost,
+} {
+    if cmd == "versions" {
+        if args.len() < 1u64 {
+            usage_and_exit("usage: zerodeck-release versions <check|sync|bump> [root] [version]")
+        }
+        let sub: str = args[0]
+        let root: str = if args.len() >= 2u64 { args[1].clone() } else { globals.root.clone() }
+        if sub == "check" {
+            let checked: Result<str, Vec<str>> = try { .Ok(check_versions_all(root)?) } catch {
+                e => match e {
+                    SyncError.Problems { problems } => .Err(problems),
+                    other => {
+                        let errors: Vec<str> = []
+                        errors.push(SyncError.message(other))
+                        .Err(errors)
+                    }
+                }
+            }
+            match checked {
+                .Ok(v) => write_stdout("check-version: ok (${v})"),
+                .Err(problems) => {
+                    let io_only: bool = problems.len() > 0u64
+                    for p in problems {
+                        std.sys.Stdio.eprintln("check-version: ${p}")
+                        if !std.text.starts_with(p.clone(), "cannot ") {
+                            io_only = false
+                        }
+                    }
+                    if io_only {
+                        std.sys.Stdio.eprintln("  next: run from the repository root or pass a readable root path")
+                    } else {
+                        std.sys.Stdio.eprintln("check-version: version mismatch(es)")
+                    }
+                    std.sys.Process.exit(1u8)
+                }
+            }
+        } else if sub == "sync" {
+            let synced: Result<str, str> = try { .Ok(sync_versions(root)?) } catch { e => .Err(SyncError.message(e)) }
+            match synced {
+                .Ok(v) => write_stdout(v),
+                .Err(err) => fail_and_exit("versions sync failed: ${err}"),
+            }
+        } else if sub == "bump" {
+            if args.len() < 3u64 {
+                usage_and_exit("usage: zerodeck-release versions bump <root> <version>")
+            }
+            let bumped: Result<(), str> = try { bump_version(root, args[2].clone())?; .Ok(()) } catch { e => .Err(SyncError.message(e)) }
+            match bumped {
+                .Ok(()) => write_stdout(args[2].clone()),
+                .Err(err) => fail_and_exit("versions bump failed: ${err}"),
+            }
+        } else {
+            usage_and_exit("unknown versions subcommand: ${sub}")
+        }
+    } else if cmd == "archive" {
+        if args.len() < 1u64 {
+            usage_and_exit("usage: zerodeck-release archive <validate|identity|mutate|pack> ...")
+        }
+        let sub: str = args[0]
+        if sub == "validate" {
+            if args.len() < 3u64 {
+                usage_and_exit("usage: zerodeck-release archive validate <path> <manual|managed> [--current]")
+            }
+            let path: str = args[1]
+            let mode = match ArchiveMode.parse(args[2]) {
+                .Ok(m) => m,
+                .Err(err) => {
+                    usage_and_exit(err)
+                    return
+                }
+            }
+            let current: bool = args.len() >= 4u64 && args[3] == "--current"
+            match validate_archive(path, mode, current) {
+                .Ok(id) => {
+                    let leaf: str = base_name(path)
+                    write_stdout("release archive valid: ${leaf} version=${id.0} build_id=${id.1}")
+                }
+                .Err(err) => fail_and_exit("release archive invalid: ${err}"),
+            }
+        } else if sub == "identity" {
+            if args.len() < 3u64 {
+                usage_and_exit("usage: zerodeck-release archive identity <path> <manual|managed>")
+            }
+            let path: str = args[1]
+            let mode = match ArchiveMode.parse(args[2]) {
+                .Ok(m) => m,
+                .Err(err) => {
+                    usage_and_exit(err)
+                    return
+                }
+            }
+            match archive_identity(path, mode) {
+                .Ok(id) => {
+                    write_stdout(id.0)
+                    write_stdout(id.1)
+                }
+                .Err(err) => fail_and_exit("release archive invalid: ${err}"),
+            }
+        } else if sub == "mutate" {
+            if args.len() < 5u64 {
+                usage_and_exit("usage: zerodeck-release archive mutate <src> <dst> <kind> <mode>")
+            }
+            let mode = match ArchiveMode.parse(args[4]) {
+                .Ok(m) => m,
+                .Err(err) => {
+                    usage_and_exit(err)
+                    return
+                }
+            }
+            match mutate_archive(args[1], args[2], args[3], mode) {
+                .Ok(()) => write_stdout("mutated: ${args[2]}"),
+                .Err(err) => fail_and_exit("archive mutate failed: ${err}"),
+            }
+        } else if sub == "pack" {
+            if args.len() < 3u64 {
+                usage_and_exit("usage: zerodeck-release archive pack <dir> <dest> [prefix]")
+            }
+            let dir: str = args[1]
+            let dest: str = args[2]
+            let prefix: str = if args.len() >= 4u64 { args[3].clone() } else { "" }
+            match write_deterministic_archive_from_dir(dir, prefix, dest, DEFAULT_GZIP_LEVEL) {
+                .Ok(()) => write_stdout("packed: ${dest}"),
+                .Err(err) => fail_and_exit("archive pack failed: ${err}"),
+            }
+        } else {
+            usage_and_exit("unknown archive subcommand: ${sub}")
+        }
+    } else if cmd == "assets" {
+        require_assets_args(args)
+        let dist: str = require_arg(args, "--dist")
+        let tag: str = require_arg(args, "--tag")
+        let output: str = require_arg(args, "--output")
+        match write_asset_table(dist, tag, output.clone()) {
+            .Ok(records) => write_stdout("wrote ${output} (${records.len()} assets)"),
+            .Err(err) => fail_and_exit("assets failed: ${err}"),
+        }
+    } else if cmd == "manifest" {
+        let dist: str = require_arg(args, "--dist")
+        let output: str = require_arg(args, "--output")
+        let opts = CandidateManifestOptions {
+            dist,
+            output: output.clone(),
+            tag: require_arg(args, "--tag"),
+            version: require_arg(args, "--version"),
+            channel: require_arg(args, "--channel"),
+            release_id: parse_u64_flag(args, "--release-id"),
+            source_sha: require_arg(args, "--source-sha"),
+            release_sha: require_arg(args, "--release-sha"),
+            build_id: require_arg(args, "--build-id"),
+            image_digest: require_arg(args, "--image-digest"),
+            profile: require_arg(args, "--profile"),
+        }
+        match write_candidate_manifest_file(opts) {
+            .Ok(_) => write_stdout("wrote ${output}"),
+            .Err(err) => fail_and_exit("manifest failed: ${err}"),
+        }
+    } else if cmd == "candidate" {
+        if arg_present(args, "--verify") {
+            let cfg = make_api_config(globals, token)
+            let release_id: Option<u64> = parse_optional_u64_flag(args, "--release-id")
+            let work_dir: str = optional_arg(args, "--work-dir").unwrap_or("dist/candidate-work")
+            let opts = CandidateVerifyOptions {
+                tag: require_arg(args, "--tag"),
+                channel: require_arg(args, "--channel"),
+                operation: require_arg(args, "--operation"),
+                source_sha: require_arg(args, "--source-sha"),
+                release_id,
+                work_dir,
+            }
+            match verify_candidate_api(cfg, opts) {
+                .Ok(outcome) => {
+                    let text: str = outcome.to_json()
+                    match optional_arg(args, "--output") {
+                        .Some(path) => {
+                            let bytes: [u8] = text
+                            let parent: str = parent_dir(path.clone())
+                            if parent != "." && parent != "/" {
+                                let _ = std.sys.Fs.make_dir_all(parent) ?? ()
+                            }
+                            let res: Result<(), std.sys.IoError> = try {
+                                std.sys.Fs.write_durable(path.clone(), bytes, .Stable)?
+                                .Ok(())
+                            } catch {
+                                err => .Err(err),
+                            }
+                            match res {
+                                .Ok(()) => write_stdout("wrote ${path}"),
+                                .Err(err) => fail_and_exit("candidate output failed: ${err.kind}"),
+                            }
+                        }
+                        .None => {
+                            let trimmed: str = text.trim().clone()
+                            write_stdout(trimmed)
+                        }
+                    }
+                }
+                .Err(err) => fail_and_exit("candidate failed: ${err}"),
+            }
+        } else {
+            let dist: str = require_arg(args, "--dist")
+            let output: str = require_arg(args, "--output")
+            let opts = CandidateManifestOptions {
+                dist,
+                output: output.clone(),
+                tag: require_arg(args, "--tag"),
+                version: require_arg(args, "--version"),
+                channel: require_arg(args, "--channel"),
+                release_id: parse_u64_flag(args, "--release-id"),
+                source_sha: require_arg(args, "--source-sha"),
+                release_sha: require_arg(args, "--release-sha"),
+                build_id: require_arg(args, "--build-id"),
+                image_digest: require_arg(args, "--image-digest"),
+                profile: require_arg(args, "--profile"),
+            }
+            match write_candidate_manifest_file(opts) {
+                .Ok(_) => write_stdout("wrote ${output}"),
+                .Err(err) => fail_and_exit("candidate failed: ${err}"),
+            }
+        }
+    } else if cmd == "body" {
+        let input: str = require_arg(args, "--input")
+        let assets: Option<str> = optional_arg(args, "--assets")
+        let output: str = require_arg(args, "--output")
+        match render_release_body(input, assets, output.clone()) {
+            .Ok(()) => write_stdout("wrote ${output}"),
+            .Err(err) => fail_and_exit("body failed: ${err}"),
+        }
+    } else if cmd == "changelog" {
+        let from_ref: str = require_arg(args, "--from")
+        let to_ref: str = optional_arg(args, "--to").unwrap_or("HEAD".clone())
+        let include_links: bool = !arg_present(args, "--offline")
+        let body: bool = arg_present(args, "--release-notes")
+        let rendered: Result<str, str> = if body {
+            release_notes_output(
+                globals.root.clone(), to_ref.clone(), from_ref.clone(), include_links,
+                globals.repo.clone(),
+            )
+        } else {
+            changelog_output(
+                globals.root.clone(), to_ref, from_ref, include_links, globals.repo.clone(),
+            )
+        }
+        match rendered {
+            .Ok(text) => {
+                match optional_arg(args, "--output") {
+                    .Some(path) => {
+                        let bytes: [u8] = text
+                        let res: Result<(), std.sys.IoError> = try {
+                            std.sys.Fs.write_durable(path.clone(), bytes, .Stable)?
+                            .Ok(())
+                        } catch {
+                            err => .Err(err),
+                        }
+                        match res {
+                            .Ok(()) => write_stdout("wrote ${path}"),
+                            .Err(err) => fail_and_exit("changelog output failed: ${err.kind}"),
+                        }
+                    }
+                    .None => write_stdout(text),
+                }
+            }
+            .Err(err) => fail_and_exit("changelog failed: ${err}"),
+        }
+    }
+}

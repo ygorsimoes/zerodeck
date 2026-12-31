@@ -11,7 +11,7 @@ the gate.
   `Dockerfile`'s `blood` stage by `just lint-infra`)
   - **Clang 21.1.8** (`>= 16` required by Blood for native codegen) and **lld 21.1.8**
   - **glibc 2.43** and **OpenSSL 3.5.5** at build time; emitted release binaries are gated by
-    `tools/check-symbol-floor.sh` (`readelf -V`) against the `debian:bookworm-slim` runtime floor
+    `zerodeck-policy symbol-floor` (ELF64 `pkg/binfmt` reader) against the `debian:bookworm-slim` runtime floor
     (`GLIBC <= 2.36` with `DT_RELR`, `OPENSSL <= 3.0.9`, no `GLIBCXX`)
   - **Python 3.14** (`>= 3.10` for Python host integration tests)
   - **`git`** (required by `blood pkg fetch`, `update`, and `lock` to verify `package.lock` entries)
@@ -38,8 +38,8 @@ The pinned image downloads and verifies the same upstream release (the concrete 
 below are kept in sync with `toolchain.env` by `just blood-upgrade`; run
 `just blood-pin` for the live values):
 
-- URL: `https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz`
-- SHA-256: `48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6`
+- URL: `https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz`
+- SHA-256: `6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b`
 
 Native builds require Clang `>= 16`, `lld`, `libsodium-dev`, `libssl-dev`, `git`, `curl`, `tar`,
 `binutils` (`readelf` for the symbol-floor gate), and Python `>= 3.10` for the worker host. Install
@@ -49,11 +49,11 @@ into a user-writable prefix (so SteamOS does not need `steamos-readonly disable`
 prefix="$HOME/.local/blood"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-tarball="blood-0.0.26-linux-x86_64.tar.gz"
+tarball="blood-0.0.28-linux-x86_64.tar.gz"
 curl -fsSL -o "$tmp/$tarball" \
-  "https://github.com/anomalyco/blood/releases/download/v0.0.26/$tarball"
+  "https://github.com/anomalyco/blood/releases/download/v0.0.28/$tarball"
 printf '%s  %s\n' \
-  "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6" "$tmp/$tarball" \
+  "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b" "$tmp/$tarball" \
   | sha256sum -c -
 mkdir -p "$tmp/extract" "$prefix/bin"
 tar -xzf "$tmp/$tarball" -C "$tmp/extract"
@@ -66,10 +66,17 @@ if [ -d "$src_root/share/migrations" ]; then
   mkdir -p "$prefix/share/blood"
   cp -a "$src_root/share/migrations" "$prefix/share/blood/migrations"
 fi
+if [ -d "$src_root/share/guide" ]; then
+  mkdir -p "$prefix/share/blood"
+  cp -a "$src_root/share/guide" "$prefix/share/blood/guide"
+fi
 export PATH="$prefix/bin:$PATH"
 export BLOOD_STD_STORE="$prefix/std-store"
 blood --version
 ```
+
+Both `share/migrations` (for `blood rewrite --to`) and `share/guide` (for `blood guide`) are copied
+into `$prefix/share/blood` so the user-space install matches the release archive.
 
 Add `export PATH="$HOME/.local/blood/bin:$PATH"` and
 `export BLOOD_STD_STORE="$HOME/.local/blood/std-store"` to your shell profile so every shell sees
@@ -82,7 +89,7 @@ selects the bookworm sysroot through `BLOOD_CC=/opt/glibc-sysroot/bin/clang` and
 
 ```sh
 docker build --build-arg DEV_UID="$(id -u)" --build-arg DEV_GID="$(id -g)" \
-  -t "zerodeck-blood-dev:$(python3 tools/blood-pin.py show version)" \
+  -t "zerodeck-blood-dev:$(just blood-pin version)" \
   -f tools/blood/Dockerfile tools/blood
 ```
 
@@ -94,7 +101,7 @@ CI jobs that call `gh attestation verify` (release pipeline, qualification, chan
 the `release` stage:
 
 ```sh
-docker build --target release -t "zerodeck-blood-dev:$(python3 tools/blood-pin.py show version)" \
+docker build --target release -t "zerodeck-blood-dev:$(just blood-pin version)" \
   -f tools/blood/Dockerfile tools/blood
 ```
 
@@ -109,7 +116,7 @@ mkdir -p "${BLOOD_CACHE}"
 docker run --rm --user "$(id -u):$(id -g)" \
   -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
   -v "${BLOOD_CACHE}:/home/dev/.cache/blood" \
-  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.26 \
+  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.28 \
   sh -lc 'blood check'
 ```
 
@@ -119,13 +126,13 @@ Build a release binary and run native tests with the same cache mount:
 docker run --rm --user "$(id -u):$(id -g)" \
   -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
   -v "${BLOOD_CACHE}:/home/dev/.cache/blood" \
-  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.26 \
+  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.28 \
   sh -lc 'blood --version && blood check && blood build --release daemon.main -o /tmp/zd-daemon'
 
 docker run --rm --user "$(id -u):$(id -g)" \
   -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
   -v "${BLOOD_CACHE}:/home/dev/.cache/blood" \
-  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.26 \
+  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.28 \
   sh -lc 'blood test --engine native packages/runtime/ws_session'
 ```
 
@@ -134,6 +141,11 @@ the container UID owns the mounted cache. If the host user has a different UID/G
 `dev`, rebuild with matching `--build-arg DEV_UID="$(id -u)" --build-arg DEV_GID="$(id -g)"`; if you
 cannot rebuild, pass `--user "$(id -u):$(id -g)"` and keep `HOME=/home/dev` and
 `BLOOD_CACHE_DIR=/home/dev/.cache/blood` with a cache directory owned by that host UID.
+
+Non-gating performance recipes live beside the benchmark suite: `just bench-save` /
+`just bench-compare` wrap `blood bench --save` / `--compare` over the pure `bench_*` functions in
+`bench/benchmarks.blood`, and `just bench-profile` wraps `blood profile --release --alloc` over a
+Blood entry; see [`docs/guides/development.md`](../../docs/guides/development.md#focused-checks-and-just-recipes).
 
 ### Privileged tests / root-owned checkouts
 
@@ -145,7 +157,7 @@ the dev cache:
 ```sh
 docker run --rm --user 0:0 -e HOME=/root -e BLOOD_CACHE_DIR=/root/.cache/blood \
   -v zerodeck-priv-blood-cache:/root/.cache/blood \
-  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.26 \
+  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.28 \
   sh -lc 'blood test --engine native'
 ```
 
@@ -157,8 +169,8 @@ user.
 
 ## Build Cache (`$HOME/.cache/blood`)
 
-Blood `0.0.26` stores its workspace cache under `$BLOOD_CACHE_DIR` (default `$HOME/.cache/blood`),
-in `v1/ws/<key>/f<CACHE_FORMAT>/` (`f43/` for `0.0.26`), and fetched packages with their provenance
+Blood `0.0.28` stores its workspace cache under `$BLOOD_CACHE_DIR` (default `$HOME/.cache/blood`),
+in `v1/ws/<key>/f<CACHE_FORMAT>/` (`f47/` for `0.0.28`), and fetched packages with their provenance
 receipts in `v1/pkgs/` (the old in-checkout `.blood/` cache was removed in `0.0.23`; `just` still
 uses `.blood/bin/` and `.blood/dto-gen-out/` for built scratch binaries and DTO output). Keep the
 cache outside the checkout, create the host directory before binding it (otherwise Docker creates
@@ -174,11 +186,11 @@ mkdir -p "${BLOOD_CACHE}"
 docker run --rm --user "$(id -u):$(id -g)" -e HOME=/home/dev \
   -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
   -v "${BLOOD_CACHE}:/home/dev/.cache/blood" \
-  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.26 sh -lc 'blood check'
+  -v "$PWD":/workspace -w /workspace zerodeck-blood-dev:0.0.28 sh -lc 'blood check'
 ```
 
 This lets repeated checks, tests, builds and offline `blood check`/`blood map` reuse cached
-artifacts. Do not run concurrent containers against the same cache directory: Blood `0.0.26` can
+artifacts. Do not run concurrent containers against the same cache directory: Blood `0.0.28` can
 fail with `error: source was superseded by a newer owner` or a missing `k2/journal` entry. Use a
 separate `ZERODECK_BLOOD_CACHE` per parallel job, or serialize shared runs (`scripts/dev.sh` takes a
 `flock` lock before its build).
@@ -186,6 +198,19 @@ separate `ZERODECK_BLOOD_CACHE` per parallel job, or serialize shared runs (`scr
 Run `blood pkg fetch` once inside the container (online) to populate `v1/pkgs/` for the locked
 packages; afterwards `BLOOD_OFFLINE=1 blood pkg fetch`, `blood check` and the native suite work from
 the mounted cache.
+
+### Cold rebuild after the `0.0.26` -> `0.0.27`/`0.0.28` cache-format bump
+
+Blood `0.0.27` bumped `CACHE_FORMAT` from 43 to 47 and `0.0.28` keeps `f47`. The old
+`v1/ws/<key>/f43/` workspace entries are not reused, so the first `blood check`, `blood test`, or
+release build after moving from a `0.0.26` cache is a full cold rebuild. Measured in
+`zerodeck-blood-dev:0.0.28` on a 2-vCPU Linux x86_64 host, fresh cache (only `v1/pkgs`/`git`/`toolchain`
+populated) at commit `f324d22`: `blood build --release --opt z daemon.main` took **44.7 s** cold and
+**1.2 s** warm (rebuilt bytes identical; cache 307 MiB); the same daemon cold build under
+`zerodeck-blood-dev:0.0.26` took 45.8 s. After the first build, `f47` objects are reused; delete old
+`f43/` directories to reclaim disk once the new toolchain is validated. The 0.0.27 2-/4-shard
+`Release` tiers and compiler/store speedups plus the 0.0.28 store/test-selection changes (#12426,
+#12427) improve build/test turnaround, not runtime output.
 
 ## Policy checks
 
@@ -197,15 +222,18 @@ The package graph, license/source and version policy now live in Blood tools:
   and pinned source/hash metadata.
 - `zerodeck-release versions check` (`apps/release`) checks the declared version markers;
   `just sync-release-locks` runs `zerodeck-release versions sync` after a manual `VERSION` change.
-- `python3 tools/test-check-symbol-floor.py` runs the ELF symbol-floor fixtures.
-- `python3 tools/blood-pin.py check` verifies every Blood toolchain pin consumer matches
-  `tools/blood/toolchain.env`; `python3 tools/test-blood-pin.py` unit-tests the pin tool (both run
-  through `just lint-infra` / `just _toolchain-sync` and `just _tools-tests`).
+- `zerodeck-policy symbol-floor` (`apps/policy`) enforces the ELF64 `GLIBC`/`OPENSSL`/`GLIBCXX`
+  symbol-version ABI floor; its fixtures run with `blood test --engine native apps/policy`.
+- `zerodeck-policy sysroot-sync` (`apps/policy`) verifies the duplicated `glibc-sysroot` stage
+  and sysroot block stay in sync (run by `just lint-infra`).
+- `zerodeck-release pin check` verifies every Blood toolchain pin consumer matches
+  `tools/blood/toolchain.env`; its unit tests live in `apps/release` and run with
+  `blood test --engine native apps/release` (`just check-blood`). `just blood-pin-check` runs the
+  check locally and `just lint-infra` includes it.
 
 Run them through `just check-policy` (also included in `just check` and `just check-blood`, with
 the required `blood` CI job running `just check-blood`). The tools build to `.blood/bin/zerodeck-policy`
-and `.blood/bin/zerodeck-release`; `tools/check-symbol-floor.sh` and
-`tools/check-sysroot-sync.sh` remain shell CI gates.
+and `.blood/bin/zerodeck-release`.
 
 ## Pre-1.0 Upgrade Discipline & Empirical Notes
 
@@ -213,30 +241,30 @@ Blood is pre-1.0. Keep compiler upgrades isolated from functional pull requests,
 `toolchain` in `workspace.blood`, `toolchain.env`, digest-pinned base images,
 `just lint-infra`, or `zerodeck-release versions check`.
 
-Empirical Blood `0.0.26` behavior observed in this repository:
+Empirical Blood `0.0.28` behavior observed in this repository:
 
 - **`--fuzz` and `--seeds` are not combinable:** `blood test` rejects combining
   `--seeds START:COUNT` and `--fuzz <sec>s` in one invocation. Seed-only `(seed: u64)` tests run
   with `--seeds` (and are skipped with `no matching tests` / exit `2` under `--fuzz`). Tests with
   `(seed: u64, word: u64)` or `(seed: u64, mut t: std.Tape)` run in the VM `--fuzz` lane.
-  `just fuzz-all` runs the lanes independently through `tools/fuzz-check.py`, failing closed on
+  `just fuzz-all` runs the lanes independently through `zerodeck-policy fuzz-gate`, failing closed on
   `executed=0`, `failed>0`, or `refused>0`.
-- **`blood lint` is advisory only:** it exits non-zero on Blood `0.0.26` style advisories and is
+- **`blood lint` is advisory only:** it exits non-zero on Blood `0.0.28` style advisories and is
   not part of CI gates.
 - **`BLOOD_OFFLINE=1` requires a warm cache:** run `blood pkg fetch` online once before offline
   `blood pkg fetch`, `blood check`, or `blood test`.
 - **Recursive test discovery:** `blood test` discovers `test` blocks in any subdirectory of the
-  target package. Plain `blood test` has no runtime skip state, so use `tools/test-harness.py` to
+  target package. Plain `blood test` has no runtime skip state, so use `zerodeck-policy test-gate` to
   surface and classify `BLOOD_TEST_SKIP_V1` runtime skips.
 
 ### Workaround Register
 
-| Workaround | Reason (Blood `0.0.26`) | Removal criterion |
+| Workaround | Reason (Blood `0.0.28`) | Removal criterion |
 |---|---|---|
-| `tools/test-harness.py` + `BLOOD_TEST_SKIP_V1` marker | Only compile-time `@skip` exists; no runtime skip annotation | Blood gains first-class runtime skip reporting |
-| Split `--seeds` / `--fuzz` lanes + `tools/fuzz-check.py` | `--seeds` and `--fuzz` cannot be combined; `no matching tests` exits `2` | Blood combines seed + fuzz lanes or reports structured zero-test failure |
-| `blood lint` excluded from CI gates | Exits non-zero on Blood `0.0.26` style advisories | Compiler lint exits cleanly on repo code or supports advisory mode |
-| `BLOOD_TEST_VM=1` filtering in `tools/test-harness.py` | Workspace `--engine vm` refuses host-effect tests and 4 tests above the 64 MiB VM byte cap | VM lane handles host-effect skipping and larger buffers natively |
+| `zerodeck-policy test-gate` + `BLOOD_TEST_SKIP_V1` marker | Only compile-time `@skip` exists; no runtime skip annotation | Blood gains first-class runtime skip reporting |
+| Split `--seeds` / `--fuzz` lanes + `zerodeck-policy fuzz-gate` | `--seeds` and `--fuzz` cannot be combined; `no matching tests` exits `2` | Blood combines seed + fuzz lanes or reports structured zero-test failure |
+| `blood lint` excluded from CI gates | Exits non-zero on Blood `0.0.28` style advisories | Compiler lint exits cleanly on repo code or supports advisory mode |
+| `BLOOD_TEST_VM=1` filtering in `zerodeck-policy test-gate` | Workspace `--engine vm` refuses host-effect tests and 4 tests above the 64 MiB VM byte cap | VM lane handles host-effect skipping and larger buffers natively |
 | Minimal ANSI canvas in `packages/terminal` | `pkg/tui` is not available offline in the pinned package cache | `pkg/tui` is pinned, license-reviewed, and available offline |
 | Bookworm glibc sysroot (`BLOOD_CC`, `BLOOD_DIRECT_LD=0`) | Host Ubuntu 26.04 glibc/OpenSSL exceeds the `debian:bookworm-slim` runtime ABI floor | Runtime base image meets or exceeds builder ABI floor, or Blood ships portable target linking |
 | Separate cache directories / `flock` serialization | Concurrent `blood` runs sharing one cache hit `source was superseded by a newer owner` or missing `k2/journal` | Blood adds safe concurrent cache locking |
@@ -245,22 +273,21 @@ Empirical Blood `0.0.26` behavior observed in this repository:
 
 `toolchain.env` is the single source of truth for the pinned Blood compiler.
 Every consumer (`tools/blood/Dockerfile`, `Dockerfile` `blood` stage, `justfile`, `scripts/dev.sh`,
-`.github/actions/blood-image`, `tools/blood-pin.py`) reads it; `workspace.blood` must keep
+`.github/actions/blood-image`, `zerodeck-release pin`) reads it; `workspace.blood` must keep
 `toolchain: "<BLOOD_VERSION>"` in sync and `just lint-infra` verifies every consumer with
-`python3 tools/blood-pin.py check`.
+`just blood-pin-check` (`zerodeck-release pin check`).
 
 Bump the pin with the tested upgrade tool instead of editing copied literals by hand:
 
 ```bash
 just blood-pin                    # show version, digests, commit and image tag
-just blood-upgrade 0.0.26         # rewrite pin, workspace.blood and the prose allowlist
-just blood-upgrade 0.0.26 --dry-run  # extra args are forwarded to tools/blood-pin.py
-# offline: python3 tools/blood-pin.py upgrade 0.0.26 --sums-file SHA256SUMS.txt
+just blood-upgrade 0.0.28         # rewrite pin, workspace.blood and the prose allowlist
+just blood-upgrade 0.0.28 --dry-run  # extra args are forwarded to `zerodeck-release pin upgrade`
+# offline: just release pin upgrade 0.0.28 --sums-file SHA256SUMS.txt
 just blood-pin-check              # verify consumers (also runs in `just lint-infra`)
-python3 tools/test-blood-pin.py   # pin tool unit tests
 ```
 
-`tools/blood-pin.py upgrade <version>`:
+`zerodeck-release pin upgrade <version>`:
 
 - validates the new version is strict SemVer greater than the current pin;
 - resolves both tarball digests from the release `SHA256SUMS.txt` (or `--sums-file PATH` offline;
@@ -273,21 +300,41 @@ python3 tools/test-blood-pin.py   # pin tool unit tests
   `tools/blood/README.md`, `frontend/src/protocol/README.md`, `website/src/**/*.{astro,ts,tsx}`,
   `.github/**` templates/actions/workflows and `Dockerfile` comments), prints per-file replacement
   counts, and lists leftovers to review; fixture tests (`apps/policy/*_tests.blood`,
-  `bench/tests/report_tests.blood`, `packages/runtime/replay/dedup_key.blood`, `tools/test-*.py`)
+  `bench/report_tests.blood`, `packages/runtime/replay/dedup_key.blood`, `tools/test-*.py`)
   and `notes/` are never touched, and measured-version prose in
   `docs/architecture/performance-budget.md` is never rewritten (it is reported for manual review);
 - supports `--dry-run` to print the plan without writing.
 
-After the upgrade, follow the printed next steps:
+After the upgrade, follow the printed next steps in this verified order:
 
 1. Rebuild both images (`just setup`, or the two `docker build` commands) and verify
    `blood --version` matches `just blood-pin`.
-2. Run `blood pkg update` in the new image to refresh `package.lock`, and review the diff across
-   the 43 DTO files plus `index.ts` (44 generated TS files in `frontend/src/protocol/generated/`)
-   and any changed `pkg/*` APIs (`pkg/http`, `pkg/verify`).
-3. Run `python3 tools/blood-pin.py sync-licenses` to mirror the Blood commit into
-   `package-licenses.json` (including the top-level `license_source` sentence); a changed
-   `blake3:` hash is printed and fails closed unless reviewed and rerun with `--force-hashes`.
-4. Re-run the gates: `just check-blood`, `just check-policy` and `just lint-infra` (which includes
-   `tools/blood-pin.py check`), and re-measure `ldd` plus the `GLIBC_`/`OPENSSL_` symbol floor.
-5. Regenerate the badge with `node website/scripts/generate-badge.mjs`.
+2. Update `workspace.blood`: every root `Grant` requires a 0.0.27+ `source: .Blood` (or
+   `.Git { url, path? }`) field. Add `source` only after the pin names the new toolchain, because
+   0.0.26 rejects `Grant.source` while 0.0.27+ reject a `Grant` without it.
+3. In the new image run `blood pkg update`, then `blood pkg fetch` (online once, then verify
+   `BLOOD_OFFLINE=1 blood pkg fetch`), and review the `package.lock` diff (including any promoted
+   direct `Dep` that gains a `ref` pin).
+4. Run the migration dry-run, then apply with `--allow-dirty` because the pin/lock changes are
+   already on disk: `blood rewrite --to <version> --from <old> --apply --allow-dirty`. Rewrite
+   notes are advisory — in the 0.0.28 rehearsal 195/200 were false positives — so validate against
+   `blood check` errors instead of applying every note site.
+5. Review every changed `package.lock` entry, then mirror the commit and hashes into
+   `package-licenses.json` with
+   `just release pin sync-licenses --force-hashes` (without `--force-hashes` the tool
+   fails closed on each changed `blake3:` hash). Inspect the updated `license_source` sentence too.
+6. Apply release-mandated capability and policy changes. For 0.0.27+ `http.Duplex`/`StreamApp`
+   callers such as `gateway_http`, the `tls.Tls` capability is now explicit:
+   add `Dep { name: "tls", source: .Blood, caps: [.Fs] }`, thread `needs { tls.Tls }` through the
+   affected functions, provide `tls.Disabled` at roots and tests, remove the old transitive
+   `Grant { via: ["http", "tls"] }`, and update `apps/policy` to allow the narrow `tls` capability
+   dependency for `gateway_http`/`daemon` while keeping unaudited TLS/crypto dependencies and tokens
+   banned. The policy parser also validates `Grant.source` and `Dep.source` against the 0.0.27+
+   grammar (`.Blood`, `.Git { url, path? }`, and `.Path { path }` for workspace-relative deps).
+7. Re-run the gates: `just check-blood`, `just check-policy` (including the workspace-grant
+   allowlist), and `just lint-infra` (which includes `just blood-pin-check`); run
+   `just docs-links` if docs changed, and re-measure `ldd` plus the `GLIBC_`/`OPENSSL_` symbol floor
+   and any versioned size/timing numbers in docs. Re-run DTO parity if package APIs changed
+   (currently 43 DTO files plus `index.ts`, 44 generated TS files).
+8. Update CI/smoke fixtures that hard-code the old Blood version, then regenerate the badge with
+   `zerodeck-release website badge`.

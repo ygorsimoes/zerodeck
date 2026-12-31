@@ -5,11 +5,11 @@
 namespace inventory
 
 /// Managed `loader.json` root key for plugin display order.
-pub const SETTINGS_PLUGIN_ORDER_KEY: str = "pluginOrder"
+priv const SETTINGS_PLUGIN_ORDER_KEY: str = "pluginOrder"
 /// Managed `loader.json` root key for the disabled plugin list.
-pub const SETTINGS_DISABLED_PLUGINS_KEY: str = "disabledPlugins"
+priv const SETTINGS_DISABLED_PLUGINS_KEY: str = "disabledPlugins"
 /// Legacy `loader.json` root key for the disabled plugin list.
-pub const SETTINGS_LEGACY_DISABLED_KEY: str = "disabled_plugins"
+priv const SETTINGS_LEGACY_DISABLED_KEY: str = "disabled_plugins"
 
 /// Key-value pair in a JSON-like settings object.
 @derive(Eq)
@@ -33,7 +33,7 @@ pub enum SettingValue {
 
 /// Expected type declared by a plugin settings schema.
 @derive(Copy, Eq)
-pub enum SettingType {
+priv enum SettingType {
     Bool,
     Int,
     Float,
@@ -64,7 +64,7 @@ pub struct SettingSchema {
 
 /// Typed errors for dotted-path settings operations and schema validation.
 @derive(Eq)
-pub enum SettingsError {
+priv enum SettingsError {
     EmptyPath,
     EmptySegment { path: str },
     NonObjectIntermediate { prefix: str, path: str },
@@ -122,7 +122,7 @@ priv fn set_find_index(entries: Vec<SettingEntry>, key: str) -> Option<u64> {
 }
 
 /// Reads a top-level entry from an object's entry list.
-pub fn object_get(entries: Vec<SettingEntry>, key: str) -> Option<SettingValue> {
+priv fn object_get(entries: Vec<SettingEntry>, key: str) -> Option<SettingValue> {
     match set_find_index(entries, key) {
         .Some(i) => .Some(entries[i].value.clone()),
         .None => .None,
@@ -130,7 +130,7 @@ pub fn object_get(entries: Vec<SettingEntry>, key: str) -> Option<SettingValue> 
 }
 
 /// Inserts or replaces a top-level entry in an object's entry list.
-pub fn object_set(entries: Vec<SettingEntry>, key: str, value: SettingValue) -> Vec<SettingEntry> {
+priv fn object_set(entries: Vec<SettingEntry>, key: str, value: SettingValue) -> Vec<SettingEntry> {
     let out = Vec.with_capacity<SettingEntry>(entries.len() + 1u64)
     let replaced = false
     for entry in entries {
@@ -148,7 +148,7 @@ pub fn object_set(entries: Vec<SettingEntry>, key: str, value: SettingValue) -> 
 }
 
 /// Removes a top-level entry, returning `(next_entries, removed_value)`.
-pub fn object_remove(
+priv fn object_remove(
     entries: Vec<SettingEntry>,
     key: str,
 ) -> (Vec<SettingEntry>, Option<SettingValue>) {
@@ -167,7 +167,7 @@ pub fn object_remove(
 /// Reads a value by dotted key path.
 ///
 /// Returns `None` when missing, malformed, or traversing a non-object intermediate value.
-pub fn get_path(entries: Vec<SettingEntry>, dotted_key: str) -> Option<SettingValue> {
+priv fn get_path(entries: Vec<SettingEntry>, dotted_key: str) -> Option<SettingValue> {
     let .Ok(segments) = parse_dotted_segments(dotted_key) else {
         return .None
     }
@@ -216,7 +216,7 @@ priv fn set_insert_at(
 /// Sets a value by dotted key path, creating missing intermediate objects.
 ///
 /// Rejects empty segments and non-object intermediate values without mutating the input list.
-pub fn set_path(
+priv fn set_path(
     entries: Vec<SettingEntry>,
     dotted_key: str,
     value: SettingValue,
@@ -226,7 +226,7 @@ pub fn set_path(
 }
 
 /// Like `set_path`, but also rejects lifecycle-managed keys in `loader.json`.
-pub fn set_loader_setting_path(
+priv fn set_loader_setting_path(
     entries: Vec<SettingEntry>,
     dotted_key: str,
     value: SettingValue,
@@ -239,7 +239,7 @@ pub fn set_loader_setting_path(
 
 /// Pure update-planning semantics: returns `None` when the proposed
 /// map equals the current map, so adapters skip disk writes on no-ops.
-pub fn prepare_update_diff(
+priv fn prepare_update_diff(
     current: Vec<SettingEntry>,
     next: Vec<SettingEntry>,
 ) -> Option<Vec<SettingEntry>> {
@@ -347,7 +347,7 @@ priv fn set_validate_value(spec: SettingFieldSpec, value: SettingValue) -> Resul
 /// - fills missing fields from `default_value` when provided
 /// - rejects missing required fields without defaults
 /// - checks value types (no implicit bool->int coercion) and numeric/length limits
-pub fn validate_and_normalize(
+priv fn validate_and_normalize(
     schema: SettingSchema,
     root: SettingValue,
 ) -> Result<Vec<SettingEntry>, SettingsError> {

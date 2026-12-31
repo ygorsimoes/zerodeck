@@ -150,43 +150,10 @@ priv fn w_chown(path: str) needs { std.sys.Process } {
 }
 
 priv fn w_make_config(root: str, cef_url: str, disable_cef: bool) -> DaemonConfig needs { std.sys.Fs } {
-    let is_root = w_is_root()
-    let upd_root = if w_is_root() { 65534u32 } else { 0u32 }
-    let base_gid = if w_is_root() { 65534u32 } else { 0u32 }
-    let host_uid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
-    let host_gid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
-    let _ = upd_root
-    let _ = base_gid
-    DaemonConfig {
-        host: "127.0.0.1",
-        port: 0u16,
-        unprivileged_path: root.clone(),
-        privileged_path: root.clone(),
-        user_home: root.clone(),
-        plugins_dir: "${root}/plugins",
-        settings_dir: "${root}/settings",
-        runtime_dir: "${root}/data",
-        log_dir: "${root}/logs",
-        python_bin: resolve_python_bin(.None),
-        python_host_dir: resolve_python_host_dir(.None),
-        version: "0.1.7",
-        build_id: "wiring-test",
-        invocation_id: "wiring-invocation",
-        safe_mode: false,
-        check_config: false,
-        healthcheck: false,
-        frontend_dir: .None,
-        update_status_path: .None,
-        host_user: .None,
-        host_uid,
-        host_gid,
-        host_groups: Vec.new<u32>(),
-        update_root: root.clone(),
-        controller_path: "${root}/bin/zerodeckctl",
-        cef_debugger_base_url: cef_url.clone(),
-        cef_frontend_base_url: "http://127.0.0.1:1337".clone(),
-        disable_cef,
-    }
+    let cfg = test_daemon_config(root, 0u16, "wiring-test", "wiring-invocation");
+    cfg.cef_debugger_base_url = cef_url.clone();
+    cfg.disable_cef = disable_cef;
+    cfg
 }
 
 priv fn w_prepare_dirs(root: str, cfg: DaemonConfig) needs { std.sys.Fs, std.sys.Process } {
@@ -204,14 +171,7 @@ priv fn w_prepare_dirs(root: str, cfg: DaemonConfig) needs { std.sys.Fs, std.sys
 }
 
 priv fn w_gateway_cfg(python_ready: bool) -> gateway_http.GatewayConfig {
-    gateway_http.GatewayConfig {
-        version: "0.1.7".clone(),
-        build_id: "wiring-test".clone(),
-        python_host_ready: python_ready,
-        safe_mode: false,
-        invocation_id: "wiring-invocation".clone(),
-        auth_token: W_AUTH.clone(),
-    }
+    test_gateway_cfg("wiring-test".clone(), "wiring-invocation".clone(), W_AUTH.clone(), python_ready, false)
 }
 
 priv fn w_loader(cfg: DaemonConfig, python_ready: bool, cef: bool) -> CallCoordinator needs { std.sys.Fs, storage.SafeFs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
@@ -284,6 +244,7 @@ priv fn w_pump(
     std.sys.Unix,
     storage.SafeFs,
     tls_native.TlsClient,
+    tls.Tls,
 } {
     let settings_persist_retry = SettingsPersistRetry.new()
     let t = 0u64
@@ -314,8 +275,8 @@ priv fn w_pump(
             .Err(_) => {}
         }
         poll_workers(mut workers, mut coord, mut ws_loop, now_ns)
-        reconcile_plugin_workers(mut coord, mut workers, cfg.clone())
-        persist_settings_if_dirty(mut coord, cfg.settings_dir.clone(), mut settings_persist_retry, now_ns)
+        reconcile_plugin_workers(mut coord, mut workers, cfg)
+        persist_settings_if_dirty(mut coord, cfg.settings_dir, mut settings_persist_retry, now_ns)
         t = t + 1u64
     }
 }
@@ -345,13 +306,14 @@ priv fn w_upgrade(
     std.sys.Unix,
     storage.SafeFs,
     tls_native.TlsClient,
+    tls.Tls,
 } {
     let req = "GET /ws?auth=${W_AUTH}&session=wiring-session HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
     let data = std.bytes.of_str(req)
     let _ = w_send_nb(mut client, data.view_of())
     let deadline = std.sys.Clock.now() + W_WAIT_NS
     while std.sys.Clock.now() < deadline {
-        w_pump(mut server, mut ws_loop, queue, mut workers, mut coord, cfg.clone(), 1u64)
+        w_pump(mut server, mut ws_loop, queue, mut workers, mut coord, cfg, 1u64)
         let _ = w_recv(mut client, 65536u64)
         if w_find_header_end(client.rx.view_of()) is .Some(_) {
             break
@@ -393,12 +355,13 @@ priv fn w_roundtrip(
     std.sys.Unix,
     storage.SafeFs,
     tls_native.TlsClient,
+    tls.Tls,
 } {
     let _ = w_send_ws_text(mut client, text)
     let received = Vec.new<str>()
     let deadline = std.sys.Clock.now() + W_WAIT_NS
     while received.len() == 0u64 && std.sys.Clock.now() < deadline {
-        w_pump(mut server, mut ws_loop, queue, mut workers, mut coord, cfg.clone(), 1u64)
+        w_pump(mut server, mut ws_loop, queue, mut workers, mut coord, cfg, 1u64)
         let _ = w_recv(mut client, 65536u64)
         let frame = w_next_frame(mut client)
         if frame is .Some(t) {
@@ -418,13 +381,7 @@ priv fn w_open_server(queue: gateway_http.WsDetachQueue) -> Option<gateway_http.
     std.sys.Clock,
     std.sys.Signals,
 } {
-    let srv_cfg = gateway_http.GatewayServerConfig {
-        host: "127.0.0.1".clone(),
-        port: 0u16,
-        max_conns: 16u64,
-        drain_ms: 12000u64,
-        tick_ms: 5u64,
-    }
+    let srv_cfg = test_server_cfg(16u64, 12000u64)
     let opened: Option<gateway_http.GatewayServer> = try {
         let s = gateway_http.GatewayServer.open(srv_cfg, w_gateway_cfg(true), queue)?
         .Some(move s)
@@ -448,7 +405,7 @@ priv fn w_read_text_or(path: str, fallback: str) -> str needs { std.sys.Fs } {
 
 priv fn w_sha256(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let bytes = std.sys.Fs.read(path)?
-    archives.sha256_hex(bytes.view_of())
+    hash.sha256_hex(bytes.view_of())
 }
 
 priv fn w_json_error_name(text: str) -> str {
@@ -507,6 +464,7 @@ priv fn w_ws_call(
     std.sys.Unix,
     storage.SafeFs,
     tls_native.TlsClient,
+    tls.Tls,
 } {
     let text = "{\"type\":0,\"id\":${id},\"route\":${std.json.encode(route)},\"args\":${args_json}}"
     let replies = w_roundtrip(mut server, mut ws_loop, queue, mut workers, mut coord, cfg, mut client, text)
@@ -517,7 +475,7 @@ priv fn w_ws_call(
 }
 
 test "live daemon WS plugin install/list/disable/enable/uninstall with fixture zip and tar" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestNativeHostsDisabled } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-wiring-plugins")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -615,48 +573,73 @@ test "live daemon WS plugin install/list/disable/enable/uninstall with fixture z
     }
 }
 
-priv fn w_copy_script(src: str, dest: str, replacement: Option<str>) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let raw = std.sys.Fs.read(src)?
-    let text = std.bytes.to_str(raw.view_of())?
-    let script = match replacement {
-        .Some(value) => text.replace("__ROOT__", value),
-        .None => text,
+priv fn w_build_fixture(pkg_dir: str, entry: str, dest: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let abs_dest: str = dest.clone()
+    let cmd = std.sys.command("blood".clone())
+    std.sys.in_dir(mut cmd, pkg_dir.clone())
+    std.sys.arg(mut cmd, "build".clone())
+    std.sys.arg(mut cmd, "--offline".clone())
+    std.sys.arg(mut cmd, entry.clone())
+    std.sys.arg(mut cmd, "-o".clone())
+    std.sys.arg(mut cmd, abs_dest)
+    let out = std.sys.Process.run_status(cmd)?
+    let ok: bool = match out.status {
+        .Code { code } => code == 0u8,
+        _ => false,
     }
-    let bytes = std.bytes.of_str(script)
-    std.sys.Fs.write(dest.clone(), bytes.clone())?
+    assert ok
     w_chmod(dest, 0o755u32)
-    bytes
 }
 
-priv fn w_python_ok(python_bin: str, script: str, arg: str) -> bool needs { std.sys.Process } {
-    let argv = Vec.with_capacity<str>(4u64)
-    argv.push(python_bin.clone())
-    argv.push("-c".clone())
-    argv.push(script.clone())
-    argv.push(arg.clone())
-    let cmd = std.sys.argv_command(argv)
-    cmd.stdout = std.sys.Stream.Null
-    cmd.stderr = std.sys.Stream.Null
-    match (try std.sys.Process.run_status(cmd)) {
-        .Ok(out) => match out.status {
-            .Code { code } => code == 0u8,
-            _ => false,
-        },
+priv fn w_json_field_raw(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(f) => f.to_owned().encode(),
+        .None => "null".clone(),
+    }
+}
+
+priv fn w_expire_admin_plan(plan_path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let text_opt: Option<str> = try std.sys.Fs.read_text(plan_path.clone())
+    let text = match text_opt {
+        .Some(t) => t,
+        .None => return false,
+    }
+    let d = match (try std.json.Value.parse(text)) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let now = admin_now_secs().to_i64()
+    let created = now - 400i64
+    let expires = now - 100i64
+    let updated = "{\"schema\":1,\"id\":${w_json_field_raw(d.clone(), "id")},\"operation_id\":${w_json_field_raw(d.clone(), "operation_id")},\"action\":${w_json_field_raw(d.clone(), "action")},\"from\":${w_json_field_raw(d.clone(), "from")},\"target\":${w_json_field_raw(d.clone(), "target")},\"source_generation\":${w_json_field_raw(d.clone(), "source_generation")},\"source_anchor\":${w_json_field_raw(d.clone(), "source_anchor")},\"authorization\":${w_json_field_raw(d.clone(), "authorization")},\"created_at\":${created},\"expires_at\":${expires},\"authorized_at\":${w_json_field_raw(d.clone(), "authorized_at")},\"consumed\":${w_json_field_raw(d, "consumed")}}"
+    match (try std.sys.Fs.write(plan_path, std.bytes.of_str(updated))) {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn w_write_stale_operation(op_path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let now = admin_now_secs().to_i64()
+    let started = now - 901i64
+    let op = "{\"schema\":1,\"id\":\"33333333-3333-4333-8333-333333333333\",\"plan_id\":\"11111111-1111-4111-8111-111111111111\",\"action\":{\"kind\":\"switch\",\"target\":{\"kind\":\"stable\"}},\"phase\":\"applying\",\"progress\":null,\"message\":null,\"started_at\":${started},\"finished_at\":null,\"error\":null}"
+    match (try std.sys.Fs.write(op_path, std.bytes.of_str(op))) {
+        .Ok(()) => true,
         .Err(_) => false,
     }
 }
 
 test "live daemon WS admin routes plan-window authorize apply-env operation and lease projection" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestNativeHostsDisabled } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-wiring-admin")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
         let cfg = w_make_config(root.clone(), "http://127.0.0.1:8080".clone(), true)
         w_prepare_dirs(root.clone(), cfg.clone())
         let controller = "${root}/bin/zerodeckctl"
-        let _ = w_copy_script("tests/fixtures/plugins/fake_admin_controller.py", controller.clone(), .None)?
+        w_build_fixture("tests/fixtures/plugins/fake_admin_controller", "fake_admin_controller.main", controller.clone())?
         let systemctl = "${root}/bin/fake-systemctl"
-        let _ = w_copy_script("tests/fixtures/plugins/fake_systemctl.py", systemctl.clone(), .Some(root.clone()))?
+        w_build_fixture("tests/fixtures/plugins/fake_systemctl", "fake_systemctl.main", systemctl.clone())?
+        std.sys.Fs.write("${systemctl}.root", std.bytes.of_str(root.clone()))?
 
         provide { FsGatewayAssets(cfg.plugins_dir.clone(), .None, cfg.runtime_dir.clone()), gateway_http.NoGatewayBackend } {
             let queue = gateway_http.WsDetachQueue.new()
@@ -733,8 +716,7 @@ test "live daemon WS admin routes plan-window authorize apply-env operation and 
             assert !(std.sys.Fs.exists("${root}/state/admin-apply.env")? is true)
 
             // an expired plan is rejected by the admin window before apply
-            let expired_script = "import json,sys,time; p=sys.argv[1]; d=json.load(open(p)); d['created_at']=int(time.time())-400; d['expires_at']=int(time.time())-100; open(p,'w').write(json.dumps(d))"
-            assert w_python_ok(cfg.python_bin.clone(), expired_script.clone(), plan_path.clone())
+            assert w_expire_admin_plan(plan_path.clone())
             let apply_expired = w_ws_call(mut server, mut ws_loop, queue, mut workers, mut coord, cfg.clone(), mut client, 7u64, "zerodeck/system/apply", "[\"11111111-1111-4111-8111-111111111111\"]")
             assert w_json_error_name(apply_expired) == "AdminRejected"
             assert apply_expired.contains("expired")
@@ -788,8 +770,7 @@ test "live daemon WS admin routes plan-window authorize apply-env operation and 
             assert st4.contains("\"pending_plan\":null")
 
             // a 900 s old uncommitted operation projects as Failed by the pure admin window
-            let lease_script = "import json,sys,time; p=sys.argv[1]; now=int(time.time()); op={'schema':1,'id':'33333333-3333-4333-8333-333333333333','plan_id':'11111111-1111-4111-8111-111111111111','action':{'kind':'switch','target':{'kind':'stable'}},'phase':'applying','progress':None,'message':None,'started_at':now-901,'finished_at':None,'error':None}; open(p,'w').write(json.dumps(op))"
-            assert w_python_ok(cfg.python_bin.clone(), lease_script.clone(), "${root}/state/admin-operation.json")
+            assert w_write_stale_operation("${root}/state/admin-operation.json")
             let st5 = w_ws_call(mut server, mut ws_loop, queue, mut workers, mut coord, cfg.clone(), mut client, 15u64, "zerodeck/system/status", "[]")
             assert st5.contains("\"phase\":\"failed\"")
             assert st5.contains("lease expired")
@@ -819,7 +800,7 @@ priv fn w_parse_port(raw: str) -> Option<u16> {
 priv fn w_wait_port_file(path: str, attempts: u64) -> Option<u16> needs { std.sys.Fs, std.sys.Clock } {
     let i = 0u64
     while i < attempts {
-        let text_opt: Option<str> = try std.sys.Fs.read_text(path.clone())
+        let text_opt: Option<str> = try std.sys.Fs.read_text(path)
         if text_opt is .Some(text) {
             if w_parse_port(text.clone()) is .Some(p) {
                 return .Some(p)
@@ -832,24 +813,18 @@ priv fn w_wait_port_file(path: str, attempts: u64) -> Option<u16> needs { std.sy
 }
 
 test "live daemon WS cef confirm/heartbeat driven by cef_cdp against loopback fake CDP server" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestNativeHostsDisabled } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-wiring-cef")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
         let port_file = "${root}/cdp.port"
-        let req = processes.SpawnRequest.new(resolve_python_bin(.None))
-        req.arg("-u".clone())
-        req.arg("tests/fixtures/plugins/fake_cdp_server.py".clone())
-        req.arg(port_file.clone())
-        req.env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        req.new_pgroup()
-        let child = req.spawn()?
-        let child_pid = child.pid
-        std.sys.Net.close_quiet(std.os.from_raw(child.out_fd))
-        std.sys.Net.close_quiet(std.os.from_raw(child.err_fd))
-        defer {
-            let _ = try processes.wait_kill_timeout(child_pid, 15i32, 2000u64)
-        }
+        let stop = std.sync.WaitFlag.new()
+        scope {
+            let srv = fork { serve_fake_cdp(port_file.clone(), stop) }
+            defer {
+                std.sync.WaitFlag.notify_all(stop)
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+            }
         let .Some(cdp_port) = w_wait_port_file(port_file, 200u64) else {
             assert false
             return
@@ -882,7 +857,7 @@ test "live daemon WS cef confirm/heartbeat driven by cef_cdp against loopback fa
             let context = ""
             let attempt = ""
             while attempts < 400u64 && attempt.len() == 0u64 {
-                w_pump(mut server, mut ws_loop, queue, mut workers, mut coord, cfg.clone(), 1u64)
+                w_pump(mut server, mut ws_loop, queue, mut workers, mut coord, cfg, 1u64)
                 let now_ns = std.sys.Clock.now()
                 match coord.cef_machine.clone() {
                     .Some(machine) => {
@@ -940,6 +915,8 @@ test "live daemon WS cef confirm/heartbeat driven by cef_cdp against loopback fa
             let invalid = w_ws_call(mut server, mut ws_loop, queue, mut workers, mut coord, cfg.clone(), mut client, 5u64, "zerodeck/cef/confirm", "[{\"instance\":1}]")
             assert w_json_error_name(invalid) == "ValueError"
         }
+        }
+        std.sync.WaitFlag.close(move stop)
     }
 }
 
@@ -989,7 +966,7 @@ test "startup reconciliation restores parked previous tree and removes unconfirm
 }
 
 test "live daemon WS remote plugin install enforces SHA-256 policy and downloads over loopback HTTP" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestNativeHostsDisabled } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-wiring-remote-plugin")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -1004,20 +981,13 @@ test "live daemon WS remote plugin install enforces SHA-256 policy and downloads
         w_chmod(served_zip.clone(), 0o644u32)
         let zip_sha = w_sha256(served_zip.clone())?
         let port_file = "${root}/http.port"
-        let req = processes.SpawnRequest.new(resolve_python_bin(.None))
-        req.arg("-u".clone())
-        req.arg("tests/fixtures/plugins/fake_http_server.py".clone())
-        req.arg(port_file.clone())
-        req.arg(serve_dir.clone())
-        req.env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        req.new_pgroup()
-        let child = req.spawn()?
-        let child_pid = child.pid
-        std.sys.Net.close_quiet(std.os.from_raw(child.out_fd))
-        std.sys.Net.close_quiet(std.os.from_raw(child.err_fd))
-        defer {
-            let _ = try processes.wait_kill_timeout(child_pid, 15i32, 2000u64)
-        }
+        let stop = std.sync.WaitFlag.new()
+        scope {
+            let srv = fork { serve_static_http(port_file.clone(), serve_dir.clone(), stop) }
+            defer {
+                std.sync.WaitFlag.notify_all(stop)
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+            }
         let .Some(http_port) = w_wait_port_file(port_file, 200u64) else {
             assert false
             return
@@ -1069,11 +1039,13 @@ test "live daemon WS remote plugin install enforces SHA-256 policy and downloads
             let un = w_ws_call(mut server, mut ws_loop, queue, mut workers, mut coord, cfg.clone(), mut client, 5u64, "loader/uninstall_plugin", "[\"FixturePlug\",true]")
             assert un.contains("\"type\":1")
         }
+        }
+        std.sync.WaitFlag.close(move stop)
     }
 }
 
 test "live daemon WS remote plugin install resolves DNS hostname via SystemResolver" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, dns_native.DnsHost, dns_native.NativeDns, gateway_fetch.SystemResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { storage.SafeFsHost, std.sys.Host, std.tasks.PoolTasks, processes.SpawnHost, notify.NotifyHost, dns_native.DnsHost, dns_native.NativeDns, gateway_fetch.SystemResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-wiring-remote-dns")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -1088,20 +1060,13 @@ test "live daemon WS remote plugin install resolves DNS hostname via SystemResol
         w_chmod(served_zip.clone(), 0o644u32)
         let zip_sha = w_sha256(served_zip.clone())?
         let port_file = "${root}/http.port"
-        let req = processes.SpawnRequest.new(resolve_python_bin(.None))
-        req.arg("-u".clone())
-        req.arg("tests/fixtures/plugins/fake_http_server.py".clone())
-        req.arg(port_file.clone())
-        req.arg(serve_dir.clone())
-        req.env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        req.new_pgroup()
-        let child = req.spawn()?
-        let child_pid = child.pid
-        std.sys.Net.close_quiet(std.os.from_raw(child.out_fd))
-        std.sys.Net.close_quiet(std.os.from_raw(child.err_fd))
-        defer {
-            let _ = try processes.wait_kill_timeout(child_pid, 15i32, 2000u64)
-        }
+        let stop = std.sync.WaitFlag.new()
+        scope {
+            let srv = fork { serve_static_http(port_file.clone(), serve_dir.clone(), stop) }
+            defer {
+                std.sync.WaitFlag.notify_all(stop)
+                let _ = std.tasks.Task.join_ok<()>(move srv)
+            }
         let .Some(http_port) = w_wait_port_file(port_file, 200u64) else {
             assert false
             return
@@ -1137,6 +1102,8 @@ test "live daemon WS remote plugin install resolves DNS hostname via SystemResol
             let un = w_ws_call(mut server, mut ws_loop, queue, mut workers, mut coord, cfg.clone(), mut client, 2u64, "loader/uninstall_plugin", "[\"FixturePlug\",true]")
             assert un.contains("\"type\":1")
         }
+        }
+        std.sync.WaitFlag.close(move stop)
     }
 }
 

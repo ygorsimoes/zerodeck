@@ -1,0 +1,192 @@
+/// Pure tests for `bench/rpc.blood` WebSocket envelope encoding/parsing, readiness payload
+/// checks, plugin set verification, echo payload verification, token redaction and timeout
+/// bounds. No subprocesses, no network, no capabilities.
+namespace bench
+
+test "encode_ws_call validates JSON array args and rejects invalid inputs" {
+    match encode_ws_call(7u64, "utilities/ping", "[]") {
+        .Ok(line) => {
+            assert line.contains("\"type\":0")
+            assert line.contains("\"id\":7")
+            assert line.contains("\"route\":\"utilities/ping\"")
+            assert line.contains("\"args\":[]")
+        }
+        .Err(_) => assert false,
+    }
+
+    assert encode_ws_call(1u64, "", "[]") is .Err { .. }
+    assert encode_ws_call(1u64, "utilities/ping", "{}") is .Err { .. }
+    assert encode_ws_call(1u64, "utilities/ping", "not-json") is .Err { .. }
+}
+
+test "encode_ws_ack encodes compact ack frame and parses as type 3 envelope" {
+    let ack = encode_ws_ack(42u64)
+    assert ack.contains("\"type\":3")
+    assert ack.contains("\"id\":42")
+    match parse_ws_envelope(ack) {
+        .Ok(env) => {
+            assert env.msg_type == 3i64
+            assert env.id == .Some(42u64)
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "parse_ws_envelope maps reply, error, discard, event and malformed frames" {
+    match parse_ws_envelope("{\"type\":1,\"id\":3,\"result\":\"pong\"}") {
+        .Ok(env) => {
+            assert env.msg_type == 1i64
+            assert env.id == .Some(3u64)
+            assert env.has_result
+            assert env.result_json == .Some("\"pong\"")
+            assert !env.has_error
+        }
+        .Err(_) => assert false,
+    }
+
+    match parse_ws_envelope("{\"type\":-1,\"id\":4,\"error\":{\"name\":\"E\",\"message\":\"bad\"}}") {
+        .Ok(env) => {
+            assert env.msg_type == -1i64
+            assert env.id == .Some(4u64)
+            assert env.has_error
+            assert !env.has_result
+            let .Some(ej) = env.error_json else {
+                assert false
+                return
+            }
+            assert ej.contains("\"name\":\"E\"")
+        }
+        .Err(_) => assert false,
+    }
+
+    match parse_ws_envelope("{\"type\":2,\"id\":9}") {
+        .Ok(env) => {
+            assert env.msg_type == 2i64
+            assert env.id == .Some(9u64)
+            assert !env.has_result
+        }
+        .Err(_) => assert false,
+    }
+    match parse_ws_envelope("{\"type\":5,\"event\":\"x\"}") {
+        .Ok(env) => {
+            assert env.msg_type == 5i64
+            assert env.id is .None
+        }
+        .Err(_) => assert false,
+    }
+
+    assert parse_ws_envelope("not json") is .Err { .. }
+    assert parse_ws_envelope("[]") is .Err { .. }
+    assert parse_ws_envelope("{\"id\":1}") is .Err { .. }
+    assert parse_ws_envelope("{\"type\":true,\"id\":1}") is .Err { .. }
+    assert parse_ws_envelope("{\"type\":\"1\",\"id\":1}") is .Err { .. }
+}
+
+test "parse_ws_envelope rejects missing, bool and string ids via id=None" {
+    let missing = parse_ws_envelope("{\"type\":1,\"result\":\"pong\"}")
+    match missing {
+        .Ok(env) => assert env.id is .None,
+        .Err(_) => assert false,
+    }
+    let bad_bool = parse_ws_envelope("{\"type\":1,\"id\":true,\"result\":\"pong\"}")
+    match bad_bool {
+        .Ok(env) => assert env.id is .None,
+        .Err(_) => assert false,
+    }
+    let bad_string = parse_ws_envelope("{\"type\":1,\"id\":\"7\",\"result\":\"pong\"}")
+    match bad_string {
+        .Ok(env) => assert env.id is .None,
+        .Err(_) => assert false,
+    }
+}
+
+test "parse_readyz_payload handles optional frontend_ready" {
+    match parse_readyz_payload("{\"version\":\"0.1.7\",\"build_id\":\"abc\",\"python_host_ready\":true}") {
+        .Ok((ver, bid, py_rdy, fe_rdy)) => {
+            assert ver == "0.1.7"
+            assert bid == "abc"
+            assert py_rdy
+            assert !fe_rdy
+        }
+        .Err(_) => assert false,
+    }
+    match parse_readyz_payload("{\"version\":\"0.1.7\",\"build_id\":\"abc\",\"python_host_ready\":false,\"frontend_ready\":true}") {
+        .Ok((_, _, py_rdy, fe_rdy)) => {
+            assert !py_rdy
+            assert fe_rdy
+        }
+        .Err(_) => assert false,
+    }
+    assert parse_readyz_payload("{\"version\":\"0.1.7\"}") is .Err { .. }
+}
+
+test "parse_plugin_names and check_plugin_set enforce exact order-insensitive equality" {
+    let json = "[{\"name\":\"bench-echo-02\"},{\"name\":\"bench-echo-01\"}]"
+    let names = match parse_plugin_names(json) {
+        .Ok(list) => list,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let expected: Vec<str> = ["bench-echo-01", "bench-echo-02"]
+    assert check_plugin_set(names.clone(), expected.clone()) is .Ok { .. }
+
+    let extra: Vec<str> = ["bench-echo-01"]
+    assert check_plugin_set(names.clone(), extra) is .Err { .. }
+
+    let dup: Vec<str> = ["bench-echo-01", "bench-echo-01"]
+    assert check_plugin_set(dup, expected) is .Err { .. }
+}
+
+test "deterministic_echo_payload is 64 bytes and verify_echo_reply validates plugin and value" {
+    let p0 = deterministic_echo_payload(0u64)
+    let p1 = deterministic_echo_payload(1u64)
+    assert p0.len() == 64u64
+    assert p1.len() == 64u64
+    assert p0 != p1
+
+    let ok_sample = RpcSample {
+        ok: true,
+        elapsed_ns: .Some(100u64),
+        error_class: .None,
+        error_json: .None,
+        value_json: .Some("{\"plugin\":\"bench-echo-01\",\"value\":${p0}}"),
+    }
+    assert verify_echo_reply("bench-echo-01", p0, ok_sample) is .Ok { .. }
+
+    let wrong_plugin = RpcSample {
+        ok: true,
+        elapsed_ns: .Some(100u64),
+        error_class: .None,
+        error_json: .None,
+        value_json: .Some("{\"plugin\":\"other\",\"value\":${p0}}"),
+    }
+    assert verify_echo_reply("bench-echo-01", p0, wrong_plugin) is .Err { .. }
+
+    let wrong_val = RpcSample {
+        ok: true,
+        elapsed_ns: .Some(100u64),
+        error_class: .None,
+        error_json: .None,
+        value_json: .Some("{\"plugin\":\"bench-echo-01\",\"value\":${p1}}"),
+    }
+    assert verify_echo_reply("bench-echo-01", p0, wrong_val) is .Err { .. }
+}
+
+test "redact_token scrubs exact token occurrences" {
+    let scrubbed = redact_token("open failed for tok-secret-999 on loopback", "tok-secret-999")
+    assert !scrubbed.contains("tok-secret-999")
+    assert scrubbed.contains("[REDACTED]")
+    assert redact_token("clean message", "") == "clean message"
+}
+
+test "probe_step_timeout bounds each step by the remaining deadline (S2)" {
+    let now_ns: u64 = std.perf.now_ns()
+    let far: u64 = probe_step_timeout(now_ns + 60_000_000_000u64, 250u64)
+    assert far == 250u64
+    let short: u64 = probe_step_timeout(now_ns + 5_000_000u64, 5000u64)
+    assert short >= 1u64 && short <= 5u64
+    let expired: u64 = probe_step_timeout(now_ns - 1_000_000u64, 5000u64)
+    assert expired == 1u64
+}

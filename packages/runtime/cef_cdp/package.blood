@@ -9,6 +9,7 @@ Package {
     caps: [.Net, .Clock, .Random]
     test_caps: [.Net, .Clock, .Random]
     deps: [
+        Dep { name: "hash", caps: [] }
         Dep { name: "steam", caps: [] }
         Dep { name: "steam_bundle", caps: [] }
         Dep { name: "ws_session", caps: [] }

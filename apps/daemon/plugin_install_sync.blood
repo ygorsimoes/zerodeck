@@ -1,0 +1,465 @@
+/// Synchronous transactional plugin install orchestration with live worker handoff.
+namespace daemon
+
+/// Installs a plugin from a local or remote ZIP/TAR archive using the transactional journal layout,
+/// verifying backend readiness before confirming and rolling back on failure.
+priv fn install_plugin_managed(
+    mut coord: CallCoordinator,
+    req: InstallRequest,
+) -> Result<str, (str, str)> needs {
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Process,
+    processes.SpawnHost,
+    storage.SafeFs,
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+} {
+    let temp_workers = Vec.new_linear<PluginWorker>()
+    defer stop_all_workers(move temp_workers)
+    install_plugin_managed_with_workers(mut coord, mut temp_workers, req, false, std.sys.Clock.now())
+}
+
+/// Same as `install_plugin_managed`, coordinating directly with the live daemon worker table.
+priv fn install_plugin_managed_with_workers(
+    mut coord: CallCoordinator,
+    mut workers: Vec<PluginWorker>,
+    req: InstallRequest,
+    keep_worker: bool,
+    now_ns: u64,
+) -> Result<str, (str, str)> needs {
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Process,
+    processes.SpawnHost,
+    storage.SafeFs,
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+} {
+    if coord.safe_mode {
+        return .Err(("SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins"))
+    }
+    let plugins_dir = if coord.plugins_dir.len() > 0u64 {
+        coord.plugins_dir.clone()
+    } else {
+        return .Err(("BackendError", "plugin manager is not initialized"))
+    }
+    match storage.create_dir_mode(plugins_dir.clone(), 0o755u32) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(("BackendError", "cannot create plugins directory: ${storage.platform_error_message(err)}")),
+    }
+    let allow_unverified = allow_unverified_installs(coord.settings_json.clone())
+    let token = match new_uuid_text() {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let temp_download = ""
+    defer {
+        if temp_download.len() > 0u64 {
+            remove_path_quiet(temp_download.clone())
+        }
+    }
+    let verify_dir = ""
+    defer {
+        if verify_dir.len() > 0u64 {
+            remove_tree_quiet(verify_dir.clone())
+        }
+    }
+    let verified_res: Result<VerifiedArchive, (str, str)> = if req.is_remote {
+        match plugins.validate_source_policy(.RemoteZip, req.sha256, false, allow_unverified) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(install_error_code(err)),
+        }
+        let fetch_cfg = match coord.fetch_config_override {
+            .Some(c) => c.clone(),
+            .None => gateway_fetch.FetchConfig.default(),
+        }
+        let opened: Result<gateway_fetch.UpstreamStream, gateway_fetch.FetchError> = try {
+            .Ok(gateway_fetch.open_upstream_pinned(
+                fetch_cfg,
+                .Get,
+                req.url_or_path.clone(),
+                Vec.new<network_policy.HeaderPair>(),
+                Vec.new<u8>(),
+            )?)
+        } catch {
+            err => .Err(err),
+        }
+        let upstream = match move opened {
+            .Ok(u) => move u,
+            .Err(err) => {
+                let msg = gateway_fetch.fetch_error_message(err.clone())
+                let status = gateway_fetch.fetch_error_status(err.clone())
+                if status == 403u16 || status == 400u16 {
+                    return .Err(("HttpPolicyError", msg))
+                }
+                return .Err(("BackendError", msg))
+            }
+        }
+        if upstream.status != 200u16 {
+            let status = upstream.status
+            upstream.close()
+            return .Err(("BackendError", "plugin archive download returned HTTP ${status}".clone()))
+        }
+        let temp = "${plugins_dir}/.download-${token}.zip"
+        let dest_fd = match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp.clone()), .CreateNew, 0o600u32)) {
+            .Ok(f) => move f,
+            .Err(err) => {
+                upstream.close()
+                return .Err(("BackendError", "cannot create plugin archive download: ${storage.io_error_detail(err)}"))
+            }
+        }
+        let _ = try std.sys.set_file_mode(dest_fd, 0o600u32)
+        temp_download = temp.clone()
+        let hasher = hash.Sha256.new()
+        let off = 0u64
+        loop {
+            let chunk_res: Result<Option<Vec<u8>>, gateway_fetch.FetchError> = try {
+                let chunk = upstream.read_chunk()?
+                .Ok(chunk)
+            } catch {
+                err => .Err(err),
+            }
+            match move chunk_res {
+                .Ok(.Some(chunk)) => {
+                    let clen = chunk.len()
+                    if clen > MAX_PLUGIN_ARCHIVE_BYTES || off > MAX_PLUGIN_ARCHIVE_BYTES - clen {
+                        upstream.close()
+                        std.sys.Fs.close_quiet(move dest_fd)
+                        return .Err(("BackendError", "download exceeded maximum allowed size of ${MAX_PLUGIN_ARCHIVE_BYTES} bytes".clone()))
+                    }
+                    hasher = hasher.update(chunk.view_of())
+                    let view = chunk.view_of()
+                    let written = 0u64
+                    while written < clen {
+                        let w_res: Result<u64, std.sys.IoError> = try {
+                            .Ok(std.sys.Fs.write_at(dest_fd, off + written, view[written..clen])?)
+                        } catch {
+                            e => .Err(e)
+                        }
+                        match w_res {
+                            .Ok(n) => {
+                                if n == 0u64 {
+                                    upstream.close()
+                                    std.sys.Fs.close_quiet(move dest_fd)
+                                    return .Err(("BackendError", "short write storing downloaded plugin archive"))
+                                }
+                                written = written + n
+                            }
+                            .Err(e) => {
+                                upstream.close()
+                                std.sys.Fs.close_quiet(move dest_fd)
+                                return .Err(("BackendError", "cannot store downloaded plugin archive: ${storage.io_error_detail(e)}"))
+                            }
+                        }
+                    }
+                    off = off + clen
+                }
+                .Ok(.None) => break,
+                .Err(err) => {
+                    upstream.close()
+                    std.sys.Fs.close_quiet(move dest_fd)
+                    return .Err(("BackendError", gateway_fetch.fetch_error_message(err)))
+                }
+            }
+        }
+        upstream.close()
+        match (try std.sys.Fs.sync(dest_fd, .Stable)) {
+            .Ok(()) => {}
+            .Err(err) => {
+                std.sys.Fs.close_quiet(move dest_fd)
+                return .Err(("BackendError", "cannot sync downloaded plugin archive: ${storage.io_error_detail(err)}"))
+            }
+        }
+        std.sys.Fs.close_quiet(move dest_fd)
+        open_private_downloaded_archive(temp, hasher.hex(), MAX_PLUGIN_ARCHIVE_BYTES)
+    } else {
+        let decoded = decode_file_uri(req.url_or_path.clone())?
+        let roots = coord.filepicker_roots.clone()
+        let safe_set = match storage.SafePathSet.from_existing(roots) {
+            .Ok(s) => s,
+            .Err(_) => return .Err(("BackendError", "local plugin source roots are unavailable")),
+        }
+        let canonical = match safe_set.resolve(decoded.clone()) {
+            .Ok(p) => p,
+            .Err(_) => return .Err(("ValueError", "local plugin archive is outside the allowed roots")),
+        }
+        match plugins.validate_source_policy(.LocalZip, req.sha256, req.user_confirmed, allow_unverified) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(install_error_code(err)),
+        }
+        let copy_dir = "${plugins_dir}/.zerodeck-install-${token}.verify"
+        match storage.create_dir_mode(copy_dir.clone(), 0o700u32) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(("BackendError", "cannot create private verification directory: ${storage.platform_error_message(err)}")),
+        }
+        verify_dir = copy_dir.clone()
+        copy_verified_archive(canonical, copy_dir, MAX_PLUGIN_ARCHIVE_BYTES)
+    }
+    let verified = match verified_res {
+        .Ok(v) => move v,
+        .Err(err) => return .Err(err),
+    }
+    let actual_sha = verified.sha256.clone()
+    let expected_hash: Option<str> = match req.sha256.clone() {
+        .Some(raw) => {
+            let trimmed = std.text.lower(raw.trim().clone())
+            if trimmed.len() > 0u64 { .Some(trimmed) } else { .None }
+        }
+        .None => .None,
+    }
+    if expected_hash is .Some(expected) {
+        if expected != actual_sha {
+            close_verified_archive(move verified)
+            return .Err(("Sha256MismatchError", "SHA-256 mismatch: expected ${expected}, got ${actual_sha}".clone()))
+        }
+    }
+    let staging_root = "${plugins_dir}/.zerodeck-install-${token}.extract-staging"
+    match storage.create_dir_mode(staging_root.clone(), 0o700u32) {
+        .Ok(()) => {}
+        .Err(err) => {
+            close_verified_archive(move verified)
+            return .Err(("BackendError", "cannot create staging directory: ${storage.platform_error_message(err)}"))
+        }
+    }
+    let raw_dir = "${staging_root}/raw"
+    match storage.create_dir_mode(raw_dir.clone(), 0o755u32) {
+        .Ok(()) => {}
+        .Err(err) => {
+            close_verified_archive(move verified)
+            remove_tree_quiet(staging_root)
+            return .Err(("BackendError", "cannot create extraction directory: ${storage.platform_error_message(err)}"))
+        }
+    }
+    match extract_verified_archive(move verified, raw_dir.clone()) {
+        .Ok(()) => {}
+        .Err(err) => {
+            remove_tree_quiet(staging_root)
+            return .Err(err)
+        }
+    }
+    let extracted = match find_staged_plugin(move raw_dir, move staging_root.clone()) {
+        .Ok(e) => e,
+        .Err(err) => {
+            remove_tree_quiet(staging_root)
+            return .Err(err)
+        }
+    }
+    let staged_dir = extracted.staged_dir.clone()
+    let staged_plugin = match discover_single_plugin(staged_dir.clone(), "staged") {
+        .Ok(p) => p,
+        .Err(msg) => {
+            remove_tree_quiet(staging_root)
+            return .Err(("ArchiveError", msg))
+        }
+    }
+    match plugins.validate_expected_manifest(
+        req.expected_name,
+        staged_plugin.name.clone(),
+        req.expected_version,
+        staged_plugin.version,
+    ) {
+        .Ok(()) => {}
+        .Err(err) => {
+            remove_tree_quiet(staging_root)
+            return .Err(install_error_code(err))
+        }
+    }
+    if coord.safe_mode {
+        remove_tree_quiet(staging_root)
+        return .Err(("SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins"))
+    }
+    if install_reservation_blocks(coord, staged_plugin.name.clone()) {
+        remove_tree_quiet(staging_root)
+        return .Err(install_reservation_conflict(staged_plugin.name.clone()))
+    }
+    match stage_remote_binaries(coord, staged_dir.clone(), staged_plugin.remote_binary, req.is_remote, allow_unverified) {
+        .Ok(()) => {}
+        .Err(err) => {
+            remove_tree_quiet(staging_root)
+            return .Err(err)
+        }
+    }
+    let daemon_is_root = match std.os.current_euid() {
+        .Some(uid) => uid == 0u32,
+        .None => true,
+    }
+    let existing = find_known_plugin(coord, staged_plugin.name.clone())
+    let existing_root = match existing.clone() {
+        .Some(p) => p.root_flag,
+        .None => false,
+    }
+    match plugins.check_privileged_admin(daemon_is_root, existing_root, staged_plugin.root_flag, staged_plugin.name.clone()) {
+        .Ok(()) => {}
+        .Err(err) => {
+            remove_tree_quiet(staging_root)
+            return .Err(("PluginAdministrationRequiredError", "plugin `${staged_plugin.name}` requires privileged plugin administration: run `zerodeckctl adopt-plugin` as root".clone()))
+        }
+    }
+    let hint = match plugins.normalize_directory_hint(req.directory_hint) {
+        .Ok(v) => v,
+        .Err(err) => {
+            remove_tree_quiet(staging_root)
+            return .Err(install_error_code(err))
+        }
+    }
+    let target_dir_name = match existing.clone() {
+        .Some(p) => p.directory.clone(),
+        .None => {
+            let base = match hint.clone() {
+                .Some(h) => h,
+                .None => match extracted.wrapper_dir.clone() {
+                    .Some(w) => plugins.sanitize_directory_name(w),
+                    .None => plugins.sanitize_directory_name(staged_plugin.name.clone()),
+                },
+            }
+            plugins.disambiguate_directory(base, occupied_directories(coord))
+        }
+    }
+    if install_reservation_blocks(coord, target_dir_name.clone()) {
+        remove_tree_quiet(staging_root)
+        return .Err(install_reservation_conflict(target_dir_name.clone()))
+    }
+    let target_path = "${plugins_dir}/${target_dir_name}"
+    let journal_path = "${plugins_dir}/${plugins.journal_file_name(target_dir_name.clone())}"
+    match lstat_optional(journal_path.clone()) {
+        .Ok(.Some(_)) => {
+            remove_tree_quiet(staging_root)
+            return .Err(("BackendError", "an earlier installation journal for `${target_dir_name}` was not reconciled".clone()))
+        }
+        .Ok(.None) => {}
+        .Err(err) => {
+            remove_tree_quiet(staging_root)
+            return .Err(("BackendError", "cannot inspect installation journal for `${target_dir_name}`: ${storage.io_error_detail(err)}"))
+        }
+    }
+    let install_id = match new_uuid_text() {
+        .Ok(v) => v,
+        .Err(err) => {
+            remove_tree_quiet(staging_root)
+            return .Err(err)
+        }
+    }
+    let previous_token = match new_uuid_text() {
+        .Ok(v) => v,
+        .Err(err) => {
+            remove_tree_quiet(staging_root)
+            return .Err(err)
+        }
+    }
+    let backup_name = plugins.parked_dir_name(target_dir_name.clone(), previous_token.clone())
+    let replaced = existing.is_some()
+    let journal = match plugins.begin(
+        target_dir_name.clone(),
+        actual_sha.clone(),
+        install_id.clone(),
+        if replaced { .Some(backup_name.clone()) } else { .None },
+        replaced,
+    ) {
+        .Ok(j) => j,
+        .Err(err) => {
+            remove_tree_quiet(staging_root)
+            return .Err(install_error_code(err))
+        }
+    }
+    let rev_bytes = std.bytes.of_str("${actual_sha}\n")
+    let id_bytes = std.bytes.of_str("${install_id}\n")
+    if storage.write_durable_mode("${staged_dir}/${plugins.PLUGIN_REVISION_FILE}", rev_bytes.view_of(), 0o644u32, .Stable) is .Err(_) {
+        remove_tree_quiet(staging_root)
+        return .Err(("BackendError", "cannot record plugin revision"))
+    }
+    if storage.write_durable_mode("${staged_dir}/${plugins.INSTALL_ID_FILE}", id_bytes.view_of(), 0o644u32, .Stable) is .Err(_) {
+        remove_tree_quiet(staging_root)
+        return .Err(("BackendError", "cannot record plugin install identity"))
+    }
+    match write_journal(journal_path.clone(), journal) {
+        .Ok(()) => {}
+        .Err(err) => {
+            remove_tree_quiet(staging_root)
+            return .Err(err)
+        }
+    }
+    let existing_name: Option<str> = match existing.clone() {
+        .Some(p) => .Some(p.name.clone()),
+        .None => .None,
+    }
+    let eff_cfg = config_from_coord(coord)
+    let had_running_worker = match existing_name.clone() {
+        .Some(prev_name) => {
+            let was_active = stop_worker_by_name(mut workers, prev_name.clone())
+            coord.discard_and_queue_outputs(now_ns, prev_name)
+            was_active
+        }
+        .None => false,
+    }
+    let backup_path = "${plugins_dir}/${backup_name}"
+    if replaced {
+        match lstat_optional(target_path.clone()) {
+            .Ok(.Some(_)) => {
+                if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(target_path.clone()), std.path.OsPath.from_str(backup_path.clone()))) is .Err(_) {
+                    remove_path_quiet(journal_path)
+                    remove_tree_quiet(staging_root)
+                    return .Err(("BackendError", "cannot park the existing plugin tree"))
+                }
+            }
+            .Ok(.None) => {}
+            .Err(err) => {
+                remove_path_quiet(journal_path)
+                remove_tree_quiet(staging_root)
+                return .Err(("BackendError", "cannot inspect the existing plugin tree: ${storage.io_error_detail(err)}"))
+            }
+        }
+    }
+    match (try std.sys.Fs.rename_os(std.path.OsPath.from_str(staged_dir.clone()), std.path.OsPath.from_str(target_path.clone()))) {
+        .Ok(()) => {}
+        .Err(_) => {
+            let restored_ok = false
+            if replaced {
+                match lstat_optional(backup_path.clone()) {
+                    .Ok(.Some(_)) => match (try std.sys.Fs.rename_os(std.path.OsPath.from_str(backup_path.clone()), std.path.OsPath.from_str(target_path.clone()))) {
+                        .Ok(()) => restored_ok = true,
+                        .Err(_) => restored_ok = false,
+                    },
+                    _ => restored_ok = false,
+                }
+            } else {
+                restored_ok = true
+            }
+            // Keep the journal (and parked backup) whenever restoration failed so the next startup
+            // reconciliation can restore the previous tree instead of losing state.
+            if restored_ok {
+                remove_path_quiet(journal_path.clone())
+            }
+            remove_tree_quiet(staging_root)
+            return .Err(("BackendError", "cannot move the installed plugin into place"))
+        }
+    }
+    let pending = PendingReplacement {
+        directory: target_dir_name.clone(),
+        target_path: target_path.clone(),
+        backup_path: backup_path.clone(),
+        journal_path: journal_path.clone(),
+        staging_root: staging_root.clone(),
+        replaced,
+        journal,
+    }
+    finalize_swapped_install(
+        mut coord,
+        mut workers,
+        eff_cfg,
+        pending,
+        existing_name,
+        actual_sha,
+        had_running_worker,
+        keep_worker,
+        now_ns,
+    )
+}

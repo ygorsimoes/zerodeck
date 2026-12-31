@@ -1,0 +1,207 @@
+/// Synchronous remote-binary staging and verification for plugin installs.
+namespace daemon
+
+priv fn decode_file_uri(raw: str) -> Result<str, (str, str)> {
+    if !raw.starts_with("file://") {
+        return .Ok(raw.clone())
+    }
+    let rest = raw[7u64..raw.len()].clone()
+    if rest.starts_with("/") {
+        return .Ok(rest)
+    }
+    .Err(("ValueError", "invalid file:// URI `${raw}`".clone()))
+}
+
+priv fn stage_remote_binaries(
+    coord: CallCoordinator,
+    staged_dir: str,
+    specs: Vec<contracts.plugin.RemoteBinarySpec>,
+    is_remote: bool,
+    allow_unverified: bool,
+) -> Result<(), (str, str)> needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+} {
+    if specs.is_empty() {
+        return .Ok(())
+    }
+    if !is_remote {
+        return .Err(("BackendError", "offline archives with remote_binary assets are not supported"))
+    }
+    let bin_dir = "${staged_dir}/bin"
+    match lstat_optional(bin_dir.clone()) {
+        .Ok(.Some(st)) => {
+            if !(st.kind is .Dir) {
+                return .Err(("BackendError", "plugin bin path exists and is not a directory"))
+            }
+        }
+        .Ok(.None) => {}
+        .Err(err) => return .Err(("BackendError", "cannot inspect plugin bin path: ${storage.io_error_detail(err)}")),
+    }
+    match storage.create_dir_mode(bin_dir.clone(), 0o755u32) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(("BackendError", "cannot create plugin bin directory: ${storage.platform_error_message(err)}")),
+    }
+    let jail = match storage.SafePath.new(bin_dir.clone()) {
+        .Ok(j) => j,
+        .Err(err) => return .Err(("BackendError", "cannot open plugin bin directory: ${storage.platform_error_message(err)}")),
+    }
+    let fetch_cfg = match coord.fetch_config_override.clone() {
+        .Some(c) => c,
+        .None => gateway_fetch.FetchConfig.default(),
+    }
+    let max_bytes = contracts.limits.PLUGIN_MAX_REMOTE_BINARY_BYTES
+    for spec in specs {
+        match plugins.validate_single_filename(spec.name.clone()) {
+            .Ok(()) => {}
+            .Err(_) => return .Err(("ValueError", "invalid remote_binary filename `${spec.name}`".clone())),
+        }
+        let expected_hash: Option<str> = match spec.sha256hash.clone() {
+            .Some(raw) => {
+                let trimmed = std.text.lower(raw.trim().clone())
+                if trimmed.len() > 0u64 { .Some(trimmed) } else { .None }
+            }
+            .None => .None,
+        }
+        if expected_hash is .None && !allow_unverified {
+            return .Err(("MissingSha256Error", "remote_binary `${spec.name}` requires a SHA-256 digest".clone()))
+        }
+        let opened: Result<gateway_fetch.UpstreamStream, gateway_fetch.FetchError> = try {
+            .Ok(gateway_fetch.open_upstream_pinned(
+                fetch_cfg,
+                .Get,
+                spec.url.clone(),
+                Vec.new<network_policy.HeaderPair>(),
+                Vec.new<u8>(),
+            )?)
+        } catch {
+            err => .Err(err),
+        }
+        let upstream = match move opened {
+            .Ok(u) => move u,
+            .Err(err) => {
+                let msg = gateway_fetch.fetch_error_message(err.clone())
+                let status = gateway_fetch.fetch_error_status(err)
+                if status == 403u16 || status == 400u16 {
+                    return .Err(("HttpPolicyError", msg))
+                }
+                return .Err(("BackendError", msg))
+            }
+        }
+        if upstream.status != 200u16 {
+            let status = upstream.status
+            upstream.close()
+            return .Err(("BackendError", "remote_binary `${spec.name}` download returned HTTP ${status}".clone()))
+        }
+        let temp = "${bin_dir}/.download-${spec.name}"
+        let dest_fd = match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp.clone()), .CreateNew, 0o600u32)) {
+            .Ok(f) => move f,
+            .Err(err) => {
+                upstream.close()
+                return .Err(("BackendError", "cannot write remote_binary `${spec.name}`: ${storage.io_error_detail(err)}"))
+            }
+        }
+        let _ = try std.sys.set_file_mode(dest_fd, 0o600u32)
+        let hasher = hash.Sha256.new()
+        let off = 0u64
+        loop {
+            let chunk_res: Result<Option<Vec<u8>>, gateway_fetch.FetchError> = try {
+                let chunk = upstream.read_chunk()?
+                .Ok(chunk)
+            } catch {
+                err => .Err(err),
+            }
+            match move chunk_res {
+                .Ok(.Some(chunk)) => {
+                    let clen = chunk.len()
+                    if clen > max_bytes || off > max_bytes - clen {
+                        upstream.close()
+                        std.sys.Fs.close_quiet(move dest_fd)
+                        remove_path_quiet(temp.clone())
+                        return .Err(("BackendError", "remote_binary `${spec.name}` exceeded maximum allowed size of ${max_bytes} bytes".clone()))
+                    }
+                    let wr = write_full_at(dest_fd, off, chunk.view_of())
+                    match wr {
+                        .Ok(()) => {}
+                        .Err(_) => {
+                            upstream.close()
+                            std.sys.Fs.close_quiet(move dest_fd)
+                            remove_path_quiet(temp.clone())
+                            return .Err(("BackendError", "cannot write remote_binary `${spec.name}`".clone()))
+                        }
+                    }
+                    hasher = hasher.update(chunk.view_of())
+                    off = off + clen
+                }
+                .Ok(.None) => break,
+                .Err(err) => {
+                    upstream.close()
+                    std.sys.Fs.close_quiet(move dest_fd)
+                    remove_path_quiet(temp.clone())
+                    return .Err(("BackendError", gateway_fetch.fetch_error_message(err)))
+                }
+            }
+        }
+        upstream.close()
+        if (try std.sys.set_file_mode(dest_fd, 0o755u32)) is .Err(_) {
+            std.sys.Fs.close_quiet(move dest_fd)
+            remove_path_quiet(temp.clone())
+            return .Err(("BackendError", "cannot write remote_binary `${spec.name}`".clone()))
+        }
+        if (try std.sys.Fs.sync(dest_fd, .Stable)) is .Err(_) {
+            std.sys.Fs.close_quiet(move dest_fd)
+            remove_path_quiet(temp.clone())
+            return .Err(("BackendError", "cannot write remote_binary `${spec.name}`".clone()))
+        }
+        std.sys.Fs.close_quiet(move dest_fd)
+        let actual_hash = hasher.hex()
+        match expected_hash.clone() {
+            .Some(expected) => if expected != actual_hash {
+                remove_path_quiet(temp.clone())
+                return .Err(("Sha256MismatchError", "remote_binary `${spec.name}` SHA-256 mismatch: expected `${expected}`, got `${actual_hash}`".clone()))
+            }
+            .None => if !allow_unverified {
+                remove_path_quiet(temp.clone())
+                return .Err(("MissingSha256Error", "remote_binary `${spec.name}` requires a SHA-256 digest".clone()))
+            }
+        }
+        let target = "${bin_dir}/${spec.name}"
+        match lstat_optional(target.clone()) {
+            .Ok(.Some(st)) => {
+                if st.kind is .Symlink || st.kind is .Dir || !(st.kind is .File) {
+                    remove_path_quiet(temp.clone())
+                    return .Err(("ValueError", "remote_binary target `${spec.name}` is not a regular file".clone()))
+                }
+            }
+            .Ok(.None) => {}
+            .Err(err) => {
+                remove_path_quiet(temp.clone())
+                return .Err(("BackendError", "cannot inspect remote_binary target `${spec.name}`: ${storage.io_error_detail(err)}"))
+            }
+        }
+        match (try std.sys.Fs.rename_os(std.path.OsPath.from_str(temp.clone()), std.path.OsPath.from_str(target.clone()))) {
+            .Ok(()) => {}
+            .Err(err) => {
+                remove_path_quiet(temp.clone())
+                return .Err(("BackendError", "cannot write remote_binary `${spec.name}`: ${storage.io_error_detail(err)}"))
+            }
+        }
+        let st = match lstat_optional(target.clone()) {
+            .Ok(.Some(s)) => s,
+            .Ok(.None) => return .Err(("BackendError", "remote_binary `${spec.name}` disappeared after write".clone())),
+            .Err(err) => return .Err(("BackendError", "cannot inspect remote_binary target `${spec.name}`: ${storage.io_error_detail(err)}")),
+        }
+        if st.kind is .Symlink || !(st.kind is .File) || (st.mode.to_u32() & 0o777u32) != 0o755u32 {
+            return .Err(("BackendError", "remote_binary `${spec.name}` was not installed as an executable regular file".clone()))
+        }
+        match jail.resolve(spec.name.clone()) {
+            .Ok(_) => {}
+            .Err(_) => return .Err(("ValueError", "remote_binary `${spec.name}` escapes the plugin bin directory".clone())),
+        }
+    }
+    .Ok(())
+}

@@ -2,7 +2,7 @@
 namespace selection
 
 /// Maps a `Reason` to a coarse public code that never leaks paths or URLs.
-pub fn failure_code(reason: Reason) -> CheckFailureCode {
+priv fn failure_code(reason: Reason) -> CheckFailureCode {
     match reason {
         .ChannelMismatch { .. }
         | .UnsafeTarget { .. }
@@ -19,7 +19,7 @@ pub fn failure_code(reason: Reason) -> CheckFailureCode {
 }
 
 /// Records the public outcome of an advisory check.
-pub fn record_update_check(
+priv fn record_update_check(
     channel: trust.Channel,
     result: ChooseResult,
     verified_at_s: u64,

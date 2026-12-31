@@ -1,0 +1,271 @@
+/// Native Blood port of the former Python fake daemon (EXT-10).
+///
+/// Tiny loopback listener used by `bench/lifecycle_tests.blood` instead of the real daemon.
+/// Mirrors the observable contract the lifecycle harness relies on: printing
+/// `zerodeckd listening on http://<host>:<port>` after binding a real LISTEN socket.
+///
+/// Modes: `graceful` (default), `ignore-term`, `orphan-leader`, `exit-early`, `no-listen`, and
+/// `sleep` (internal grandchild helper used by `ignore-term` and `orphan-leader` so no external
+/// `python3` or `sleep` binary is required).
+namespace bench
+
+/// Operating mode for `zerodeck-bench fake-daemon`.
+@derive(Eq)
+pub enum FakeDaemonMode {
+    Graceful,
+    IgnoreTerm,
+    OrphanLeader,
+    ExitEarly,
+    NoListen,
+    Sleep,
+}
+
+/// Validated arguments for `zerodeck-bench fake-daemon`.
+@derive(Eq)
+pub struct FakeDaemonArgs {
+    pub mode: FakeDaemonMode,
+    pub host: str,
+    pub port: u16,
+}
+
+/// Parses `--mode <MODE>`, `--host <HOST>`, `--port <PORT>` (excluding the `fake-daemon` token).
+pub fn parse_fake_daemon_args(args: [str]) -> Result<FakeDaemonArgs, str> {
+    let mode_raw: str = "graceful".clone()
+    let host: str = "127.0.0.1".clone()
+    let port: u16 = 0u16
+    let i: u64 = 0u64
+    while i < args.len() {
+        let tok: str = args[i]
+        if tok == "--mode" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for '--mode'".clone())
+            }
+            mode_raw = args[i + 1u64].clone()
+            i = i + 2u64
+            continue
+        }
+        if tok == "--host" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for '--host'".clone())
+            }
+            host = args[i + 1u64].clone()
+            i = i + 2u64
+            continue
+        }
+        if tok == "--port" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for '--port'".clone())
+            }
+            port = parse_fake_daemon_port(args[i + 1u64])
+            i = i + 2u64
+            continue
+        }
+        return .Err("unknown fake-daemon argument '${tok}'".clone())
+    }
+    let mode: FakeDaemonMode = if mode_raw == "graceful" {
+        .Graceful
+    } else if mode_raw == "ignore-term" {
+        .IgnoreTerm
+    } else if mode_raw == "orphan-leader" {
+        .OrphanLeader
+    } else if mode_raw == "exit-early" {
+        .ExitEarly
+    } else if mode_raw == "no-listen" {
+        .NoListen
+    } else if mode_raw == "sleep" {
+        .Sleep
+    } else {
+        return .Err("invalid fake-daemon mode '${mode_raw}'".clone())
+    }
+    .Ok(FakeDaemonArgs { mode, host, port })
+}
+
+priv fn parse_fake_daemon_port(raw: str) -> u16 {
+    if raw.len() == 0u64 {
+        return 0u16
+    }
+    let acc: u32 = 0u32
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return 0u16
+        }
+        acc = acc * 10u32 + (b - 48u8).to_u32()
+        if acc > 65535u32 {
+            return 0u16
+        }
+        i = i + 1u64
+    }
+    acc.to_u16()
+}
+
+priv fn parse_fake_daemon_ipv4(raw: str) -> Option<std.sys.Ipv4Addr> {
+    let parts: Vec<str> = raw.split(".")
+    if parts.len() != 4u64 {
+        return .None
+    }
+    let octets: [u8; 4] = [0u8; 4]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let part: str = parts[i]
+        if part.len() == 0u64 || part.len() > 3u64 {
+            return .None
+        }
+        let val: u32 = 0u32
+        let j: u64 = 0u64
+        while j < part.len() {
+            let b: u8 = part.byte(j)
+            if b < 48u8 || b > 57u8 {
+                return .None
+            }
+            val = val * 10u32 + (b - 48u8).to_u32()
+            j = j + 1u64
+        }
+        if val > 255u32 {
+            return .None
+        }
+        octets[i] = val.to_u8()
+        i = i + 1u64
+    }
+    let word: u32 = (octets[0u64].to_u32() << 24u32)
+        | (octets[1u64].to_u32() << 16u32)
+        | (octets[2u64].to_u32() << 8u32)
+        | octets[3u64].to_u32()
+    .Some(std.sys.Ipv4Addr { addr: word })
+}
+
+priv fn fake_println_flush(line: str) needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(line)
+    buf.push_str("\n")
+    try {
+        std.sys.Stdio.write_out(buf.view_of())?
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+priv fn spawn_sleeper_child() -> Result<u32, str> needs { std.sys.Process } {
+    let self_bin: str = match (try std.sys.Process.self_path()) {
+        .Ok(p) => p,
+        .Err(err) => return .Err("fake-daemon cannot resolve self_path: ${err.kind}".clone()),
+    }
+    let cmd = std.sys.command(self_bin)
+    std.sys.arg(mut cmd, "fake-daemon".clone())
+    std.sys.arg(mut cmd, "--mode".clone())
+    std.sys.arg(mut cmd, "sleep".clone())
+    // Inherit our process group so orphan cleanup must enumerate /proc after leader exit.
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child: std.sys.IoChild = match (try std.sys.spawn_io(cmd, opts)) {
+        .Ok(c) => c,
+        .Err(err) => return .Err("fake-daemon failed to spawn child: ${err.kind}".clone()),
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(pid) => .Ok(pid),
+        .Err(detach_err) => {
+            let std.sys.IoDetachError { child: dchild, error: _ } = move detach_err
+            std.sys.IoChild.abort(move dchild)
+            .Err("fake-daemon failed to detach child".clone())
+        }
+    }
+}
+
+/// Runs the fake daemon fixture and returns the process exit code.
+pub fn run_fake_daemon(args: FakeDaemonArgs) -> u8
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Process } {
+    match args.mode {
+        .Sleep => {
+            std.sys.Clock.sleep(std.time.millis(600_000i64))
+            return 0u8
+        }
+        .ExitEarly => {
+            fake_println_flush("fake-daemon exiting early")
+            return 3u8
+        }
+        .NoListen => {
+            fake_println_flush("fake-daemon no listening line")
+            std.sys.Clock.sleep(std.time.millis(600_000i64))
+            return 0u8
+        }
+        _ => {}
+    }
+    let ip: std.sys.Ipv4Addr = match parse_fake_daemon_ipv4(args.host.clone()) {
+        .Some(v) => v,
+        .None => {
+            std.sys.Stdio.eprintln("fake-daemon invalid host '${args.host}'")
+            return 2u8
+        }
+    }
+    let bind_addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(ip, args.port)
+    let listen_opts = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: 8i32,
+        v6_only: .None,
+    }
+    // Open the SIGTERM watcher before spawning any child so the child gets a clean mask.
+    let watcher: std.sys.SignalWatcher = match (try std.sys.Signals.open([std.sys.Signal.Term])) {
+        .Ok(w) => w,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("fake-daemon failed to open signal watcher: ${err.kind}")
+            return 1u8
+        }
+    }
+    let listener: std.os.Fd = match (try std.sys.Net.listen(bind_addr, listen_opts)) {
+        .Ok(fd) => fd,
+        .Err(err) => {
+            let _ = try std.sys.Signals.close(move watcher)
+            std.sys.Stdio.eprintln("fake-daemon failed to bind ${args.host}:${args.port}: ${err.kind}")
+            return 1u8
+        }
+    }
+    let bound_port: u16 = match (try std.sys.Net.local_port(listener)) {
+        .Ok(p) => p,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move listener)
+            let _ = try std.sys.Signals.close(move watcher)
+            std.sys.Stdio.eprintln("fake-daemon failed to query bound port: ${err.kind}")
+            return 1u8
+        }
+    }
+    if args.mode == .IgnoreTerm || args.mode == .OrphanLeader {
+        match spawn_sleeper_child() {
+            .Ok(child_pid) => fake_println_flush("fake-daemon child pid=${child_pid}"),
+            .Err(msg) => {
+                std.sys.Net.close_quiet(move listener)
+                let _ = try std.sys.Signals.close(move watcher)
+                std.sys.Stdio.eprintln(msg)
+                return 1u8
+            }
+        }
+    }
+    fake_println_flush("zerodeckd listening on http://${args.host}:${bound_port}")
+    loop {
+        match (try std.sys.Signals.wait(watcher, .Some(1_000_000_000u64))) {
+            .Ok(.Some(.Term)) => {
+                if args.mode == .IgnoreTerm {
+                    continue
+                }
+                std.sys.Net.close_quiet(move listener)
+                let _ = try std.sys.Signals.close(move watcher)
+                // `orphan-leader` exits cleanly on SIGTERM and deliberately leaves its child
+                // alive in the same process group so stop_target must enumerate/kill the group
+                // after the leader has already been reaped (F9).
+                fake_println_flush("zerodeckd stopped")
+                return 0u8
+            }
+            _ => {}
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Signals.close(move watcher)
+    0u8
+}

@@ -14,58 +14,58 @@
 namespace gateway_http
 
 /// Router id for `GET /healthz` (public liveness probe).
-pub const ROUTE_HEALTHZ: u32 = 0u32
+priv const ROUTE_HEALTHZ: u32 = 0u32
 /// Router id for `GET /readyz` (token-gated readiness probe).
-pub const ROUTE_READYZ: u32 = 1u32
+priv const ROUTE_READYZ: u32 = 1u32
 /// Router id for `GET /cef/status`.
-pub const ROUTE_CEF_STATUS: u32 = 2u32
+priv const ROUTE_CEF_STATUS: u32 = 2u32
 /// Router id for `POST /cef/bootstrap`.
-pub const ROUTE_CEF_BOOTSTRAP: u32 = 3u32
+priv const ROUTE_CEF_BOOTSTRAP: u32 = 3u32
 /// Router id for `POST /cef/reset`.
-pub const ROUTE_CEF_RESET: u32 = 4u32
+priv const ROUTE_CEF_RESET: u32 = 4u32
 /// Router id for `GET /auth/token` (public ephemeral token issue).
-pub const ROUTE_AUTH_TOKEN: u32 = 5u32
+priv const ROUTE_AUTH_TOKEN: u32 = 5u32
 /// Router id for the WebSocket upgrade at `/ws`.
-pub const ROUTE_WS: u32 = 6u32
+priv const ROUTE_WS: u32 = 6u32
 /// Router id for the `ANY /fetch` proxy route base.
-pub const ROUTE_FETCH: u32 = 7u32
+priv const ROUTE_FETCH: u32 = 7u32
 /// Router id for the legacy `/methods/{method_name}` RPC route.
-pub const ROUTE_LEGACY_METHOD: u32 = 8u32
+priv const ROUTE_LEGACY_METHOD: u32 = 8u32
 /// Router id for the bundled frontend assets under `/frontend/*`.
-pub const ROUTE_FRONTEND: u32 = 9u32
+priv const ROUTE_FRONTEND: u32 = 9u32
 /// Router id for `/static/*` assets.
-pub const ROUTE_STATIC: u32 = 10u32
+priv const ROUTE_STATIC: u32 = 10u32
 /// Router id for `/locales/*` translation assets.
-pub const ROUTE_LOCALES: u32 = 11u32
+priv const ROUTE_LOCALES: u32 = 11u32
 /// Router id for plugin entry modules under `/plugins/load_main/{name}`.
-pub const ROUTE_PLUGIN_LOAD_MAIN: u32 = 12u32
+priv const ROUTE_PLUGIN_LOAD_MAIN: u32 = 12u32
 /// Router id for per-plugin `/plugins/{name}/frontend_bundle` bundles.
-pub const ROUTE_PLUGIN_FRONTEND_BUNDLE: u32 = 13u32
+priv const ROUTE_PLUGIN_FRONTEND_BUNDLE: u32 = 13u32
 /// Router id for `/plugins/{name}/dist/*` static assets.
-pub const ROUTE_PLUGIN_DIST: u32 = 14u32
+priv const ROUTE_PLUGIN_DIST: u32 = 14u32
 /// Router id for `/plugins/{name}/assets/*` static assets.
-pub const ROUTE_PLUGIN_ASSETS: u32 = 15u32
+priv const ROUTE_PLUGIN_ASSETS: u32 = 15u32
 /// Router id for `/plugins/{name}/{*path}` asset fallback.
-pub const ROUTE_PLUGIN_ASSET: u32 = 16u32
+priv const ROUTE_PLUGIN_ASSET: u32 = 16u32
 /// Router id for `/plugins/{name}/data/*` plugin data files.
-pub const ROUTE_PLUGIN_DATA: u32 = 17u32
+priv const ROUTE_PLUGIN_DATA: u32 = 17u32
 
 /// Additional registered method ids for the contract `ANY /fetch` route.
 /// Router id for `POST /fetch`.
-pub const ROUTE_FETCH_POST: u32 = 107u32
+priv const ROUTE_FETCH_POST: u32 = 107u32
 /// Router id for `PUT /fetch`.
-pub const ROUTE_FETCH_PUT: u32 = 108u32
+priv const ROUTE_FETCH_PUT: u32 = 108u32
 /// Router id for `DELETE /fetch`.
-pub const ROUTE_FETCH_DELETE: u32 = 109u32
+priv const ROUTE_FETCH_DELETE: u32 = 109u32
 /// Router id for `PATCH /fetch`.
-pub const ROUTE_FETCH_PATCH: u32 = 110u32
+priv const ROUTE_FETCH_PATCH: u32 = 110u32
 /// Router id for `OPTIONS /fetch`.
-pub const ROUTE_FETCH_OPTIONS: u32 = 111u32
+priv const ROUTE_FETCH_OPTIONS: u32 = 111u32
 /// Maximum accepted `/fetch` request body size (16 MiB), overriding the reactor default.
-pub const MAX_FETCH_BODY_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_FETCH_BODY_BYTES: u64 = 16u64 * 1024u64 * 1024u64
 
 /// True when `route_id` belongs to the contract `ANY /fetch` handler.
-pub fn is_fetch_route_id(id: u32) -> bool {
+priv fn is_fetch_route_id(id: u32) -> bool {
     id == ROUTE_FETCH
         || id == ROUTE_FETCH_POST
         || id == ROUTE_FETCH_PUT
@@ -109,6 +109,20 @@ pub struct AssetBody {
     pub modified_ns: Option<i64> = Option<i64>.None,
 }
 
+/// Pre-parsed conditional-GET state attached to one asset lookup.
+pub struct AssetCondition {
+    pub no_store: bool,
+    pub if_none_match: Option<str>,
+    pub if_modified_since_ns: Option<i64>,
+    pub now_secs: u64,
+}
+
+/// Single-open asset lookup outcome: metadata-only for a conditional `304`, or the full payload.
+pub enum AssetFetch {
+    NotModified { metadata: AssetMetadata },
+    Body { body: AssetBody },
+}
+
 /// Port implemented by the daemon (using `storage.SafePath`) to serve static and plugin files
 /// without granting `Fs` authority inside `gateway_http`.
 ///
@@ -122,6 +136,11 @@ pub service PluginAssetLoader {
     fn load(name: str, rel_path: str) -> Option<AssetBody>;
     fn load_static(root: StaticRoot, rel_path: str) -> Option<AssetBody>;
     fn load_plugin_scope(name: str, scope: PluginScope, rel_path: str) -> Option<AssetBody>;
+    /// Opens an asset once, evaluates the conditional-GET state and reads payload bytes only for
+    /// a non-304 response.
+    fn fetch(name: str, rel_path: str, cond: AssetCondition) -> Option<AssetFetch>;
+    fn fetch_static(root: StaticRoot, rel_path: str, cond: AssetCondition) -> Option<AssetFetch>;
+    fn fetch_plugin_scope(name: str, scope: PluginScope, rel_path: str, cond: AssetCondition) -> Option<AssetFetch>;
     fn plugin_names() -> Vec<str>;
 }
 
@@ -133,6 +152,9 @@ pub layer NoPluginAssets: PluginAssetLoader {
     fn load(_name: str, _rel_path: str) -> Option<AssetBody> { .None }
     fn load_static(_root: StaticRoot, _rel_path: str) -> Option<AssetBody> { .None }
     fn load_plugin_scope(_name: str, _scope: PluginScope, _rel_path: str) -> Option<AssetBody> { .None }
+    fn fetch(_name: str, _rel_path: str, _cond: AssetCondition) -> Option<AssetFetch> { .None }
+    fn fetch_static(_root: StaticRoot, _rel_path: str, _cond: AssetCondition) -> Option<AssetFetch> { .None }
+    fn fetch_plugin_scope(_name: str, _scope: PluginScope, _rel_path: str, _cond: AssetCondition) -> Option<AssetFetch> { .None }
     fn plugin_names() -> Vec<str> { Vec.new<str>() }
 }
 
@@ -184,10 +206,10 @@ pub service GatewayBackend {
 pub layer NoGatewayBackend: GatewayBackend {
     fn cef_status() -> Option<str> { .None }
     fn cef_bootstrap(_body: str) -> Result<str, (u16, str)> {
-        .Err((503u16, "CEF supervisor is not running".clone()))
+        .Err((503u16, "CEF supervisor is not running"))
     }
     fn cef_reset() -> Result<str, (u16, str)> {
-        .Err((503u16, "CEF supervisor is not running".clone()))
+        .Err((503u16, "CEF supervisor is not running"))
     }
     fn call_plugin_method(
         _plugin_name: str,
@@ -197,7 +219,7 @@ pub layer NoGatewayBackend: GatewayBackend {
     ) -> PluginCallHttpReply {
         PluginCallHttpReply {
             status: 503u16,
-            body: "{\"success\":false,\"result\":\"plugin manager is not initialized\"}".clone(),
+            body: "{\"success\":false,\"result\":\"plugin manager is not initialized\"}",
         }
     }
     fn start_plugin_method(
@@ -209,7 +231,7 @@ pub layer NoGatewayBackend: GatewayBackend {
         .Ready {
             reply: PluginCallHttpReply {
                 status: 503u16,
-                body: "{\"success\":false,\"result\":\"plugin manager is not initialized\"}".clone(),
+                body: "{\"success\":false,\"result\":\"plugin manager is not initialized\"}",
             },
         }
     }
@@ -247,13 +269,13 @@ pub struct GatewayConfig {
 
 /// JSON payload returned by `GET /healthz`.
 @derive(std.Json, Eq)
-pub struct HealthPayload {
+priv struct HealthPayload {
     pub status: str,
 }
 
 /// JSON payload returned by `GET /readyz`.
 @derive(std.Json, Eq)
-pub struct ReadinessPayload {
+priv struct ReadinessPayload {
     pub version: str,
     pub build_id: str,
     pub python_host_ready: bool,
@@ -263,7 +285,7 @@ pub struct ReadinessPayload {
 }
 
 /// Strict CORS policy restricted to `https://steamloopback.host`.
-pub fn steam_cors_config() -> http.CorsConfig {
+priv fn steam_cors_config() -> http.CorsConfig {
     http.CorsConfig {
         allow_origins: [STEAM_ORIGIN],
         allow_methods: "GET, POST, PUT, DELETE, PATCH, OPTIONS",
@@ -274,24 +296,24 @@ pub fn steam_cors_config() -> http.CorsConfig {
 }
 
 /// Registers the minimal plain HTTP routes used by `GatewayApp` (`/healthz`, `/readyz`, `/auth/token`).
-pub fn register_http_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+priv fn register_http_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/healthz", ROUTE_HEALTHZ)?
     b.add(.Get, "/readyz", ROUTE_READYZ)?
     b.add(.Get, "/auth/token", ROUTE_AUTH_TOKEN)?
 }
 
 /// Registers the full daemon HTTP route surface (all 18 contract routes, including `/ws`).
-pub fn register_daemon_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+priv fn register_daemon_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     register_declared_routes(mut b)?
 }
 
 /// Builds the `200 OK` response for `GET /healthz`.
-pub fn healthz_response() -> http.Response {
+priv fn healthz_response() -> http.Response {
     http.Response.json<HealthPayload>(200u16, HealthPayload { status: "ok" })
 }
 
 /// Builds the `200 OK` response for `GET /readyz`.
-pub fn readyz_response(cfg: GatewayConfig) -> http.Response {
+priv fn readyz_response(cfg: GatewayConfig) -> http.Response {
     let payload = ReadinessPayload {
         version: cfg.version.clone(),
         build_id: cfg.build_id.clone(),
@@ -304,7 +326,7 @@ pub fn readyz_response(cfg: GatewayConfig) -> http.Response {
 }
 
 /// Builds the `200 OK` response for `GET /auth/token` with capability advertisement headers.
-pub fn auth_token_response(cfg: GatewayConfig) -> http.Response {
+priv fn auth_token_response(cfg: GatewayConfig) -> http.Response {
     http.Response.text(200u16, cfg.auth_token.clone())
         .with_added_header(CAPABILITIES_HEADER, CAPABILITIES_VALUE)
         .with_added_header("Access-Control-Expose-Headers", CAPABILITIES_HEADER)
@@ -435,30 +457,55 @@ priv fn live_wall_secs() -> u64 needs { std.sys.Clock } {
     if wall_ns > 0i64 { (wall_ns / 1_000_000_000i64).to_u64() } else { 0u64 }
 }
 
-priv fn is_not_modified(cfg: GatewayConfig, mut req: http.Request, modified_ns: Option<i64>, body_len: u64, no_store: bool, live_wall_secs: u64) -> bool {
-    if no_store {
+/// Builds the conditional-GET state for one asset request before the asset is opened.
+priv fn asset_condition_for_request(
+    cfg: GatewayConfig,
+    mut req: http.Request,
+    no_store: bool,
+    live_wall_secs: u64,
+) -> AssetCondition {
+    let if_none_match = req.header("If-None-Match")
+    let if_modified_since_ns: Option<i64> = if if_none_match is .None {
+        match req.header("If-Modified-Since") {
+            .Some(ims) => match http.parse_date(ims) {
+                .Some(since) => .Some(since.ns),
+                .None => .None,
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    AssetCondition {
+        no_store,
+        if_none_match,
+        if_modified_since_ns,
+        now_secs: conditional_now_secs(cfg, live_wall_secs),
+    }
+}
+
+/// Evaluates whether opened asset metadata satisfies the request's conditional GET headers.
+pub fn asset_not_modified(cond: AssetCondition, meta: AssetMetadata) -> bool {
+    if cond.no_store {
         return false
     }
-    let .Some(modified_ns) = modified_ns else {
+    let .Some(modified_ns) = meta.modified_ns else {
         return false
     }
     let ts = std.time.Timestamp { ns: modified_ns }
-    let etag = http.file_etag(body_len, ts)
-    if req.header("If-None-Match") is .Some(inm) {
+    let etag = http.file_etag(meta.size, ts)
+    if cond.if_none_match is .Some(inm) {
         return etag_matches(inm, etag)
     }
-    if req.header("If-Modified-Since") is .Some(ims) {
-        if http.parse_date(ims) is .Some(since) {
-            let now_s = conditional_now_secs(cfg, live_wall_secs)
-            if since.ns > now_s.to_i64() * 1_000_000_000i64 {
-                return false
-            }
-            let mtime_s = modified_ns / 1_000_000_000i64
-            let since_s = since.ns / 1_000_000_000i64
-            return mtime_s <= since_s
-        }
+    let .Some(since_ns) = cond.if_modified_since_ns else {
+        return false
     }
-    false
+    if since_ns > cond.now_secs.to_i64() * 1_000_000_000i64 {
+        return false
+    }
+    let mtime_s = modified_ns / 1_000_000_000i64
+    let since_s = since_ns / 1_000_000_000i64
+    mtime_s <= since_s
 }
 
 @derive(Eq)
@@ -561,25 +608,15 @@ priv fn handle_asset_route(cfg: GatewayConfig, mut req: http.Request, route_id: 
         }
         .Scoped { name, scope, rel }
     }
-    let meta_opt: Option<AssetMetadata> = match target.clone() {
-        .Static { root, rel } => PluginAssetLoader.metadata_static(root, rel),
-        .Bundle { name } => PluginAssetLoader.metadata_plugin_scope(name, .FrontendBundle, "index.js"),
-        .Scoped { name, scope, rel } => PluginAssetLoader.metadata_plugin_scope(name, scope, rel),
+    let condition = asset_condition_for_request(cfg, mut req, no_store, live_wall_secs)
+    let fetched: Option<AssetFetch> = match target {
+        .Static { root, rel } => PluginAssetLoader.fetch_static(root, rel, condition),
+        .Bundle { name } => PluginAssetLoader.fetch_plugin_scope(name, .FrontendBundle, "index.js", condition),
+        .Scoped { name, scope, rel } => PluginAssetLoader.fetch_plugin_scope(name, scope, rel, condition),
     }
-    let meta = match meta_opt {
-        .Some(m) => m,
-        .None => return err_response(404u16, "Not Found"),
-    }
-    if is_not_modified(cfg, mut req, meta.modified_ns, meta.size, no_store, live_wall_secs) {
-        return not_modified_response(meta)
-    }
-    let asset_opt: Option<AssetBody> = match target {
-        .Static { root, rel } => PluginAssetLoader.load_static(root, rel),
-        .Bundle { name } => PluginAssetLoader.load_plugin_scope(name, .FrontendBundle, "index.js"),
-        .Scoped { name, scope, rel } => PluginAssetLoader.load_plugin_scope(name, scope, rel),
-    }
-    match asset_opt {
-        .Some(asset) => serve_asset_body(move asset, no_store),
+    match fetched {
+        .Some(.NotModified { metadata }) => not_modified_response(metadata),
+        .Some(.Body { body }) => serve_asset_body(move body, no_store),
         .None => err_response(404u16, "Not Found"),
     }
 }
@@ -615,7 +652,7 @@ priv fn legacy_get_plugins_response() -> http.Response needs { PluginAssetLoader
 }
 
 /// Returns `true` when `req` targets the legacy HTTP `call_plugin_method` route.
-pub fn is_legacy_call_method_route(req: http.Request) -> bool {
+priv fn is_legacy_call_method_route(req: http.Request) -> bool {
     if req.route_id != ROUTE_LEGACY_METHOD {
         return false
     }
@@ -627,8 +664,9 @@ pub fn is_legacy_call_method_route(req: http.Request) -> bool {
 }
 
 /// Validates and parses a legacy `POST /methods/call_plugin_method` request against the loaded
-/// plugin inventory.
-pub fn parse_legacy_call_request(
+/// plugin inventory. Uses a single-pass `Pull` parser and forwards raw `args` JSON without
+/// re-encoding.
+priv fn parse_legacy_call_request(
     req: http.Request,
 ) -> Result<(str, str, Option<str>, Option<bool>), http.Response> needs { PluginAssetLoader } {
     let raw_body = req.body_bytes()
@@ -640,12 +678,24 @@ pub fn parse_legacy_call_request(
     let .Some(body_text) = text_opt else {
         return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}"))
     }
-    let parsed = match (try std.json.Value.parse(body_text)) {
-        .Ok(v) => v,
+    let p = std.json.Pull.new(body_text)
+    let root_kind = match (try p.peek_kind()) {
+        .Ok(k) => k,
         .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
     }
-    if !(parsed is .Object { .. }) {
+    if !(root_kind is .Object) {
+        match (try p.skip_value()) {
+            .Ok(()) => {}
+            .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
+        }
+        if !p.at_end() {
+            return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}"))
+        }
         return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}"))
+    }
+    match (try p.enter_object()) {
+        .Ok(()) => {}
+        .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
     }
     let plugin_name = ""
     let method_name = ""
@@ -654,40 +704,102 @@ pub fn parse_legacy_call_request(
     let got_plugin = false
     let got_method = false
     let bad_types = false
-    if parsed is .Object { keys, values } {
-        for i in 0u64..keys.len() {
-            let k = keys[i]
-            let v = values[i]
-            if k == "plugin_name" {
-                if v is .Str(s) {
-                    plugin_name = s.clone()
-                    got_plugin = true
-                } else {
-                    bad_types = true
-                }
-            } else if k == "method_name" {
-                if v is .Str(s) {
-                    method_name = s.clone()
-                    got_method = true
-                } else {
-                    bad_types = true
-                }
-            } else if k == "args" {
-                if v is .Null {
-                    args_json = .None
-                } else {
-                    args_json = .Some(std.json.encode(v))
-                }
-            } else if k == "legacy" {
-                if v is .Null {
-                    legacy = .None
-                } else if v is .Bool(b) {
-                    legacy = .Some(b)
-                } else {
-                    bad_types = true
-                }
+    loop {
+        let key_opt = match (try p.next_field_key()) {
+            .Ok(k) => k,
+            .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
+        }
+        let .Some(key_raw) = key_opt else {
+            break
+        }
+        let is_plugin = std.json.key_eq(key_raw, "plugin_name")
+        let is_method = std.json.key_eq(key_raw, "method_name")
+        let is_args = std.json.key_eq(key_raw, "args")
+        let is_legacy = std.json.key_eq(key_raw, "legacy")
+        if !is_plugin && !is_method && !is_args && !is_legacy {
+            match (try std.json.key_str(key_raw)) {
+                .Ok(_) => {}
+                .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
             }
         }
+        let kind = match (try p.peek_kind()) {
+            .Ok(k) => k,
+            .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
+        }
+        if is_plugin {
+            if kind is .Str {
+                match (try p.read_str()) {
+                    .Ok(s) => {
+                        plugin_name = s
+                        got_plugin = true
+                    }
+                    .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
+                }
+            } else {
+                match (try p.skip_value()) {
+                    .Ok(()) => {}
+                    .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
+                }
+                bad_types = true
+            }
+        } else if is_method {
+            if kind is .Str {
+                match (try p.read_str()) {
+                    .Ok(s) => {
+                        method_name = s
+                        got_method = true
+                    }
+                    .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
+                }
+            } else {
+                match (try p.skip_value()) {
+                    .Ok(()) => {}
+                    .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
+                }
+                bad_types = true
+            }
+        } else if is_args {
+            if kind is .Null {
+                match (try p.skip_value()) {
+                    .Ok(()) => {}
+                    .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
+                }
+                args_json = .None
+            } else {
+                let raw = match (try p.read_raw()) {
+                    .Ok(r) => r,
+                    .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
+                }
+                args_json = .Some(std.text.from_utf8_lossy(raw))
+            }
+        } else if is_legacy {
+            if kind is .Null {
+                match (try p.skip_value()) {
+                    .Ok(()) => {}
+                    .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
+                }
+                legacy = .None
+            } else if kind is .Bool {
+                match (try p.read_bool()) {
+                    .Ok(b) => legacy = .Some(b),
+                    .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
+                }
+            } else {
+                match (try p.skip_value()) {
+                    .Ok(()) => {}
+                    .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
+                }
+                bad_types = true
+            }
+        } else {
+            match (try p.skip_value()) {
+                .Ok(()) => {}
+                .Err(_) => return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}")),
+            }
+        }
+    }
+    if !p.at_end() {
+        return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}"))
     }
     if bad_types || !got_plugin || !got_method {
         return .Err(json_response(400u16, "{\"success\":false,\"result\":\"invalid call_plugin_method JSON body\"}"))
@@ -740,7 +852,7 @@ priv fn handle_legacy_method(mut req: http.Request) -> http.Response needs { Plu
 
 /// Handles one routed HTTP request against the ZeroDeck route table, serving
 /// static/plugin files via the ambient `PluginAssetLoader`.
-pub fn handle_http_request_with_assets(cfg: GatewayConfig, mut req: http.Request) -> http.Response needs { PluginAssetLoader, GatewayBackend, std.sys.Clock } {
+priv fn handle_http_request_with_assets(cfg: GatewayConfig, mut req: http.Request) -> http.Response needs { PluginAssetLoader, GatewayBackend, std.sys.Clock } {
     handle_http_request_at(cfg, mut req, live_wall_secs())
 }
 
@@ -806,7 +918,7 @@ priv fn handle_http_request_at(cfg: GatewayConfig, mut req: http.Request, live_w
 }
 
 /// Handles one routed request against the full daemon route table, including `/fetch`.
-pub fn handle_http_request_full(
+priv fn handle_http_request_full(
     cfg: GatewayConfig,
     mut req: http.Request,
 ) -> http.Response needs { PluginAssetLoader, GatewayBackend, gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -829,7 +941,7 @@ pub layer GatewayFullApp(cfg: GatewayConfig): http.App needs { PluginAssetLoader
 }
 
 /// Handles one routed HTTP request against the minimal ZeroDeck route table.
-pub fn handle_http_request(cfg: GatewayConfig, mut req: http.Request) -> http.Response {
+priv fn handle_http_request(cfg: GatewayConfig, mut req: http.Request) -> http.Response {
     provide { NoPluginAssets, NoGatewayBackend } {
         // The minimal route table has no asset routes; conditional GET passes 0 and never uses it.
         handle_http_request_at(cfg, mut req, 0u64)
@@ -848,14 +960,14 @@ pub layer GatewayApp(cfg: GatewayConfig): http.App {
 }
 
 /// Listens on `127.0.0.1:port` and serves the minimal loopback HTTP gateway.
-pub fn serve_gateway(port: u16, cfg: GatewayConfig) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+priv fn serve_gateway(port: u16, cfg: GatewayConfig) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
     provide { GatewayApp(cfg) } {
         http.serve(port)?
     }
 }
 
 /// Listens on `options.addr:port` with a caller-supplied shutdown callback.
-pub fn serve_gateway_with(
+priv fn serve_gateway_with(
     port: u16,
     cfg: GatewayConfig,
     options: http.ServeOptions,

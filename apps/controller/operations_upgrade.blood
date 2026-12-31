@@ -1,7 +1,7 @@
 /// Online update staging, verification and activation.
 namespace controller
 
-fn ops_online_update(
+priv fn ops_online_update(
     root: str,
     channel: state.Channel,
     updater_state: state.UpdateState,
@@ -24,7 +24,7 @@ fn ops_online_update(
     let config_dir = ops_config_dir()
     let selection_res = ops_online_select(
         root.clone(),
-        channel.clone(),
+        channel,
         updater_state.clone(),
         allow_downgrade,
         metadata_url,
@@ -39,8 +39,8 @@ fn ops_online_update(
                 net_write_update_check(
                     root.clone(),
                     now_s,
-                    channel.clone(),
-                    "failed".clone(),
+                    channel,
+                    "failed",
                     .None,
                     .None,
                     .Some(ops_check_failure_code(err.message.clone())),
@@ -57,7 +57,7 @@ fn ops_online_update(
     }
     if check_only {
         if !read_only {
-            match write_trust(root.clone(), selected.floor.clone()) {
+            match write_trust(root.clone(), selected.floor) {
                 .Ok(()) => {}
                 .Err(err) => return .Err(op_fail(StoreError.message(err))),
             }
@@ -65,8 +65,8 @@ fn ops_online_update(
                 .Some(c) => net_write_update_check(
                     root.clone(),
                     now_s,
-                    channel.clone(),
-                    "available".clone(),
+                    channel,
+                    "available",
                     .Some(c.clone()),
                     .Some(c.expires),
                     .None,
@@ -74,8 +74,8 @@ fn ops_online_update(
                 .None => net_write_update_check(
                     root.clone(),
                     now_s,
-                    channel.clone(),
-                    "up_to_date".clone(),
+                    channel,
+                    "up_to_date",
                     .None,
                     .None,
                     .None,
@@ -89,7 +89,7 @@ fn ops_online_update(
             if !quiet {
                 return .Ok("zerodeckctl: no newer ${channel_name} release is available\n".clone());
             }
-            return .Ok("".clone());
+            return .Ok("");
         }
         let rel = ops_public_release_of(candidate);
         if json {
@@ -98,7 +98,7 @@ fn ops_online_update(
         if !quiet {
             return .Ok(ops_print_release("available", rel));
         }
-        return .Ok("".clone());
+        return .Ok("");
     }
     let .Some(candidate) = selected.candidate else {
         if !read_only {
@@ -108,12 +108,12 @@ fn ops_online_update(
             }
         }
         if json {
-            return .Ok(ops_switch_emit_noop("", true, "".clone()));
+            return .Ok(ops_switch_emit_noop("", true, ""));
         }
         if !quiet {
             return .Ok("zerodeckctl: no newer ${channel_name} release is available\n".clone());
         }
-        return .Ok("".clone());
+        return .Ok("");
     }
     let archive_url = net_join_path(targets_url.clone(), candidate.target.clone());
     let downloaded = match net_download_verified(
@@ -129,8 +129,8 @@ fn ops_online_update(
                 net_write_update_check(
                     root.clone(),
                     now_s,
-                    channel.clone(),
-                    "failed".clone(),
+                    channel,
+                    "failed",
                     .None,
                     .None,
                     .Some(ops_check_failure_code(err.message.clone())),
@@ -154,8 +154,8 @@ fn ops_online_update(
                 net_write_update_check(
                     root.clone(),
                     now_s,
-                    channel.clone(),
-                    "failed".clone(),
+                    channel,
+                    "failed",
                     .None,
                     .None,
                     .Some(ops_check_failure_code(err.message.clone())),
@@ -165,15 +165,15 @@ fn ops_online_update(
         }
     }
     if !read_only {
-        match net_persist_candidate(root.clone(), candidate.clone(), now_s) {
+        match net_persist_candidate(root.clone(), candidate, now_s) {
             .Ok(()) => {}
             .Err(err) => return .Err(err),
         }
         net_write_update_check(
             root.clone(),
             now_s,
-            channel.clone(),
-            "available".clone(),
+            channel,
+            "available",
             .Some(candidate.clone()),
             .Some(candidate.expires),
             .None,
@@ -182,22 +182,22 @@ fn ops_online_update(
     let .Some(generation) = ops_parse_generation_id(candidate.digest.clone()) else {
         return .Err(op_fail("authorized release digest is invalid"))
     }
-    let .Some(info) = read_generation_release(root.clone(), generation.clone()) else {
+    let .Some(info) = read_generation_release(root.clone(), generation) else {
         return .Err(op_fail("staged generation ${generation.as_str()} is not installed"))
     }
     if apply {
         if read_current(root.clone()) == .Some(generation.clone()) {
             if json {
-                return .Ok(ops_switch_emit_noop(generation.as_str(), true, "".clone()));
+                return .Ok(ops_switch_emit_noop(generation.as_str(), true, ""));
             }
             if !quiet {
                 return .Ok("zerodeckctl: generation ${generation.as_str()} is already active\n".clone());
             }
-            return .Ok("".clone());
+            return .Ok("");
         }
-        let systemctl_program = match ops_env_nonempty("ZERODECK_SYSTEMCTL".clone()) {
+        let systemctl_program = match ops_env_nonempty("ZERODECK_SYSTEMCTL") {
             .Some(v) => v,
-            .None => ops_resolve_program("systemctl".clone()),
+            .None => ops_resolve_program("systemctl"),
         }
         let active = ops_managed_service_active(systemctl_program);
         if !active && !start {
@@ -214,8 +214,8 @@ fn ops_online_update(
             root,
             fresh_state,
             generation,
-            info.clone(),
-            state.Selection.Follow { channel: channel.clone() },
+            info,
+            state.Selection.Follow { channel: channel },
             info.data_schema,
             false,
             "upgraded to ${candidate.version}".clone(),
@@ -229,5 +229,5 @@ fn ops_online_update(
     if !quiet {
         return .Ok("zerodeckctl: staged ${candidate.digest} (${candidate.version} ${channel_name})\n".clone());
     }
-    .Ok("".clone())
+    .Ok("")
 }

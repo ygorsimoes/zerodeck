@@ -5,12 +5,12 @@
 namespace release
 
 /// GitHub attestation predicate type URI for release qualification (`{repo}` substituted).
-pub const QUALIFICATION_PREDICATE_TYPE: str =
+priv const QUALIFICATION_PREDICATE_TYPE: str =
     "https://github.com/{repo}/attestations/release-qualification/v2"
 
 @derive(Eq)
 /// One historical qualification allowlist entry bound to exact tag, commit and archive digests.
-pub struct AllowlistEntry {
+priv struct AllowlistEntry {
     pub tag: str,
     pub source_sha: str,
     pub manual_sha256: str,
@@ -71,7 +71,7 @@ priv fn pv_str_field(v: std.json.Value, key: str) -> Option<str> {
 }
 
 /// Loads the historical qualification allowlist; an absent file is an empty schema 1 list.
-pub fn allowlist_load(path: str) -> Result<Allowlist, str> needs { std.sys.Fs } {
+priv fn allowlist_load(path: str) -> Result<Allowlist, str> needs { std.sys.Fs } {
     let text: str = try {
         std.sys.Fs.read_text(path.clone())?
     } catch {
@@ -106,23 +106,23 @@ pub fn allowlist_load(path: str) -> Result<Allowlist, str> needs { std.sys.Fs } 
                 let .Some(item) = array_val.at_view(i) else {
                     return .Err("allowlist ${path} has a malformed entry")
                 }
-                let tag: str = match pv_str_field(item.clone(), "tag".clone()) {
+                let tag: str = match pv_str_field(item.clone(), "tag") {
                     .Some(v) => v,
                     .None => return .Err("allowlist ${path} entry has no tag"),
                 }
-                let source_sha: str = match pv_str_field(item.clone(), "sourceSha".clone()) {
+                let source_sha: str = match pv_str_field(item.clone(), "sourceSha") {
                     .Some(v) => v,
                     .None => return .Err("allowlist ${path} entry has no sourceSha"),
                 }
-                let manual_sha256: str = match pv_str_field(item.clone(), "manualSha256".clone()) {
+                let manual_sha256: str = match pv_str_field(item.clone(), "manualSha256") {
                     .Some(v) => v,
                     .None => return .Err("allowlist ${path} entry has no manualSha256"),
                 }
-                let managed_sha256: str = match pv_str_field(item.clone(), "managedSha256".clone()) {
+                let managed_sha256: str = match pv_str_field(item.clone(), "managedSha256") {
                     .Some(v) => v,
                     .None => return .Err("allowlist ${path} entry has no managedSha256"),
                 }
-                let profile: str = match pv_str_field(item.clone(), "profile".clone()) {
+                let profile: str = match pv_str_field(item.clone(), "profile") {
                     .Some(v) => v,
                     .None => return .Err("allowlist ${path} entry has no profile"),
                 }
@@ -140,7 +140,7 @@ pub fn allowlist_load(path: str) -> Result<Allowlist, str> needs { std.sys.Fs } 
 }
 
 /// Whether this exact historical release is explicitly allowlisted.
-pub fn allowlist_contains(
+priv fn allowlist_contains(
     list: Allowlist,
     tag: str,
     source_sha: str,
@@ -164,13 +164,13 @@ pub fn allowlist_contains(
 }
 
 priv fn pv_is_regular_file(path: str) -> Result<bool, str> needs { std.sys.Fs } {
-    match (try { std.sys.Fs.lstat(path.clone())? } catch { _ => return .Ok(false) }) {
+    match (try { std.sys.Fs.lstat(path.clone())? } catch { std.sys.IoError { .. } => return .Ok(false) }) {
         st => .Ok(st.kind is .File),
     }
 }
 
 /// Verifies an artifact's build provenance at the exact release tag.
-pub fn verify_build_provenance(
+priv fn verify_build_provenance(
     gh_bin: str,
     repo: str,
     file: str,
@@ -195,18 +195,18 @@ pub fn verify_build_provenance(
     }
     let signer: str = "${repo}/.github/workflows/release-pipeline.yml"
     let args: Vec<str> = [
-        "attestation".clone(),
-        "verify".clone(),
+        "attestation",
+        "verify",
         file.clone(),
-        "--repo".clone(),
+        "--repo",
         repo.clone(),
-        "--signer-workflow".clone(),
+        "--signer-workflow",
         signer,
-        "--source-digest".clone(),
+        "--source-digest",
         source_sha.clone(),
-        "--source-ref".clone(),
+        "--source-ref",
         source_ref.clone(),
-        "--deny-self-hosted-runners".clone(),
+        "--deny-self-hosted-runners",
     ]
     let out: ProcOutput = match run_program(gh_bin, args.view_of()) {
         .Ok(o) => o,
@@ -236,7 +236,7 @@ priv fn pv_asset_digest_matches(predicate: Predicate, label: str, digest: str, r
 }
 
 /// Verifies `release-qualification/v2` evidence for one exact archive.
-pub fn verify_qualification_provenance(
+priv fn verify_qualification_provenance(
     gh_bin: str,
     repo: str,
     file: str,
@@ -266,22 +266,22 @@ pub fn verify_qualification_provenance(
     let signer: str = "${repo}/.github/workflows/qualify-release.yml"
     let predicate_type: str = "https://github.com/${repo}/attestations/release-qualification/v2"
     let args: Vec<str> = [
-        "attestation".clone(),
-        "verify".clone(),
+        "attestation",
+        "verify",
         file.clone(),
-        "--repo".clone(),
+        "--repo",
         repo.clone(),
-        "--signer-workflow".clone(),
+        "--signer-workflow",
         signer,
-        "--source-ref".clone(),
+        "--source-ref",
         expected.source_ref.clone(),
-        "--source-digest".clone(),
+        "--source-digest",
         expected.source_sha.clone(),
-        "--predicate-type".clone(),
+        "--predicate-type",
         predicate_type,
-        "--format".clone(),
-        "json".clone(),
-        "--deny-self-hosted-runners".clone(),
+        "--format",
+        "json",
+        "--deny-self-hosted-runners",
     ]
     let out: ProcOutput = match run_program(gh_bin, args.view_of()) {
         .Ok(o) => o,
@@ -303,7 +303,7 @@ pub fn verify_qualification_provenance(
     } catch {
         std.json.Bad { .. } => return .Err(pv_invalid("gh attestation verify returned invalid JSON")),
     }
-    let predicate_value: std.json.Value = match find_json_key(payload.clone(), "predicate".clone()) {
+    let predicate_value: std.json.Value = match find_json_key(payload.clone(), "predicate") {
         .Some(v) => v,
         .None => payload,
     }
@@ -338,34 +338,34 @@ pub fn verify_qualification_provenance(
     }
     match expected.release.clone() {
         .Some(release) => {
-            let manual_name: str = manual_asset_name(tag.clone(), "x86_64".clone())
-            let managed_name: str = managed_asset_name(tag.clone(), "x86_64".clone())
-            let installer_name: str = installer_asset_name("x86_64".clone())
+            let manual_name: str = manual_asset_name(tag.clone(), "x86_64")
+            let managed_name: str = managed_asset_name(tag.clone(), "x86_64")
+            let installer_name: str = installer_asset_name("x86_64")
             let launcher_name: str = LAUNCHER.clone()
             let install_name: str = INSTALL.clone()
             let entries: Vec<(str, str, str)> = [
-                ("manual".clone(), predicate.manual_sha256.clone(), manual_name),
-                ("managed".clone(), predicate.managed_sha256.clone(), managed_name),
-                ("installer".clone(), predicate.installer_sha256.clone(), installer_name.clone()),
-                ("launcher".clone(), predicate.launcher_sha256.clone(), launcher_name),
-                ("install".clone(), predicate.install_sha256.clone(), install_name),
-                ("host".clone(), predicate.host_sha256.clone(), installer_name),
+                ("manual", predicate.manual_sha256.clone(), manual_name),
+                ("managed", predicate.managed_sha256.clone(), managed_name),
+                ("installer", predicate.installer_sha256.clone(), installer_name.clone()),
+                ("launcher", predicate.launcher_sha256.clone(), launcher_name),
+                ("install", predicate.install_sha256.clone(), install_name),
+                ("host", predicate.host_sha256.clone(), installer_name),
             ]
             for entry in entries {
                 let _ = pv_asset_digest_matches(
-                    predicate.clone(),
+                    predicate,
                     entry.0,
                     entry.1,
-                    release.clone(),
+                    release,
                     entry.2,
                 )?
             }
             match predicate.recover_sha256.clone() {
                 .Some(recover_digest) => {
-                    let recover_name: str = recover_asset_name("x86_64".clone())
+                    let recover_name: str = recover_asset_name("x86_64")
                     let _ = pv_asset_digest_matches(
                         predicate.clone(),
-                        "recovery".clone(),
+                        "recovery",
                         recover_digest,
                         release,
                         recover_name,

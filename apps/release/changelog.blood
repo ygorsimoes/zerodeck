@@ -1,0 +1,585 @@
+/// Native conventional-commit changelog and release-notes rendering over `pkg/git`.
+///
+/// Reproduces the former `git-cliff` + `cliff.toml` configuration: conventional parsing,
+/// commit-type grouping, latest-PR suffix stripping, `sorted` group order, the `*` changelog
+/// entry and the `-` release-notes entry template, and the pre-1.0 bump policy
+/// (features bump patch, breaking changes bump minor, `no_increment` types never bump).
+namespace release
+
+/// Security group label from the former `cliff.toml` parser table.
+priv const GROUP_SECURITY: str = "🔐 Security"
+/// Release-tooling group label from the former `cliff.toml` parser table.
+priv const GROUP_RELEASE_TOOLING: str = "🛠️ Release Tooling"
+/// Features group label from the former `cliff.toml` parser table.
+priv const GROUP_FEATURES: str = "✨ Features"
+/// Bug-fixes group label from the former `cliff.toml` parser table.
+priv const GROUP_FIXES: str = "🐛 Bug Fixes"
+/// Performance group label from the former `cliff.toml` parser table.
+priv const GROUP_PERFORMANCE: str = "⚡ Performance Improvements"
+/// Documentation group label from the former `cliff.toml` parser table.
+priv const GROUP_DOCS: str = "📚 Documentation"
+/// Reverts group label from the former `cliff.toml` parser table.
+priv const GROUP_REVERTS: str = "⏪ Reverts"
+/// Skipped refactoring group label (only breaking commits are kept).
+priv const GROUP_REFACTOR: str = "♻️ Code Refactoring"
+/// Skipped styles group label (only breaking commits are kept).
+priv const GROUP_STYLE: str = "🎨 Styles"
+/// Skipped miscellaneous-chores group label (only breaking commits are kept).
+priv const GROUP_CHORES: str = "🔧 Miscellaneous Chores"
+/// Skipped tests group label (only breaking commits are kept).
+priv const GROUP_TESTS: str = "🧪 Tests"
+/// Skipped build group label (only breaking commits are kept).
+priv const GROUP_BUILD: str = "📦 Build System"
+/// Skipped CI group label (only breaking commits are kept).
+priv const GROUP_CI: str = "⚙️ Continuous Integration"
+
+/// One parsed, group-filtered commit ready for template rendering or version bumping.
+priv struct ChangelogEntry {
+    pub kind: str
+    pub group: str
+    pub scope: Option<str>
+    pub message: str
+    pub pr_number: Option<u64>
+    pub breaking: bool
+}
+
+/// Parsed conventional-commit header and breaking-change state.
+priv struct ConventionalCommit {
+    pub kind: str
+    pub scope: Option<str>
+    pub description: str
+    pub breaking: bool
+}
+
+/// Returns the changelog groups in the byte order used by Tera's `group_by` map.
+priv fn ordered_changelog_groups() -> [str; 13] {
+    [
+        GROUP_REVERTS,
+        GROUP_REFACTOR,
+        GROUP_CI,
+        GROUP_PERFORMANCE,
+        GROUP_FEATURES,
+        GROUP_STYLE,
+        GROUP_FIXES,
+        GROUP_DOCS,
+        GROUP_BUILD,
+        GROUP_SECURITY,
+        GROUP_CHORES,
+        GROUP_RELEASE_TOOLING,
+        GROUP_TESTS,
+    ]
+}
+
+priv fn changelog_group_index(group: str) -> u64 {
+    let groups: [str; 13] = ordered_changelog_groups()
+    let i: u64 = 0u64
+    while i < 13u64 {
+        if groups[i] == group {
+            return i
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+priv fn is_conventional_type_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+}
+
+/// Splits the trailing ` (#N)` suffix from one message line (the former preprocessor regex).
+/// Returns the stripped line and the parsed PR number when the suffix was present.
+priv fn strip_pr_suffix(line: str) -> (str, Option<u64>) {
+    let n: u64 = line.len
+    if n < 5u64 || line.byte(n - 1u64) != 41u8 {
+        return (line.clone(), .None)
+    }
+    let d_end: u64 = n - 1u64
+    let d_start: u64 = d_end
+    while d_start > 0u64 {
+        let b: u8 = line.byte(d_start - 1u64)
+        if b >= 48u8 && b <= 57u8 {
+            d_start -= 1u64
+        } else {
+            break
+        }
+    }
+    if d_start == d_end || d_start < 3u64 {
+        return (line.clone(), .None)
+    }
+    if line.byte(d_start - 1u64) != 35u8 || line.byte(d_start - 2u64) != 40u8
+        || line.byte(d_start - 3u64) != 32u8
+    {
+        return (line.clone(), .None)
+    }
+    let stripped: str = line[0u64..d_start - 3u64].clone()
+    let digits: str = line[d_start..d_end].clone()
+    let parsed: Option<u64> = try {
+        .Some(std.text.parse_u64(digits.clone())?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    (stripped, parsed)
+}
+
+/// Applies the former `commit_preprocessors` suffix strip to every line and returns the first
+/// line's PR number.
+priv fn preprocess_commit_message(message: str) -> (str, Option<u64>) {
+    let trimmed: str = ops_trim_end_ws(message.clone())
+    let lines: Vec<str> = ops_lines(trimmed)
+    let out: str = ""
+    let first_pr: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let stripped: (str, Option<u64>) = strip_pr_suffix(lines[i].clone())
+        if i == 0u64 {
+            match stripped.1.clone() {
+                .Some(n) => first_pr = .Some(n),
+                .None => {}
+            }
+        }
+        out.push(stripped.0.clone())
+        if i + 1u64 < lines.len() {
+            out.push("\n")
+        }
+        i += 1u64
+    }
+    (out, first_pr)
+}
+
+/// Detects `BREAKING CHANGE` / `BREAKING-CHANGE` footers after the commit subject.
+priv fn has_breaking_footer(message: str) -> bool {
+    let lines: Vec<str> = ops_lines(message)
+    let i: u64 = 1u64
+    while i < lines.len() {
+        let line: str = lines[i].clone()
+        if line.starts_with("BREAKING CHANGE:") || line.starts_with("BREAKING-CHANGE:")
+            || line.starts_with("BREAKING CHANGE #") || line.starts_with("BREAKING-CHANGE #")
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Parses a conventional commit header using the same shape accepted by `git-conventional`.
+priv fn parse_conventional(message: str) -> Option<ConventionalCommit> {
+    if message.len == 0u64 {
+        return .None
+    }
+    let nl: u64 = std.text.find_byte_in(message, 0u64, message.len, 10u8)
+    let line_end: u64 = if nl < message.len { nl } else { message.len }
+    let line: str = message[0u64..line_end].clone()
+    if line.ends_with("\r") {
+        line = line[0u64..line.len - 1u64].clone()
+    }
+    if line.len == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < line.len && is_conventional_type_byte(line.byte(i)) {
+        i += 1u64
+    }
+    if i == 0u64 {
+        return .None
+    }
+    let kind: str = line[0u64..i].clone()
+    let scope: Option<str> = .None
+    if i < line.len && line.byte(i) == 40u8 {
+        let close: u64 = std.text.find_byte_in(line, i + 1u64, line.len, 41u8)
+        if close >= line.len || close == i + 1u64 {
+            return .None
+        }
+        scope = .Some(line[i + 1u64..close].clone())
+        i = close + 1u64
+    }
+    let breaking_header: bool = false
+    if i < line.len && line.byte(i) == 33u8 {
+        breaking_header = true
+        i += 1u64
+    }
+    if i >= line.len || line.byte(i) != 58u8 {
+        return .None
+    }
+    i += 1u64
+    let desc: str = std.text.trim(line[i..line.len].clone())
+    if desc.len == 0u64 {
+        return .None
+    }
+    let breaking: bool = breaking_header || has_breaking_footer(message.clone())
+    .Some(ConventionalCommit {
+        kind,
+        scope,
+        description: desc,
+        breaking,
+    })
+}
+
+priv fn starts_release_tooling(trimmed_message: str) -> bool {
+    for kind in ["feat", "fix", "docs", "perf"] {
+        for parser in ["release", "ci"] {
+            let prefix: str = "${kind}(${parser})".clone()
+            if trimmed_message.starts_with(prefix) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Maps a preprocessed commit message to its group; `None` when filtered or skipped.
+priv fn select_changelog_group(trimmed_message: str, breaking: bool) -> Option<str> {
+    if trimmed_message.starts_with("feat(security") || trimmed_message.starts_with("fix(security") {
+        return .Some(GROUP_SECURITY.clone())
+    }
+    if starts_release_tooling(trimmed_message.clone()) {
+        return .Some(GROUP_RELEASE_TOOLING.clone())
+    }
+    if trimmed_message.starts_with("feat") {
+        return .Some(GROUP_FEATURES.clone())
+    }
+    if trimmed_message.starts_with("fix") {
+        return .Some(GROUP_FIXES.clone())
+    }
+    if trimmed_message.starts_with("perf") {
+        return .Some(GROUP_PERFORMANCE.clone())
+    }
+    if trimmed_message.starts_with("docs") {
+        return .Some(GROUP_DOCS.clone())
+    }
+    if trimmed_message.starts_with("revert") {
+        return .Some(GROUP_REVERTS.clone())
+    }
+    let skipped: Option<str> = if trimmed_message.starts_with("refactor") {
+        .Some(GROUP_REFACTOR.clone())
+    } else if trimmed_message.starts_with("style") {
+        .Some(GROUP_STYLE.clone())
+    } else if trimmed_message.starts_with("chore") {
+        .Some(GROUP_CHORES.clone())
+    } else if trimmed_message.starts_with("test") {
+        .Some(GROUP_TESTS.clone())
+    } else if trimmed_message.starts_with("build") {
+        .Some(GROUP_BUILD.clone())
+    } else if trimmed_message.starts_with("ci") {
+        .Some(GROUP_CI.clone())
+    } else {
+        .None
+    }
+    match skipped {
+        .Some(group) => if breaking { .Some(group) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Walks `base..source` in oldest-first commit order via `pkg/git`.
+priv fn range_git_entries(
+    repo_root: str,
+    base: str,
+    source: str,
+) -> Result<Vec<git.rev.Entry>, str> needs { std.sys.Fs } {
+    let repo: git.Repo = try {
+        git.open(repo_root.clone())?
+    } catch {
+        _ => return .Err("cannot open git repository at ${repo_root}"),
+    }
+    let store: git.object.Store = try {
+        git.object.Store.open(repo)?
+    } catch {
+        _ => return .Err("cannot open git object store for ${repo_root}"),
+    }
+    let walk: git.rev.Walk = git.rev.Walk.new(git.rev.WalkOptions.default())
+    let range: str = if base.len == 0u64 {
+        source.clone()
+    } else {
+        "${base}..${source}".clone()
+    }
+    try {
+        walk.push_range(repo, mut store, range.clone())?
+    } catch {
+        _ => return .Err("cannot resolve git range ${range}"),
+    }
+    let entries: Vec<git.rev.Entry> = try {
+        walk.walk(mut store)?
+    } catch {
+        _ => return .Err("cannot walk git history ${range}"),
+    }
+    .Ok(entries)
+}
+
+/// Parses and filters the commits in `base..source` with the former `cliff.toml` rules.
+priv fn collect_changelog_entries(
+    repo_root: str,
+    base: str,
+    source: str,
+) -> Result<Vec<ChangelogEntry>, str> needs { std.sys.Fs } {
+    let entries: Vec<git.rev.Entry> = range_git_entries(repo_root, base, source)?
+    let out: Vec<ChangelogEntry> = []
+    let idx: u64 = entries.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let raw_message: str = entries[idx].commit.message.clone()
+        let preprocessed: (str, Option<u64>) = preprocess_commit_message(raw_message)
+        let message: str = preprocessed.0
+        match parse_conventional(message.clone()) {
+            .Some(conv) => {
+                let trimmed: str = std.text.trim(message.clone())
+                match select_changelog_group(trimmed, conv.breaking) {
+                    .Some(group) => out.push(ChangelogEntry {
+                        kind: conv.kind,
+                        group,
+                        scope: conv.scope,
+                        message: conv.description,
+                        pr_number: preprocessed.1,
+                        breaking: conv.breaking,
+                    }),
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    .Ok(out)
+}
+
+priv fn upper_first(value: str) -> str {
+    if value.len == 0u64 {
+        return value.clone()
+    }
+    let b: u8 = value.byte(0u64)
+    if b >= 97u8 && b <= 122u8 {
+        let out: str = ""
+        out.push_byte(b - 32u8)
+        if value.len > 1u64 {
+            out.push(value[1u64..value.len].clone())
+        }
+        return out
+    }
+    value.clone()
+}
+
+priv fn render_item_text(
+    scope: Option<str>,
+    message: str,
+    pr_number: Option<u64>,
+    include_links: bool,
+    repo: str,
+) -> str {
+    let out: str = ""
+    match scope {
+        .Some(value) => {
+            out.push("**")
+            out.push(value)
+            out.push(":** ")
+        }
+        .None => {}
+    }
+    out.push(upper_first(message))
+    if include_links {
+        match pr_number {
+            .Some(number) => {
+                out.push(" ([#${number}](https://github.com/${repo}/pull/${number}))")
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+/// Renders the raw changelog template output (before `compact_lists`), matching `cliff.toml`.
+priv fn render_changelog_raw(lines_by_group: Vec<Vec<str>>) -> str {
+    let groups: [str; 13] = ordered_changelog_groups()
+    let out: str = "\n"
+    let gi: u64 = 0u64
+    while gi < 13u64 {
+        let items: Vec<str> = lines_by_group[gi].clone()
+        if items.len() > 0u64 {
+            out.push("\n### ")
+            out.push(upper_first(groups[gi].clone()))
+            out.push("\n")
+            for item in items {
+                out.push("\n* ")
+                out.push(item)
+                out.push("\n")
+            }
+            out.push("\n\n")
+        }
+        gi += 1u64
+    }
+    out.push("\n")
+    out
+}
+
+/// Renders the raw release-notes body output (before normalization), matching `body.md.tera`.
+priv fn render_notes_raw(lines_by_group: Vec<Vec<str>>) -> str {
+    let groups: [str; 13] = ordered_changelog_groups()
+    let out: str = ""
+    let gi: u64 = 0u64
+    while gi < 13u64 {
+        let items: Vec<str> = lines_by_group[gi].clone()
+        if items.len() > 0u64 {
+            let group: str = groups[gi].clone()
+            if group == GROUP_RELEASE_TOOLING {
+                out.push("\n\n<details>\n<summary>")
+                out.push(group.clone())
+                out.push("</summary>\n\n")
+                for item in items {
+                    out.push("\n- ")
+                    out.push(item)
+                    out.push("\n")
+                }
+                out.push("\n\n</details>\n\n\n")
+            } else {
+                out.push("\n\n### ")
+                out.push(upper_first(group.clone()))
+                out.push("\n")
+                for item in items {
+                    out.push("\n- ")
+                    out.push(item)
+                    out.push("\n")
+                }
+                out.push("\n\n\n")
+            }
+        }
+        gi += 1u64
+    }
+    out.push("\n")
+    out
+}
+
+/// Collapses blank lines between adjacent bullet items, matching the former post-processing
+/// applied to `git-cliff` output.
+priv fn compact_lists(value: str) -> str {
+    let lines: Vec<str> = ops_lines(value)
+    let out: str = ""
+    let index: u64 = 0u64
+    while index < lines.len() {
+        let line: str = lines[index].clone()
+        out.push(line.clone())
+        out.push("\n")
+        let is_list: bool = line.starts_with("- ") || line.starts_with("* ")
+        if is_list && index + 2u64 < lines.len() && lines[index + 1u64].len == 0u64
+            && (lines[index + 2u64].starts_with("- ") || lines[index + 2u64].starts_with("* "))
+        {
+            index += 1u64
+        }
+        index += 1u64
+    }
+    out
+}
+
+/// Renders either template for `base..source`; `body` selects the release-notes template.
+priv fn render_changelog_range(
+    repo_root: str,
+    base: str,
+    source: str,
+    include_links: bool,
+    repo: str,
+    body: bool,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let entries: Vec<ChangelogEntry> = collect_changelog_entries(repo_root, base, source)?
+    let lines_by_group: Vec<Vec<str>> = []
+    let init: u64 = 0u64
+    while init < 13u64 {
+        lines_by_group.push(Vec.new<str>())
+        init += 1u64
+    }
+    for entry in entries {
+        let index: u64 = changelog_group_index(entry.group.clone())
+        let item: str = render_item_text(
+            entry.scope, entry.message, entry.pr_number, include_links, repo.clone(),
+        )
+        let existing: Vec<str> = lines_by_group[index].clone()
+        existing.push(item)
+        lines_by_group[index] = existing
+    }
+    let raw: str = if body {
+        render_notes_raw(lines_by_group)
+    } else {
+        render_changelog_raw(lines_by_group)
+    }
+    .Ok(compact_lists(ops_trim_end_ws(raw)))
+}
+
+/// Renders the normalized CHANGELOG section for `base..source`.
+priv fn changelog_output(
+    repo_root: str,
+    source: str,
+    base: str,
+    include_links: bool,
+    repo: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    render_changelog_range(repo_root, base, source, include_links, repo, false)
+}
+
+/// Renders the normalized release-notes changes for `base..source`.
+priv fn release_notes_output(
+    repo_root: str,
+    source: str,
+    base: str,
+    include_links: bool,
+    repo: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    render_changelog_range(repo_root, base, source, include_links, repo, true)
+}
+
+/// Types matched by the former `no_increment_regex = "^(chore|ci|docs|style|test|build|refactor)"`.
+priv fn is_no_increment_type(kind: str) -> bool {
+    for prefix in ["chore", "ci", "docs", "style", "test", "build", "refactor"] {
+        if kind.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+/// Computes the next stable version from `base_version` and the filtered commits in
+/// `base_sha..source`, matching the former `git-cliff --bumped-version` + `cliff.toml` policy.
+priv fn bumped_version(
+    repo_root: str,
+    source: str,
+    base_sha: str,
+    base_version: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let .Some(base_v) = parse_stable_base(base_version.clone()) else {
+        return .Err("unusable baseline version: '${base_version}'")
+    }
+    let entries: Vec<ChangelogEntry> = collect_changelog_entries(repo_root, base_sha, source)?
+    let any: bool = false
+    let breaking: bool = false
+    let feat: bool = false
+    for entry in entries {
+        if is_no_increment_type(entry.kind.clone()) {
+            continue
+        }
+        any = true
+        if entry.breaking {
+            breaking = true
+        }
+        if entry.kind == "feat" {
+            feat = true
+        }
+    }
+    let major: u64 = base_v.major
+    let minor: u64 = base_v.minor
+    let patch_n: u64 = base_v.patch
+    if !any {
+        return .Ok("${major}.${minor}.${patch_n}".clone())
+    }
+    if breaking {
+        if major != 0u64 {
+            return .Ok("${major + 1u64}.0.0".clone())
+        }
+        if minor != 0u64 {
+            return .Ok("${major}.${minor + 1u64}.0".clone())
+        }
+        return .Ok("${major}.${minor}.${patch_n + 1u64}".clone())
+    }
+    if feat {
+        if major != 0u64 {
+            return .Ok("${major}.${minor + 1u64}.0".clone())
+        }
+        return .Ok("${major}.${minor}.${patch_n + 1u64}".clone())
+    }
+    .Ok("${major}.${minor}.${patch_n + 1u64}".clone())
+}

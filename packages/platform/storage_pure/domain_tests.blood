@@ -1,0 +1,271 @@
+/// Colocated unit tests for the pure path-jail, ownership, generation and privilege rules.
+namespace storage_pure
+
+priv fn stat(kind: EntryKind, mode: u32) -> EntryStat {
+    EntryStat { kind, mode }
+}
+
+priv fn str_list(items: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for item in items {
+        out.push(item.clone())
+    }
+    out
+}
+
+priv fn valid_generation() -> GenerationEntryStats {
+    GenerationEntryStats {
+        daemon: stat(.File, 0o755u32),
+        controller: stat(.Missing, 0u32),
+        python_dir: stat(.Dir, 0o755u32),
+        frontend_dir: stat(.Dir, 0o755u32),
+        manifest: stat(.File, 0o644u32),
+        bin_parent: stat(.Dir, 0o755u32),
+    }
+}
+
+test "relative components reject hostile paths and normalize safe ones" {
+    assert relative_components("a/b/c") == .Some(str_list(["a", "b", "c"]))
+    assert relative_components("./a//./b/") == .Some(str_list(["a", "b"]))
+    assert relative_components("caf\u{e9}/\u{65e5}\u{672c}") == .Some(str_list(["caf\u{e9}", "\u{65e5}\u{672c}"]))
+
+    assert relative_components("") is .None
+    assert relative_components("/abs") is .None
+    assert relative_components("../escape") is .None
+    assert relative_components("a/../b") is .None
+    assert relative_components("a\\b") is .None
+    assert relative_components("C:/win") is .None
+    assert relative_components("C:relative") is .None
+    assert relative_components("\\\\server\\share") is .None
+    assert relative_components("./.") is .None
+}
+
+test "enclosed joins normalized components and has_win_prefix detects drive and UNC" {
+    assert enclosed("a/./b/../c") is .None
+    assert enclosed("a//b/c") == .Some("a/b/c")
+    assert enclosed("caf\u{e9}/file") == .Some("caf\u{e9}/file")
+    assert has_win_prefix("C:/x")
+    assert has_win_prefix("z:")
+    assert has_win_prefix("\\\\host\\share")
+    assert has_win_prefix("c:not-drive")
+    assert !has_win_prefix("1:/not-drive")
+}
+
+test "is_under enforces component boundaries and tolerates trailing separators" {
+    assert is_under("/a/b", "/a")
+    assert is_under("/a/b/c", "/a/b")
+    assert is_under("/a/b", "/a/b")
+    assert is_under("/a/b/", "/a/b")
+    assert !is_under("/a/bc", "/a/b")
+    assert !is_under("/a", "/a/b")
+    assert is_under("/anything", "/")
+    assert !is_under("relative", "")
+    assert !is_under("", "")
+}
+
+test "ownership checks prefer symlink, then uid, then writable mode bits" {
+    let clean = EntryMeta { uid: 0u32, mode: 0o755u32, is_symlink: false }
+    assert check_entry(clean) is .None
+    assert decide_ownership(clean) == .Adopt
+
+    let linked = EntryMeta { uid: 1000u32, mode: 0o777u32, is_symlink: true }
+    assert check_entry(linked) == .Some(.Symlink)
+    assert decide_ownership(linked) == .Quarantine { kind: .Symlink }
+
+    let wrong_owner = EntryMeta { uid: 1000u32, mode: 0o755u32, is_symlink: false }
+    assert check_entry(wrong_owner) == .Some(.NotRootOwned { uid: 1000u32 })
+    assert decide_ownership(wrong_owner) == .Refuse { kind: .NotRootOwned { uid: 1000u32 } }
+
+    let group_writable = EntryMeta { uid: 0u32, mode: 0o775u32, is_symlink: false }
+    assert check_entry(group_writable) == .Some(.WritableByOthers { mode: 0o775u32 })
+    assert decide_ownership(group_writable) == .Refuse { kind: .WritableByOthers { mode: 0o775u32 } }
+
+    let world_writable = EntryMeta { uid: 0u32, mode: 0o757u32, is_symlink: false }
+    assert check_entry(world_writable) == .Some(.WritableByOthers { mode: 0o757u32 })
+}
+
+test "violation messages format stable ownership diagnostics" {
+    assert violation_message(.NotRootOwned { uid: 42u32 }) == "owned by uid 42, not root"
+    assert violation_message(.WritableByOthers { mode: 0o777u32 }) == "writable by group/others (mode 0o777)"
+    assert violation_message(.Symlink) == "symlink"
+    assert violation_message(.Unreadable { detail: "permission denied" }) == "unreadable: permission denied"
+    assert ownership_violation_message("/opt/plugin", .Symlink)
+        == "`/opt/plugin` is not safe to run as root: symlink"
+    assert ownership_violation_message("/opt/plugin", .NotRootOwned { uid: 7u32 })
+        == "`/opt/plugin` is not safe to run as root: owned by uid 7, not root"
+}
+
+test "executable mode requires an execute bit and forbids group/other write" {
+    assert is_valid_executable_mode(0o755u32)
+    assert is_valid_executable_mode(0o700u32)
+    assert is_valid_executable_mode(0o111u32)
+    assert !is_valid_executable_mode(0o644u32)
+    assert !is_valid_executable_mode(0o775u32)
+    assert !is_valid_executable_mode(0o757u32)
+    assert !is_valid_executable_mode(0o000u32)
+}
+
+test "generation entries accept the complete layout and optional controller" {
+    assert check_generation_entries(valid_generation()) is .None
+
+    let with_controller = valid_generation()
+    with_controller.controller = stat(.File, 0o755u32)
+    assert check_generation_entries(with_controller) is .None
+
+    let no_bin_parent = valid_generation()
+    no_bin_parent.bin_parent = stat(.Missing, 0u32)
+    assert check_generation_entries(no_bin_parent) is .None
+}
+
+test "generation entries fail closed on missing, bad entry and bad mode" {
+    let symlink_bin = valid_generation()
+    symlink_bin.bin_parent = stat(.Symlink, 0o777u32)
+    assert check_generation_entries(symlink_bin) == .Some(.BadEntry { entry: DAEMON })
+
+    let missing_daemon = valid_generation()
+    missing_daemon.daemon = stat(.Missing, 0u32)
+    assert check_generation_entries(missing_daemon) == .Some(.Missing { entry: DAEMON })
+
+    let dir_daemon = valid_generation()
+    dir_daemon.daemon = stat(.Dir, 0o755u32)
+    assert check_generation_entries(dir_daemon) == .Some(.BadEntry { entry: DAEMON })
+
+    let non_exec_daemon = valid_generation()
+    non_exec_daemon.daemon = stat(.File, 0o644u32)
+    assert check_generation_entries(non_exec_daemon) == .Some(.BadMode { entry: DAEMON })
+
+    let bad_controller = valid_generation()
+    bad_controller.controller = stat(.File, 0o775u32)
+    assert check_generation_entries(bad_controller) == .Some(.BadMode { entry: CONTROLLER })
+
+    let symlink_controller = valid_generation()
+    symlink_controller.controller = stat(.Symlink, 0o755u32)
+    assert check_generation_entries(symlink_controller) == .Some(.BadEntry { entry: CONTROLLER })
+
+    let missing_python = valid_generation()
+    missing_python.python_dir = stat(.Missing, 0u32)
+    assert check_generation_entries(missing_python) == .Some(.Missing { entry: PYTHON_DIR })
+
+    let file_frontend = valid_generation()
+    file_frontend.frontend_dir = stat(.File, 0o644u32)
+    assert check_generation_entries(file_frontend) == .Some(.BadEntry { entry: FRONTEND_DIR })
+
+    let missing_manifest = valid_generation()
+    missing_manifest.manifest = stat(.Missing, 0u32)
+    assert check_generation_entries(missing_manifest) == .Some(.Missing { entry: RELEASE_MANIFEST })
+
+    let dir_manifest = valid_generation()
+    dir_manifest.manifest = stat(.Dir, 0o644u32)
+    assert check_generation_entries(dir_manifest) == .Some(.BadEntry { entry: RELEASE_MANIFEST })
+}
+
+test "generation identity, current reference and quarantine list rules" {
+    let good = std.text.repeat("a", 64u64)
+    assert is_valid_generation_id(good.clone())
+    assert !is_valid_generation_id(std.text.repeat("A", 64u64))
+    assert !is_valid_generation_id(std.text.repeat("g", 64u64))
+    assert !is_valid_generation_id(std.text.repeat("a", 63u64))
+
+    assert normalize_current_reference("  abc123\n") == "abc123"
+    let base = str_list(["a", "b"])
+    assert quarantine_add(base, "b") == str_list(["a", "b"])
+    assert quarantine_add(base, "c") == str_list(["a", "b", "c"])
+}
+
+test "path environment fallback chain honours empty values and defaults" {
+    assert lookup_env([("HOME", "/home/deck")], "HOME") == .Some("/home/deck")
+    assert lookup_env([("HOME", "/home/deck")], "MISSING") is .None
+
+    let paths = resolve_paths([
+        ("DECKY_USER_HOME", ""),
+        ("HOME", "/home/tester"),
+        ("DECKY_HOME", ""),
+        ("PRIVILEGED_PATH", ""),
+    ])
+    assert paths == ("/home/tester", "/home/tester/homebrew", "/home/tester/homebrew")
+
+    let explicit = resolve_paths([
+        ("DECKY_USER_HOME", "/home/deck"),
+        ("UNPRIVILEGED_PATH", "/home/deck/homebrew"),
+        ("PRIVILEGED_PATH", "/home/.zerodeck"),
+    ])
+    assert explicit == ("/home/deck", "/home/deck/homebrew", "/home/.zerodeck")
+
+    let defaults = resolve_paths([])
+    assert defaults == ("/home/deck", "/home/deck/homebrew", "/home/deck/homebrew")
+
+    let roots = filepicker_roots("/home/deck", "/home/deck/homebrew")
+    assert roots == str_list(["/home/deck", "/home/deck/homebrew", "/run/media"])
+    let deduped = filepicker_roots("/home/deck", "/home/deck")
+    assert deduped == str_list(["/home/deck", "/run/media"])
+}
+
+test "privilege target and host user resolution follow root and non-root rules" {
+    assert privilege_target_for_root(true) == .Root
+    assert privilege_target_for_root(false) == .HostUser
+
+    let passwd = "root:x:0:0:root:/root:/bin/sh\n# comment\nbad\ndeck:x:1000:1000:Deck:/home/deck:/bin/bash\nguest:x:1001:1001:Guest:/home/guest:/bin/sh\n"
+    let entries = parse_passwd(passwd.clone())
+    assert entries.len() == 3u64
+    let group = "deck:x:1000:\nwheel:x:10:root, deck\naudio:x:29:deck\ndupe:x:29:deck,other\n"
+    assert parse_supplemental_groups(group.clone(), "deck", 1000u32).view_of() == [10u32, 29u32]
+
+    let non_root = resolve_host_user_from(
+        "/home/tester",
+        ProcessIdentity { uid: 1000u32, euid: 1000u32, gid: 1000u32, egid: 1000u32 },
+        passwd.clone(),
+        group.clone(),
+        .None,
+        .None,
+    )
+    let .Ok(unpriv) = non_root else { assert false; return }
+    assert unpriv.username == "uid-1000"
+    assert unpriv.uid == 1000u32
+    assert unpriv.home_dir == "/home/tester"
+
+    let root_env = resolve_host_user_from(
+        "/home/deck",
+        ProcessIdentity { uid: 0u32, euid: 0u32, gid: 0u32, egid: 0u32 },
+        passwd.clone(),
+        group.clone(),
+        .Some("guest"),
+        .None,
+    )
+    let .Ok(guest) = root_env else { assert false; return }
+    assert guest.username == "guest"
+    assert guest.uid == 1001u32
+    assert guest.supplemental_gids.is_empty()
+
+    let root_owner = resolve_host_user_from(
+        "/home/deck",
+        ProcessIdentity { uid: 0u32, euid: 0u32, gid: 0u32, egid: 0u32 },
+        passwd.clone(),
+        group.clone(),
+        .None,
+        .Some(1000u32),
+    )
+    let .Ok(owner) = root_owner else { assert false; return }
+    assert owner.username == "deck"
+    assert owner.uid == 1000u32
+    assert owner.supplemental_gids.view_of() == [10u32, 29u32]
+
+    let root_default = resolve_host_user_from(
+        "/home/deck",
+        ProcessIdentity { uid: 0u32, euid: 0u32, gid: 0u32, egid: 0u32 },
+        passwd.clone(),
+        group.clone(),
+        .None,
+        .None,
+    )
+    assert root_default.is_ok()
+
+    let no_user = resolve_host_user_from(
+        "/home/deck",
+        ProcessIdentity { uid: 0u32, euid: 0u32, gid: 0u32, egid: 0u32 },
+        "root:x:0:0:root:/root:/bin/sh\n",
+        "",
+        .None,
+        .None,
+    )
+    assert no_user == .Err("set DECKY_USER or DECKY_USER_HOME to a non-root user")
+}

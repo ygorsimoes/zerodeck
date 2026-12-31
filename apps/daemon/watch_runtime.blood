@@ -2,7 +2,7 @@
 namespace daemon
 
 /// Event emitted by `watch_tick_locked` for broadcast to connected clients.
-pub struct WatchEvent {
+priv struct WatchEvent {
     pub event: str,
     pub plugin: str,
     pub directory: str,
@@ -50,7 +50,7 @@ priv fn watch_collect_files(base: str, rel_dir: str, mut backend: Vec<inventory.
             .Err(_) => continue,
         }
         if st.kind is .Dir {
-            watch_collect_files(base.clone(), rel, mut backend, mut frontend)
+            watch_collect_files(base, rel, mut backend, mut frontend)
         } else if st.kind is .File {
             let modified_ms: Option<u64> = if st.modified.ns > 0i64 {
                 .Some(st.modified.ns.to_u64() / 1_000_000u64)
@@ -85,9 +85,9 @@ priv fn watch_scan_plugin(base: str) -> (Vec<inventory.FileStamp>, Vec<inventory
     (backend, frontend)
 }
 
-priv fn watch_plugin_disabled(coord: CallCoordinator, name: str) -> bool {
-    for d in coord.disabled_plugins.clone() {
-        if d == name {
+priv fn watch_plugin_disabled(disabled_plugins: Vec<str>, name: str) -> bool {
+    for i in 0u64..disabled_plugins.len() {
+        if disabled_plugins[i] == name {
             return true
         }
     }
@@ -96,9 +96,8 @@ priv fn watch_plugin_disabled(coord: CallCoordinator, name: str) -> bool {
 
 priv fn watch_find_plugin(coord: CallCoordinator, directory: str) -> Option<DiscoveredPlugin> {
     for i in 0u64..coord.plugins.len() {
-        let p = coord.plugins[i].clone()
-        if p.directory == directory {
-            return .Some(p)
+        if coord.plugins[i].directory == directory {
+            return .Some(coord.plugins[i].clone())
         }
     }
     .None
@@ -113,17 +112,65 @@ priv fn watch_find_slot_idx(slots: Vec<WatchSlot>, directory: str, scope: invent
     .None
 }
 
+priv fn watch_sat_add(a: u64, b: u64) -> u64 {
+    if b > u64.MAX - a { u64.MAX } else { a + b }
+}
+
+priv fn watch_ms_to_ns(ms: u64) -> u64 {
+    if ms > u64.MAX / 1_000_000u64 { u64.MAX } else { ms * 1_000_000u64 }
+}
+
+priv fn watch_has_active_debug_plugins(coord: CallCoordinator, safe_mode: bool) -> bool {
+    if safe_mode {
+        return false
+    }
+    for i in 0u64..coord.plugins.len() {
+        if !inventory.should_trigger_reload(safe_mode, coord.plugins[i].is_debug, false) {
+            continue
+        }
+        if !watch_plugin_disabled(coord.disabled_plugins, coord.plugins[i].name) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the next monotonic deadline when the hot-reload watcher needs to run a sweep or flush
+/// a debounced reload, or `None` when safe mode is active or no debug plugins are enabled.
+priv fn watch_next_deadline_ns(
+    watch: WatchRuntimeState,
+    coord: CallCoordinator,
+    safe_mode: bool,
+    now_ns: u64,
+) -> Option<u64> {
+    if !watch_has_active_debug_plugins(coord, safe_mode) {
+        return .None
+    }
+    if !watch.has_scanned {
+        return .Some(now_ns)
+    }
+    let sweep_due_ms = watch_sat_add(watch.last_scan_ms, inventory.LINUX_SWEEP_INTERVAL_MS)
+    let earliest_ms = sweep_due_ms
+    for i in 0u64..watch.pending.len() {
+        let dl = watch.pending[i].deadline_ms
+        if dl < earliest_ms {
+            earliest_ms = dl
+        }
+    }
+    .Some(watch_ms_to_ns(earliest_ms))
+}
+
 /// Advances the pure watcher snapshot/debounce state; reloads changed debug plugins and returns
 /// events to broadcast. Reconciliation runs inside the same lock so the next call sees the new
 /// worker code immediately after the event is queued.
-pub fn watch_tick_locked(
+priv fn watch_tick_locked(
     mut state: DaemonRuntimeState,
     cfg: DaemonConfig,
     now_ns: u64,
 ) -> Vec<WatchEvent> needs {
     std.sys.Fs,
-    std.sys.Clock,
     std.sys.Process,
+    std.sys.Poll,
     processes.SpawnHost,
     std.sys.Net,
     std.sys.Unix,
@@ -131,6 +178,14 @@ pub fn watch_tick_locked(
 } {
     let events = Vec.new<WatchEvent>()
     if cfg.safe_mode {
+        return events
+    }
+    let has_active_debug = watch_has_active_debug_plugins(state.coord, cfg.safe_mode)
+    if !has_active_debug && state.watch.slots.len() == 0u64 && state.watch.pending.len() == 0u64 {
+        if state.watch.has_scanned {
+            state.watch.last_scan_ms = 0u64
+            state.watch.has_scanned = false
+        }
         return events
     }
     let now_ms = now_ns / 1_000_000u64
@@ -141,57 +196,60 @@ pub fn watch_tick_locked(
     let old = std.mem.replace<Vec<WatchSlot>>(mut state.watch.slots, Vec.new<WatchSlot>())
     let kept = Vec.new<WatchSlot>()
     for i in 0u64..state.coord.plugins.len() {
-        let p = state.coord.plugins[i].clone()
-        let disabled = watch_plugin_disabled(state.coord.clone(), p.name.clone())
-        let active_debug = !disabled && inventory.should_trigger_reload(cfg.safe_mode, p.is_debug, false)
-        if !active_debug {
+        let is_dbg = state.coord.plugins[i].is_debug
+        if !inventory.should_trigger_reload(cfg.safe_mode, is_dbg, false) {
             continue
         }
-        active.push(p.directory.clone())
-        let b_idx = watch_find_slot_idx(old.clone(), p.directory.clone(), .Backend)
-        let f_idx = watch_find_slot_idx(old.clone(), p.directory.clone(), .Frontend)
+        let pname = state.coord.plugins[i].name
+        if watch_plugin_disabled(state.coord.disabled_plugins, pname) {
+            continue
+        }
+        let dir_name = state.coord.plugins[i].directory
+        active.push(dir_name.clone())
+        let b_idx = watch_find_slot_idx(old, dir_name, .Backend)
+        let f_idx = watch_find_slot_idx(old, dir_name, .Frontend)
         if b_idx is .None || f_idx is .None {
             // Newly tracked debug plugin: seed both snapshots in one pass without reloading.
-            let (next_b, next_f) = watch_scan_plugin(p.dir.clone())
-            kept.push(WatchSlot { directory: p.directory.clone(), scope: .Backend, stamps: next_b })
-            kept.push(WatchSlot { directory: p.directory.clone(), scope: .Frontend, stamps: next_f })
+            let (next_b, next_f) = watch_scan_plugin(state.coord.plugins[i].dir.clone())
+            kept.push(WatchSlot { directory: dir_name.clone(), scope: .Backend, stamps: next_b })
+            kept.push(WatchSlot { directory: dir_name.clone(), scope: .Frontend, stamps: next_f })
             continue
         }
         let .Some(bi) = b_idx else { continue }
         let .Some(fi) = f_idx else { continue }
         if !sweep_due {
             kept.push(WatchSlot {
-                directory: p.directory.clone(),
+                directory: dir_name.clone(),
                 scope: .Backend,
                 stamps: old[bi].stamps.clone(),
             })
             kept.push(WatchSlot {
-                directory: p.directory.clone(),
+                directory: dir_name.clone(),
                 scope: .Frontend,
                 stamps: old[fi].stamps.clone(),
             })
             continue
         }
         // Periodically rescan once per plugin; compare both scopes from that single pass.
-        let (next_b, next_f) = watch_scan_plugin(p.dir.clone())
-        if inventory.snapshot_changed(old[bi].stamps.clone(), next_b.clone()) {
+        let (next_b, next_f) = watch_scan_plugin(state.coord.plugins[i].dir.clone())
+        if inventory.snapshot_changed(old[bi].stamps.clone(), next_b) {
             state.watch.pending = inventory.mark_dirty(
                 state.watch.pending,
-                p.directory.clone(),
+                dir_name.clone(),
                 .Backend,
                 now_ms,
             )
         }
-        if inventory.snapshot_changed(old[fi].stamps.clone(), next_f.clone()) {
+        if inventory.snapshot_changed(old[fi].stamps.clone(), next_f) {
             state.watch.pending = inventory.mark_dirty(
                 state.watch.pending,
-                p.directory.clone(),
+                dir_name.clone(),
                 .Frontend,
                 now_ms,
             )
         }
-        kept.push(WatchSlot { directory: p.directory.clone(), scope: .Backend, stamps: next_b })
-        kept.push(WatchSlot { directory: p.directory.clone(), scope: .Frontend, stamps: next_f })
+        kept.push(WatchSlot { directory: dir_name.clone(), scope: .Backend, stamps: next_b })
+        kept.push(WatchSlot { directory: dir_name.clone(), scope: .Frontend, stamps: next_f })
     }
     if active.len() > 0u64 && sweep_due {
         state.watch.last_scan_ms = now_ms
@@ -207,11 +265,11 @@ pub fn watch_tick_locked(
     state.watch.pending = remaining
     let needs_reconcile = false
     for due_item in due {
-        let plugin = match watch_find_plugin(state.coord.clone(), due_item.directory.clone()) {
+        let plugin = match watch_find_plugin(state.coord, due_item.directory.clone()) {
             .Some(p) => p,
             .None => continue,
         }
-        let disabled = watch_plugin_disabled(state.coord.clone(), plugin.name.clone())
+        let disabled = watch_plugin_disabled(state.coord.disabled_plugins, plugin.name)
         if !inventory.should_trigger_reload(cfg.safe_mode, plugin.is_debug, disabled) {
             continue
         }
@@ -232,7 +290,7 @@ pub fn watch_tick_locked(
                     }
                     needs_reconcile = true
                     events.push(WatchEvent {
-                        event: "zerodeck/plugin_reloaded".clone(),
+                        event: "zerodeck/plugin_reloaded",
                         plugin: pname,
                         directory: plugin.directory.clone(),
                     })
@@ -241,7 +299,7 @@ pub fn watch_tick_locked(
             }
         } else {
             events.push(WatchEvent {
-                event: "zerodeck/frontend_reloaded".clone(),
+                event: "zerodeck/frontend_reloaded",
                 plugin: plugin.name.clone(),
                 directory: plugin.directory.clone(),
             })

@@ -1,0 +1,434 @@
+/// Plugin install activation, startup verification, confirmation, rollback and finalization phases.
+namespace daemon
+
+priv fn rollback_install_job_pending(
+    mut job: PluginInstallJob,
+    mut coord: CallCoordinator,
+    mut workers: Vec<PluginWorker>,
+    now_ns: u64,
+) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Process,
+    std.sys.Poll,
+    processes.SpawnHost,
+    storage.SafeFs,
+    gateway_fetch.FetchTls,
+} {
+    let cand = std.mem.replace<Option<PluginWorker>>(mut job.candidate_worker, .None)
+    match move cand {
+        .Some(w) => {
+            let _ = w.stop()
+        }
+        .None => {}
+    }
+    let pending_opt = std.mem.replace<Option<PendingReplacement>>(mut job.pending, .None)
+    let .Some(pending) = pending_opt else {
+        return
+    }
+    let restored_ok = restore_pending_trees(pending)
+    if restored_ok {
+        remove_path_quiet(pending.journal_path.clone())
+    }
+    remove_tree_quiet(pending.staging_root.clone())
+    if !pending.replaced {
+        remove_plugin_entry(mut coord, pending.directory.clone())
+        return
+    }
+    if !restored_ok {
+        return
+    }
+    match discover_single_plugin(pending.target_path.clone(), pending.directory.clone()) {
+        .Ok(restored) => {
+            let restored_name = restored.name.clone()
+            replace_plugin_entry(mut coord, restored)
+            if job.had_running_worker
+                && !restored.passive
+                && !coord.safe_mode
+                && !coord_plugin_disabled(coord, restored_name.clone())
+                && (coord.python_host_ready || restored.has_native_backend)
+            {
+                coord.plugin_generation = coord.plugin_generation + 1u64
+                let eff_cfg = config_from_coord(coord)
+                match start_plugin_worker(eff_cfg, restored, coord.plugin_generation, now_ns) {
+                    .Ok(w) => {
+                        plugin_failure_clear(mut coord, restored_name.clone())
+                        workers.push_linear(move w)
+                    }
+                    .Err(err) => record_plugin_crash(mut coord, restored_name.clone(), err, now_ns, true),
+                }
+            }
+        }
+        .Err(_) => remove_plugin_entry(mut coord, pending.directory.clone()),
+    }
+}
+
+priv fn finalize_install_job_success(
+    mut job: PluginInstallJob,
+    mut coord: CallCoordinator,
+    mut workers: Vec<PluginWorker>,
+    pending: PendingReplacement,
+    discovered: DiscoveredPlugin,
+    confirmed: plugins.InstallJournal,
+    now_ns: u64,
+) -> Result<str, (str, str)> needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    processes.SpawnHost,
+    gateway_fetch.FetchTls,
+} {
+    // Durable confirmation is on disk: cleanup is best-effort and never turns a committed
+    // install into an error (startup reconciliation retries any leftover backup or journal).
+    let _ = confirmed
+    if pending.replaced {
+        remove_path_quiet(pending.backup_path.clone())
+    }
+    remove_path_quiet(pending.journal_path.clone())
+    remove_tree_quiet(pending.staging_root.clone())
+    if job.existing_name is .Some(prev_name) {
+        if prev_name != discovered.name {
+            plugin_failure_clear(mut coord, prev_name.clone())
+            clear_plugin_restart(mut coord, prev_name)
+        }
+    }
+    plugin_failure_clear(mut coord, discovered.name.clone())
+    clear_plugin_restart(mut coord, discovered.name);
+    replace_plugin_entry(mut coord, discovered)
+
+    let cand = std.mem.replace<Option<PluginWorker>>(mut job.candidate_worker, .None)
+    match move cand {
+        .Some(w) => {
+            if job.keep_worker {
+                note_plugin_spawned(mut coord, discovered.name.clone(), now_ns)
+                workers.push_linear(move w)
+            } else {
+                let _ = w.stop()
+            }
+        }
+        .None => {}
+    }
+    let replaced = pending.replaced
+    let actual_sha = job.actual_sha.clone()
+    let outcome = "{\"name\":${std.json.encode(discovered.name.clone())},\"directory\":${std.json.encode(discovered.directory.clone())},\"version\":${opt_str_json(discovered.version)},\"sha256\":${std.json.encode(actual_sha)},\"replaced_existing\":${json_bool(replaced)}}"
+    .Ok(outcome)
+}
+
+priv fn step_install_job_activate(
+    mut job: PluginInstallJob,
+    mut coord: CallCoordinator,
+    mut workers: Vec<PluginWorker>,
+    now_ns: u64,
+) -> Result<InstallJobDriver, (str, str)> needs {
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Process,
+    processes.SpawnHost,
+    storage.SafeFs,
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+} {
+    let .Some(staged_plugin) = job.staged_plugin.clone() else {
+        return .Err(("BackendError", "missing staged plugin"))
+    }
+    let daemon_is_root = match std.os.current_euid() {
+        .Some(uid) => uid == 0u32,
+        .None => true,
+    }
+    let existing = find_known_plugin(coord, staged_plugin.name.clone())
+    let existing_root = match existing.clone() {
+        .Some(p) => p.root_flag,
+        .None => false,
+    }
+    match plugins.check_privileged_admin(daemon_is_root, existing_root, staged_plugin.root_flag, staged_plugin.name.clone()) {
+        .Ok(()) => {}
+        .Err(_) => return .Err(("PluginAdministrationRequiredError", "plugin `${staged_plugin.name}` requires privileged plugin administration: run `zerodeckctl adopt-plugin` as root".clone())),
+    }
+    match existing.clone() {
+        .Some(prev) => {
+            if prev.name != staged_plugin.name {
+                match reserve_plugin_install_name(mut coord, prev.name.clone(), job.ipc_id.clone()) {
+                    .Ok(()) => {}
+                    .Err(err) => return .Err(err),
+                }
+            }
+        }
+        .None => {}
+    }
+    let hint = match plugins.normalize_directory_hint(job.req.directory_hint.clone()) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(install_error_code(err)),
+    }
+    let target_dir_name = match existing.clone() {
+        .Some(p) => p.directory.clone(),
+        .None => {
+            let base = match hint.clone() {
+                .Some(h) => h,
+                .None => match job.wrapper_dir.clone() {
+                    .Some(w) => plugins.sanitize_directory_name(w),
+                    .None => plugins.sanitize_directory_name(staged_plugin.name.clone()),
+                },
+            }
+            plugins.disambiguate_directory(base, occupied_directories(coord))
+        }
+    }
+    match reserve_plugin_install_directory(mut coord, job.ipc_id.clone(), target_dir_name.clone()) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err),
+    }
+    let target_path = "${job.plugins_dir}/${target_dir_name}"
+    let journal_path = "${job.plugins_dir}/${plugins.journal_file_name(target_dir_name.clone())}"
+    match lstat_optional(journal_path.clone()) {
+        .Ok(.Some(_)) => return .Err(("BackendError", "an earlier installation journal for `${target_dir_name}` was not reconciled".clone())),
+        .Ok(.None) => {}
+        .Err(err) => return .Err(("BackendError", "cannot inspect installation journal for `${target_dir_name}`: ${storage.io_error_detail(err)}")),
+    }
+    let install_id = match new_uuid_text() {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let previous_token = match new_uuid_text() {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let backup_name = plugins.parked_dir_name(target_dir_name.clone(), previous_token)
+    let replaced = existing.is_some()
+    let journal = match plugins.begin(
+        target_dir_name.clone(),
+        job.actual_sha.clone(),
+        install_id.clone(),
+        if replaced { .Some(backup_name.clone()) } else { .None },
+        replaced,
+    ) {
+        .Ok(j) => j,
+        .Err(err) => return .Err(install_error_code(err)),
+    }
+    let rev_bytes = std.bytes.of_str("${job.actual_sha}\\n")
+    let id_bytes = std.bytes.of_str("${install_id}\\n")
+    if storage.write_durable_mode("${job.staged_dir}/${plugins.PLUGIN_REVISION_FILE}", rev_bytes.view_of(), 0o644u32, .Stable) is .Err(_) {
+        return .Err(("BackendError", "cannot record plugin revision"))
+    }
+    if storage.write_durable_mode("${job.staged_dir}/${plugins.INSTALL_ID_FILE}", id_bytes.view_of(), 0o644u32, .Stable) is .Err(_) {
+        return .Err(("BackendError", "cannot record plugin install identity"))
+    }
+    match write_journal(journal_path.clone(), journal) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err),
+    }
+    let existing_name: Option<str> = match existing.clone() {
+        .Some(p) => .Some(p.name.clone()),
+        .None => .None,
+    };
+    let eff_cfg = config_from_coord(coord)
+    let had_running_worker = match existing_name.clone() {
+        .Some(prev_name) => {
+            let was_active = stop_worker_by_name(mut workers, prev_name.clone())
+            coord.discard_and_queue_outputs(now_ns, prev_name)
+            was_active
+        }
+        .None => false,
+    }
+    let backup_path = "${job.plugins_dir}/${backup_name}"
+    if replaced {
+        match lstat_optional(target_path.clone()) {
+            .Ok(.Some(_)) => {
+                if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(target_path.clone()), std.path.OsPath.from_str(backup_path.clone()))) is .Err(_) {
+                    remove_path_quiet(journal_path.clone())
+                    return .Err(("BackendError", "cannot park the existing plugin tree"))
+                }
+            }
+            .Ok(.None) => {}
+            .Err(err) => {
+                remove_path_quiet(journal_path.clone())
+                return .Err(("BackendError", "cannot inspect the existing plugin tree: ${storage.io_error_detail(err)}"))
+            }
+        }
+    }
+    match (try std.sys.Fs.rename_os(std.path.OsPath.from_str(job.staged_dir.clone()), std.path.OsPath.from_str(target_path.clone()))) {
+        .Ok(()) => {}
+        .Err(_) => {
+            let restored_ok = false
+            if replaced {
+                match lstat_optional(backup_path.clone()) {
+                    .Ok(.Some(_)) => match (try std.sys.Fs.rename_os(std.path.OsPath.from_str(backup_path.clone()), std.path.OsPath.from_str(target_path.clone()))) {
+                        .Ok(()) => restored_ok = true,
+                        .Err(_) => restored_ok = false,
+                    },
+                    _ => restored_ok = false,
+                }
+            } else {
+                restored_ok = true
+            }
+            if restored_ok {
+                remove_path_quiet(journal_path.clone())
+            }
+            return .Err(("BackendError", "cannot move the installed plugin into place"))
+        }
+    }
+    let published = match plugins.on_published(journal) {
+        .Ok(j) => j,
+        .Err(err) => return .Err(install_error_code(err)),
+    }
+    let pending = PendingReplacement {
+        directory: target_dir_name.clone(),
+        target_path: target_path.clone(),
+        backup_path: backup_path.clone(),
+        journal_path: journal_path.clone(),
+        staging_root: job.staging_root.clone(),
+        replaced,
+        journal: journal.clone(),
+    };
+    if write_journal(journal_path.clone(), published) is .Err(_) {
+        let restored_ok = restore_pending_trees(pending)
+        if restored_ok {
+            remove_path_quiet(journal_path.clone())
+        }
+        return .Err(("BackendError", "cannot record plugin install publication"))
+    }
+    let published_pending = PendingReplacement {
+        directory: target_dir_name.clone(),
+        target_path: target_path.clone(),
+        backup_path: backup_path.clone(),
+        journal_path: journal_path.clone(),
+        staging_root: job.staging_root.clone(),
+        replaced,
+        journal: published.clone(),
+    };
+    let discovered = match discover_single_plugin(target_path.clone(), target_dir_name.clone()) {
+        .Ok(p) => p,
+        .Err(msg) => {
+            let restored_ok = restore_pending_trees(published_pending)
+            if restored_ok {
+                remove_path_quiet(journal_path.clone())
+            }
+            return .Err(("BackendError", msg))
+        }
+    }
+    job.existing_name = existing_name.clone()
+    job.had_running_worker = had_running_worker
+    job.replaced = replaced
+    job.pending = .Some(published_pending.clone())
+    job.discovered = .Some(discovered.clone())
+    // Keep the old catalog entry out of reconciliation while the parked candidate is being
+    // verified, so the reactor cannot spawn a duplicate worker for either tree mid-install.
+    if replaced {
+        remove_plugin_entry(mut coord, target_dir_name.clone())
+    }
+    let should_verify = !discovered.passive
+        && !coord.safe_mode
+        && !coord_plugin_disabled(coord, discovered.name.clone())
+        && (coord.python_host_ready || discovered.has_native_backend)
+    if should_verify {
+        coord.plugin_generation = coord.plugin_generation + 1u64
+        match start_plugin_worker(eff_cfg, discovered, coord.plugin_generation, now_ns) {
+            .Ok(w) => {
+                put_job_candidate_worker(mut job, move w)
+                job.phase = INSTALL_JOB_WAIT_WORKER
+                .Ok(.Continue)
+            }
+            .Err(reason) => {
+                rollback_install_job_pending(mut job, mut coord, mut workers, now_ns)
+                return .Err(("PluginFailedError", "plugin `${discovered.name}` failed startup readiness probe: ${reason}"))
+            }
+        }
+    } else {
+        job.phase = INSTALL_JOB_CONFIRM
+        .Ok(.Continue)
+    }
+}
+
+priv fn step_install_job_wait_worker(
+    mut job: PluginInstallJob,
+    mut coord: CallCoordinator,
+    mut workers: Vec<PluginWorker>,
+    now_ns: u64,
+) -> Result<InstallJobDriver, (str, str)> needs {
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Process,
+    processes.SpawnHost,
+    storage.SafeFs,
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+} {
+    let cand_opt = std.mem.replace<Option<PluginWorker>>(mut job.candidate_worker, .None)
+    let .Some(worker) = cand_opt else {
+        rollback_install_job_pending(mut job, mut coord, mut workers, now_ns)
+        return .Err(("BackendError", "missing candidate worker"))
+    };
+    let mut_worker = worker
+    match poll_worker_startup(mut mut_worker, now_ns) {
+        .Pending => {
+            put_job_candidate_worker(mut job, move mut_worker)
+            .Ok(.Continue)
+        }
+        .Ready => {
+            put_job_candidate_worker(mut job, move mut_worker)
+            job.phase = INSTALL_JOB_CONFIRM
+            .Ok(.Continue)
+        }
+        .Failed { reason } => {
+            let _ = mut_worker.stop()
+            let name = match job.discovered.clone() {
+                .Some(d) => d.name.clone(),
+                .None => "",
+            }
+            rollback_install_job_pending(mut job, mut coord, mut workers, now_ns)
+            return .Err(("PluginFailedError", "plugin `${name}` failed startup readiness probe: ${reason}"))
+        }
+    }
+}
+
+priv fn step_install_job_confirm(
+    mut job: PluginInstallJob,
+    mut coord: CallCoordinator,
+    mut workers: Vec<PluginWorker>,
+    now_ns: u64,
+) -> Result<InstallJobDriver, (str, str)> needs {
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Process,
+    processes.SpawnHost,
+    storage.SafeFs,
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+} {
+    let .Some(pending) = job.pending.clone() else {
+        return .Err(("BackendError", "missing pending transaction"))
+    };
+    let .Some(discovered) = job.discovered.clone() else {
+        return .Err(("BackendError", "missing discovered candidate"))
+    };
+    let confirmed = match plugins.on_confirmed(pending.journal) {
+        .Ok(j) => j,
+        .Err(err) => {
+            rollback_install_job_pending(mut job, mut coord, mut workers, now_ns)
+            return .Err(install_error_code(err))
+        }
+    };
+    match write_journal(pending.journal_path.clone(), confirmed) {
+        .Ok(()) => {}
+        .Err(err) => {
+            rollback_install_job_pending(mut job, mut coord, mut workers, now_ns)
+            return .Err(err)
+        }
+    }
+    job.pending = .None
+    match finalize_install_job_success(mut job, mut coord, mut workers, pending, discovered, confirmed, now_ns) {
+        .Ok(outcome) => .Ok(.Succeeded { outcome }),
+        .Err(err) => .Err(err),
+    }
+}

@@ -1,0 +1,29 @@
+---
+interface Props {
+  variant?: 'a' | 'b';
+  class?: string;
+}
+
+const { variant = 'a', class: className = '' } = Astro.props;
+const d =
+  variant === 'a'
+    ? 'M2 7.2C22 4.1 48 9.2 76 5.6C94 3.4 109 6.8 118 5.1'
+    : 'M2 5.4C19 8.7 42 3.8 68 6.9C91 9.5 106 4.2 118 6.2';
+---
+
+<svg
+  class={`zd-rough-underline ${className}`}
+  viewBox="0 0 120 12"
+  preserveAspectRatio="none"
+  fill="none"
+  aria-hidden="true"
+>
+  <path
+    d={d}
+    stroke="var(--zd-accent)"
+    stroke-width="2.6"
+    stroke-linecap="square"
+    stroke-linejoin="round"
+    pathLength="100"
+  />
+</svg>

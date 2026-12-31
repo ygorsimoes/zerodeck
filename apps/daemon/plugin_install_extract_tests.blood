@@ -1,0 +1,475 @@
+/// Budgeted plugin install extraction tests: resumable ZIP/TAR turns and reactor responsiveness.
+namespace daemon
+
+@derive(Eq, Show)
+priv enum PieFailure {
+    Failed { message: str },
+}
+
+priv struct PieZipEntry {
+    priv name: str,
+    priv data: Vec<u8>,
+    priv deflated: bool,
+}
+
+priv fn pie_zip_entry(name: str, data: Vec<u8>, deflated: bool) -> PieZipEntry {
+    PieZipEntry { name: name.clone(), data: data.clone(), deflated }
+}
+
+priv fn pie_bytes(size: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..size {
+        out.push(((i * 29u64 + seed * 17u64 + 7u64) & 0xffu64).to_u8())
+    }
+    out
+}
+
+priv fn pie_build_zip(items: Vec<PieZipEntry>) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    let central: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    let offsets: Vec<u64> = Vec.with_capacity<u64>(items.len())
+    for item in items {
+        offsets.push(out.len())
+        let crc = std.hash.crc32(item.data.view_of())
+        let packed: Vec<u8> = if item.deflated {
+            std.compress.deflate.deflate(item.data.view_of())
+        } else {
+            item.data.clone()
+        }
+        let method: u16 = if item.deflated { 8u16 } else { 0u16 }
+        let packed_len = packed.len()
+        let name_bytes: [u8] = item.name
+        let name_len: u64 = item.name.len
+        out.push_u32_le(0x0403_4b50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(method)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crc)
+        out.push_u32_le(packed_len.to_u32())
+        out.push_u32_le(item.data.len().to_u32())
+        out.push_u16_le(name_len.to_u16())
+        out.push_u16_le(0u16)
+        out.push_bytes(name_bytes)
+        out.push_bytes(packed.view_of())
+    }
+    let cd_offset: u64 = out.len()
+    let idx: u64 = 0u64
+    while idx < items.len() {
+        let item = items[idx]
+        let crc = std.hash.crc32(item.data.view_of())
+        let packed_len: u64 = if item.deflated {
+            std.compress.deflate.deflate(item.data.view_of()).len()
+        } else {
+            item.data.len()
+        }
+        let method: u16 = if item.deflated { 8u16 } else { 0u16 }
+        let name_bytes: [u8] = item.name
+        let name_len: u64 = item.name.len
+        central.push_u32_le(0x0201_4b50u32)
+        central.push_u16_le(0x031eu16)
+        central.push_u16_le(20u16)
+        central.push_u16_le(0u16)
+        central.push_u16_le(method)
+        central.push_u16_le(0u16)
+        central.push_u16_le(0u16)
+        central.push_u32_le(crc)
+        central.push_u32_le(packed_len.to_u32())
+        central.push_u32_le(item.data.len().to_u32())
+        central.push_u16_le(name_len.to_u16())
+        central.push_u16_le(0u16)
+        central.push_u16_le(0u16)
+        central.push_u16_le(0u16)
+        central.push_u16_le(0u16)
+        central.push_u32_le(0o100644u32 << 16u32)
+        central.push_u32_le(offsets[idx].to_u32())
+        central.push_bytes(name_bytes)
+        idx += 1u64
+    }
+    let cd_size: u64 = central.len()
+    out.push_bytes(central.view_of())
+    let count: u64 = items.len()
+    out.push_u32_le(0x0605_4b50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(count.to_u16())
+    out.push_u16_le(count.to_u16())
+    out.push_u32_le(cd_size.to_u32())
+    out.push_u32_le(cd_offset.to_u32())
+    out.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn pie_put_bytes_at(mut dst: [u8], at: u64, src: [u8]) {
+    let i: u64 = 0u64
+    while i < src.len {
+        if at + i < dst.len {
+            dst[at + i] = src[i]
+        }
+        i += 1u64
+    }
+}
+
+priv fn pie_put_octal(mut dst: [u8], at: u64, width: u64, value: u64) {
+    let i: u64 = 0u64
+    while i < width {
+        dst[at + i] = 48u8
+        i += 1u64
+    }
+    dst[at + width - 1u64] = 0u8
+    let digits: u64 = width - 1u64
+    let pos: u64 = digits - 1u64
+    let v: u64 = value
+    let d: u64 = 0u64
+    while d < digits {
+        let idx: u64 = pos - d
+        dst[at + idx] = (48u8 + (v % 8u64).to_u8())
+        v = v / 8u64
+        d += 1u64
+    }
+}
+
+priv fn pie_set_header_checksum(mut hb: [u8]) {
+    let i: u64 = 148u64
+    while i < 156u64 {
+        hb[i] = 32u8
+        i += 1u64
+    }
+    let sum: u64 = 0u64
+    let j: u64 = 0u64
+    while j < 512u64 {
+        sum += hb[j].to_u64()
+        j += 1u64
+    }
+    let k: u64 = 6u64
+    let v: u64 = sum
+    while k > 0u64 {
+        k -= 1u64
+        hb[148u64 + k] = (48u8 + (v % 8u64).to_u8())
+        v = v / 8u64
+    }
+    hb[154u64] = 0u8
+    hb[155u64] = 32u8
+}
+
+priv fn pie_make_tar_header(name: str, size: u64, mode: u32) -> Vec<u8> {
+    let hdr: std.bytes.Bytes = std.bytes.Bytes.zeroed(512u64)
+    let hb: [u8] = hdr.slice_mut(0u64, 512u64)
+    let nb: [u8] = name
+    pie_put_bytes_at(mut hb, 0u64, nb)
+    pie_put_octal(mut hb, 100u64, 8u64, mode.to_u64())
+    pie_put_octal(mut hb, 108u64, 8u64, 0u64)
+    pie_put_octal(mut hb, 116u64, 8u64, 0u64)
+    pie_put_octal(mut hb, 124u64, 12u64, size)
+    pie_put_octal(mut hb, 136u64, 12u64, 0u64)
+    hb[156u64] = 48u8
+    let magic: [u8; 8] = [117u8, 115u8, 116u8, 97u8, 114u8, 0u8, 48u8, 48u8]
+    pie_put_bytes_at(mut hb, 257u64, magic)
+    pie_set_header_checksum(mut hb)
+    std.bytes.Bytes.into_vec(move hdr)
+}
+
+priv fn pie_append_tar_entry(mut out: std.bytes.Bytes, name: str, data: Vec<u8>) {
+    let size: u64 = data.len()
+    let header: Vec<u8> = pie_make_tar_header(name, size, 0o644u32)
+    out.push_bytes(header.view_of())
+    out.push_bytes(data.view_of())
+    let rem: u64 = size % 512u64
+    if rem > 0u64 {
+        let pad: u64 = 512u64 - rem
+        for _i in 0u64..pad { out.push_byte(0u8) }
+    }
+}
+
+priv fn pie_build_tar(name: str, data: Vec<u8>) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len() + 2048u64)
+    pie_append_tar_entry(mut out, name.clone(), data)
+    for _i in 0u64..1024u64 { out.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn pie_job(archive_path: str, raw_dir: str) -> PluginInstallJob {
+    PluginInstallJob {
+        ipc_id: "pie-job",
+        req: InstallRequest {
+            url_or_path: archive_path.clone(),
+            is_remote: false,
+            expected_name: .None,
+            expected_version: .None,
+            sha256: .None,
+            install_type: "local",
+            user_confirmed: true,
+            directory_hint: .None,
+        },
+        archive_path: archive_path.clone(),
+        raw_dir: raw_dir.clone(),
+        phase: INSTALL_JOB_EXTRACT_PREP,
+    }
+}
+
+priv fn pie_write(root: str, name: str, bytes: Vec<u8>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${root}/${name}"
+    std.sys.Fs.write(path.clone(), bytes)?
+    path
+}
+
+priv fn pie_run_extract(mut job: PluginInstallJob) -> Result<u64, (str, str)> needs {
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Process,
+    processes.SpawnHost,
+    storage.SafeFs,
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+} {
+    match step_install_job_extract_prep(mut job) {
+        .Ok(.Continue) => {}
+        .Ok(.Succeeded { outcome }) => {
+            let _ = outcome
+            return .Err(("BackendError", "unexpected extract-prep success"))
+        }
+        .Err(err) => return .Err(err),
+    }
+    let turns = 0u64
+    while job.phase == INSTALL_JOB_EXTRACT && turns < 500u64 {
+        turns += 1u64
+        match step_install_job_extract(mut job) {
+            .Ok(.Continue) => {}
+            .Ok(.Succeeded { outcome }) => {
+                let _ = outcome
+                return .Err(("BackendError", "unexpected extract success"))
+            }
+            .Err(err) => return .Err(err),
+        }
+    }
+    if job.phase != INSTALL_JOB_STAGE {
+        return .Err(("BackendError", "extraction did not reach the staging phase"))
+    }
+    .Ok(turns)
+}
+
+priv fn pie_assert_zip_variant(root: str, deflated: bool) -> () needs {
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Process,
+    processes.SpawnHost,
+    storage.SafeFs,
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+} fails { std.sys.IoError, PieFailure } {
+    let label = if deflated { "deflated" } else { "stored" }
+    let raw_dir = "${root}/raw-${label}"
+    std.sys.Fs.make_dir_all(raw_dir.clone())?
+    let big = pie_bytes(700_000u64, if deflated { 7u64 } else { 11u64 })
+    let small = pie_bytes(257u64, 3u64)
+    let entries = Vec.new<PieZipEntry>()
+    entries.push(pie_zip_entry("big.bin", big.clone(), deflated))
+    entries.push(pie_zip_entry("small.txt", small.clone(), deflated))
+    let zip_bytes = pie_build_zip(entries)
+    let archive = pie_write(root.clone(), "variant-${label}.zip", zip_bytes)?
+    let job = pie_job(archive, raw_dir.clone())
+    defer { let _ = close_install_job_resources(move job) }
+    let turns = match pie_run_extract(mut job) {
+        .Ok(t) => t,
+        .Err(err) => fail .Failed { message: "ZIP extraction failed: ${err.0}: ${err.1}" },
+    }
+    if turns <= 1u64 {
+        fail .Failed { message: "ZIP extraction completed in a single turn" }
+    }
+    let got_big = std.sys.Fs.read("${raw_dir}/big.bin")?
+    let got_small = std.sys.Fs.read("${raw_dir}/small.txt")?
+    if got_big != big || got_small != small {
+        fail .Failed { message: "budgeted ZIP extraction changed output bytes" }
+    }
+}
+
+priv fn pie_assert_tar_variant(root: str, gzipped: bool) -> () needs {
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Process,
+    processes.SpawnHost,
+    storage.SafeFs,
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+} fails { std.sys.IoError, PieFailure } {
+    let label = if gzipped { "gzip" } else { "plain" }
+    let raw_dir = "${root}/tar-${label}"
+    std.sys.Fs.make_dir_all(raw_dir.clone())?
+    let big = pie_bytes(700_000u64, if gzipped { 19u64 } else { 23u64 })
+    let tar_bytes = pie_build_tar("big.bin", big.clone())
+    let archive_bytes: Vec<u8> = if gzipped {
+        std.compress.gzip.compress(tar_bytes.view_of())
+    } else {
+        tar_bytes
+    }
+    let archive = pie_write(root.clone(), "variant-${label}.tar", archive_bytes)?
+    let job = pie_job(archive, raw_dir.clone())
+    defer { let _ = close_install_job_resources(move job) }
+    let turns = match pie_run_extract(mut job) {
+        .Ok(t) => t,
+        .Err(err) => fail .Failed { message: "TAR extraction failed: ${err.0}: ${err.1}" },
+    }
+    if turns <= 1u64 {
+        fail .Failed { message: "TAR extraction completed in a single turn" }
+    }
+    let got_big = std.sys.Fs.read("${raw_dir}/big.bin")?
+    if got_big != big {
+        fail .Failed { message: "budgeted TAR extraction changed output bytes" }
+    }
+}
+
+test "budgeted ZIP extraction resumes stored and deflated entries across turns" {
+    provide { TestSafeSpawnHosts } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-b23-zip")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        pie_assert_zip_variant(root.clone(), false)?
+        pie_assert_zip_variant(root.clone(), true)?
+    }
+}
+
+test "budgeted TAR extraction resumes plain and gzip entries across turns" {
+    provide { TestSafeSpawnHosts } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-b23-tar")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        pie_assert_tar_variant(root.clone(), false)?
+        pie_assert_tar_variant(root.clone(), true)?
+    }
+}
+
+test "large ZIP entry yields reactor turns and allows other install work between slices" {
+    provide { TestSafeSpawnHosts } {
+        let td = std.r#test.TempDir.new_in("/var/tmp", "zc-b23-reactor")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        let big_raw = "${root}/big-raw"
+        let small_raw = "${root}/small-raw"
+        std.sys.Fs.make_dir_all(big_raw.clone())?
+        std.sys.Fs.make_dir_all(small_raw.clone())?
+        let big_payload = pie_bytes(900_000u64, 31u64)
+        let small_payload = pie_bytes(777u64, 37u64)
+        let big_entries = Vec.new<PieZipEntry>()
+        big_entries.push(pie_zip_entry("big.bin", big_payload.clone(), true))
+        let small_entries = Vec.new<PieZipEntry>()
+        small_entries.push(pie_zip_entry("small.txt", small_payload.clone(), true))
+        let big_archive = pie_write(root.clone(), "big.zip", pie_build_zip(big_entries))?
+        let small_archive = pie_write(root.clone(), "small.zip", pie_build_zip(small_entries))?
+
+        let now = 1_000_000_000_000u64
+        let big_job = pie_job(big_archive, big_raw.clone())
+        big_job.deadline_ns = now + contracts.limits.INSTALL_TIMEOUT_NS
+        match step_install_job_extract_prep(mut big_job) {
+            .Ok(.Continue) => {}
+            .Ok(.Succeeded { outcome }) => {
+                let _ = outcome
+                std.test.fail_msg("unexpected reactor big prep success")
+                let _ = close_install_job_resources(move big_job)
+                return
+            }
+            .Err(err) => {
+                std.test.fail_msg("reactor big prep failed: ${err.0}: ${err.1}")
+                let _ = close_install_job_resources(move big_job)
+                return
+            }
+        }
+        let jobs = Vec.new_linear<PluginInstallJob>()
+        jobs.push_linear(big_job)
+        defer dispose_plugin_install_jobs(move jobs)
+        let coord = CallCoordinator.new()
+        let workers = Vec.new_linear<PluginWorker>()
+        defer stop_all_workers(move workers)
+
+        let small_job = pie_job(small_archive, small_raw.clone())
+        defer { let _ = close_install_job_resources(move small_job) }
+        let slices = 0u64
+        let observed_partial = false
+        let small_completed_between = false
+        while jobs.items[0u64].phase == INSTALL_JOB_EXTRACT && slices < 100u64 {
+            let before_slice = jobs.items[0u64].extract_entry_bytes
+            let outs = step_plugin_install_jobs(mut jobs, mut coord, mut workers, now)
+            if outs.len() != 0u64 {
+                std.test.fail_msg("budgeted extraction unexpectedly completed the job")
+                return
+            }
+            slices += 1u64
+            if jobs.items[0u64].phase == INSTALL_JOB_EXTRACT
+                && jobs.items[0u64].extract_active
+            {
+                let written = jobs.items[0u64].extract_entry_bytes
+                let delta = written - before_slice
+                if delta == 0u64
+                    || delta > INSTALL_EXTRACT_BUDGET_BYTES
+                    || written >= big_payload.len()
+                {
+                    std.test.fail_msg("reactor slice did not make bounded partial progress")
+                    return
+                }
+                observed_partial = true
+                if slices == 1u64 {
+                    let small_turns = match pie_run_extract(mut small_job) {
+                        .Ok(t) => t,
+                        .Err(err) => {
+                            std.test.fail_msg("small install work failed between slices: ${err.0}: ${err.1}")
+                            return
+                        }
+                    }
+                    if small_turns == 0u64 {
+                        std.test.fail_msg("small install work reported zero turns")
+                        return
+                    }
+                    let small_got = match (try std.sys.Fs.read("${small_raw}/small.txt")) {
+                        .Ok(b) => b,
+                        .Err(_) => {
+                            std.test.fail_msg("small install work did not extract its file")
+                            return
+                        }
+                    }
+                    if small_got != small_payload {
+                        std.test.fail_msg("small install work produced wrong bytes")
+                        return
+                    }
+                    if jobs.items[0u64].phase != INSTALL_JOB_EXTRACT
+                        || jobs.items[0u64].extract_entry_bytes != written
+                    {
+                        std.test.fail_msg("other work disturbed the suspended large entry")
+                        return
+                    }
+                    small_completed_between = true
+                }
+            }
+        }
+        if slices <= 1u64 || !observed_partial || !small_completed_between {
+            std.test.fail_msg("large entry did not yield multiple reactor slices")
+            return
+        }
+        if jobs.items[0u64].phase != INSTALL_JOB_STAGE {
+            std.test.fail_msg("large entry did not reach the staging phase")
+            return
+        }
+        let got_big = match (try std.sys.Fs.read("${big_raw}/big.bin")) {
+            .Ok(b) => b,
+            .Err(_) => {
+                std.test.fail_msg("large entry output is missing")
+                return
+            }
+        }
+        if got_big != big_payload {
+            std.test.fail_msg("large entry output changed across reactor slices")
+            return
+        }
+    }
+}

@@ -11,7 +11,7 @@ pub fn CefMachine.on_discovery_timeout(mut m: CefMachine, error: str, now_ns: u6
     m.on_discovery_failure(error, .DebuggerTimeout, now_ns)
 }
 
-fn CefMachine.on_discovery_failure(
+priv fn CefMachine.on_discovery_failure(
     mut m: CefMachine,
     error: str,
     code: CefReasonCode,
@@ -20,7 +20,7 @@ fn CefMachine.on_discovery_failure(
     if m.phase == .Incompatible {
         // Keep the runtime diagnosis; a transient debugger error must not replace it.
         m.has_next_probe = true
-        m.next_probe_at_ns = sat_add(now_ns, m.timing.poll_interval_ns)
+        m.next_probe_at_ns = primitives.sat_add(now_ns, m.timing.poll_interval_ns)
         return
     }
     let label = match code {
@@ -31,7 +31,7 @@ fn CefMachine.on_discovery_failure(
     m.reason_code = .Some(code)
     match m.phase {
         .WaitingForSteam | .Active | .Bootstrapping => {
-            m.next_discovery_at_ns = sat_add(now_ns, m.timing.poll_interval_ns)
+            m.next_discovery_at_ns = primitives.sat_add(now_ns, m.timing.poll_interval_ns)
         }
         .Attaching | .Incompatible | .Backoff | .SafeMode | .Disabled => {}
     }
@@ -77,7 +77,7 @@ pub fn CefMachine.on_tabs(mut m: CefMachine, tabs: [CdpTabDescriptor], now_ns: u
             m.reason = .Some("Steam is reachable but no eligible GamepadUI context is available")
             m.reason_code = .Some(.NoEligibleContext)
         }
-        m.next_discovery_at_ns = sat_add(now_ns, m.timing.poll_interval_ns)
+        m.next_discovery_at_ns = primitives.sat_add(now_ns, m.timing.poll_interval_ns)
         return
     }
 
@@ -88,7 +88,7 @@ pub fn CefMachine.on_tabs(mut m: CefMachine, tabs: [CdpTabDescriptor], now_ns: u
         }
         let probe_due = !m.has_next_probe || now_ns >= m.next_probe_at_ns
         if same_context && !probe_due {
-            m.next_discovery_at_ns = sat_add(now_ns, m.timing.poll_interval_ns)
+            m.next_discovery_at_ns = primitives.sat_add(now_ns, m.timing.poll_interval_ns)
             return
         }
         // Page may have reloaded or Steam updated: forget previous diagnosis and re-probe.
@@ -114,7 +114,7 @@ pub fn CefMachine.on_tabs(mut m: CefMachine, tabs: [CdpTabDescriptor], now_ns: u
                     _ => {}
                 }
             }
-            m.next_discovery_at_ns = sat_add(now_ns, m.timing.poll_interval_ns)
+            m.next_discovery_at_ns = primitives.sat_add(now_ns, m.timing.poll_interval_ns)
             return
         }
     }
@@ -146,8 +146,8 @@ pub fn CefMachine.on_injection_result(
             m.reason = .None
             m.reason_code = .None
             m.has_confirm_deadline = true
-            m.confirm_deadline_ns = sat_add(now_ns, m.timing.confirm_timeout_ns)
-            m.next_discovery_at_ns = sat_add(now_ns, m.timing.poll_interval_ns)
+            m.confirm_deadline_ns = primitives.sat_add(now_ns, m.timing.confirm_timeout_ns)
+            m.next_discovery_at_ns = primitives.sat_add(now_ns, m.timing.poll_interval_ns)
         }
         .Err(err) => {
             m.qam_mode.record_injection_result(false)

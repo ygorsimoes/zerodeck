@@ -8,13 +8,6 @@
 ///   and then re-opens the same path in `extract_archive_to` (TOCTOU).
 namespace daemon
 
-/// Minimal test-harness skip primitive: emits a structured marker that `tools/test-harness.py`
-/// counts and reports as `skipped=<test>: <reason>` while `blood test` still runs the file.
-priv fn w3_test_skip_security(reason: str) {
-    let msg = "BLOOD_TEST_SKIP_V1 ${reason}"
-    let _ = dbg(msg)
-}
-
 priv fn w3_put_bytes_at(mut dst: [u8], at: u64, src: [u8]) {
     let i = 0u64
     while i < src.len() {
@@ -100,7 +93,7 @@ priv fn w3_build_plugin_tar(plugin_name: str, main_py: str) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn w3_call_once(mut w: PluginWorker, method: str) -> Option<IpcReply> needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+priv fn w3_call_once(mut w: PluginWorker, method: str) -> Option<IpcReply> needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Poll } {
     if !w.enqueue_call("1", method, "[]") {
         return .None
     }
@@ -121,10 +114,10 @@ test "W3-1.1 root plugin spawn must refuse non-root-owned writable tree and py_m
         _ => false,
     }
     if !is_root {
-        w3_test_skip_security("requires root privileges")
+        test_skip("requires root privileges")
         return
     }
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestNativeHosts } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w3-11-root")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -181,10 +174,10 @@ test "W3-1.1 spawn_plugin_worker must refuse root_flag combined with has_native_
         _ => false,
     }
     if !is_root {
-        w3_test_skip_security("requires root privileges")
+        test_skip("requires root privileges")
         return
     }
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestNativeHosts } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w3-11-native")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -272,7 +265,7 @@ test "W3-1.1 pure preflight and ownership checks exist and refuse unsafe root pl
 }
 
 test "W3-2.10 install_plugin_managed must not install swapped archive after sha256 verification" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+    provide { TestSafeSpawnHosts } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w3-210-toctou")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -333,7 +326,7 @@ test "W3-2.10 install_plugin_managed must not install swapped archive after sha2
                 let raw_opt: Option<str> = try {
                     .Some(std.sys.Fs.read_text(installed_main)?)
                 } catch {
-                    _ => .None,
+                    std.sys.IoError { .. } | std.Malformed { .. } => .None,
                 }
                 let raw = raw_opt ?? ""
                 if std.text.contains(raw, "EVIL_PAYLOAD_SWAPPED") {

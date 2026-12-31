@@ -16,6 +16,9 @@ pub fn run_scenarios(
     std.sys.Process,
     std.sys.Env,
     std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
 } {
     let checked: Config = preflight(config)?
     let epoch_secs: u64 = wall_epoch_secs()
@@ -66,7 +69,7 @@ pub fn run_scenarios(
             }
             let partial: Vec<ScenarioResult> = []
             for tgt in checked.targets.clone() {
-                for sc in scenarios.clone() {
+                for sc in scenarios {
                     partial.push(ScenarioResult {
                         target: tgt,
                         scenario: sc,

@@ -1,0 +1,137 @@
+/// Fixture tests for `zerodeck-policy sysroot-sync`.
+namespace policy
+
+priv fn ss_write_file(path: str, content: str) needs { std.sys.Fs, std.test.Asserts } {
+    let last: u64 = 0u64
+    let i: u64 = 0u64
+    while i < path.len() {
+        if path.byte(i) == 47u8 {
+            last = i
+        }
+        i = i + 1u64
+    }
+    if last > 0u64 {
+        let parent: str = path[0u64..last].clone()
+        match (try std.sys.Fs.make_dir_all(parent.clone())) {
+            .Ok(_) => (),
+            .Err(e) => std.test.fail_msg("mkdir ${parent}: ${e.kind.message()}"),
+        }
+    }
+    let bytes: [u8] = content
+    try {
+        std.sys.Fs.write_durable(path.clone(), bytes, .Stable)?
+    } catch {
+        e => std.test.fail_msg("write ${path}: ${e.kind.message()}"),
+    }
+}
+
+priv fn ss_setup(root: str, main_text: str, blood_text: str) needs { std.sys.Fs, std.test.Asserts } {
+    ss_write_file("${root}/Dockerfile", main_text)
+    ss_write_file("${root}/tools/blood/Dockerfile", blood_text)
+}
+
+priv fn ss_stage(extra: str) -> str {
+    "FROM debian:bookworm-slim@sha256:abc AS glibc-sysroot\nRUN apt-get update \\\n    && rm -rf /var/lib/apt/lists/*\n${extra}\n"
+}
+
+priv fn ss_block(clang_copy: str, lib64: str) -> str {
+    "COPY --from=glibc-sysroot /usr/include /opt/glibc-sysroot/usr/include\nCOPY --from=glibc-sysroot /usr/lib/x86_64-linux-gnu /opt/glibc-sysroot/usr/lib/x86_64-linux-gnu\nCOPY --from=glibc-sysroot ${lib64} /opt/glibc-sysroot/usr/lib64\n${clang_copy}\nRUN ln -s usr/lib /opt/glibc-sysroot/lib \\\n    && chmod -R a+rX /opt/glibc-sysroot\n"
+}
+
+priv fn ss_main(stage_extra: str, lib64: str) -> str {
+    let stage: str = ss_stage(stage_extra)
+    let clang_copy: str = "COPY tools/blood/glibc-sysroot-clang /opt/glibc-sysroot/bin/clang"
+    let block: str = ss_block(clang_copy, lib64)
+    "${stage}FROM ubuntu:26.04@sha256:def AS blood\n${block}FROM debian:bookworm-slim@sha256:ghi AS runtime\nCMD [\"/bin/true\"]\n"
+}
+
+priv fn ss_blood(stage_extra: str, lib64: str) -> str {
+    let stage: str = ss_stage(stage_extra)
+    let clang_copy: str = "COPY glibc-sysroot-clang /opt/glibc-sysroot/bin/clang"
+    let block: str = ss_block(clang_copy, lib64)
+    "${stage}FROM ubuntu:26.04@sha256:def AS blood-base\n${block}"
+}
+
+test "sysroot-sync accepts the normalized synchronized fixture" {
+    provide { std.sys.MemFs } {
+        let td: str = "/zd-policy-sysroot-ok"
+        let root: str = td
+        let empty: str = ""
+        let lib64: str = "/usr/lib64"
+        ss_setup(root.clone(), ss_main(empty.clone(), lib64.clone()), ss_blood(empty.clone(), lib64.clone()))
+        let run: GateRun = run_sysroot_sync(root)
+        assert run.exit_code == 0u8
+        assert run.stdout == "check-sysroot-sync: ok (glibc-sysroot stage and sysroot block in sync)\n"
+        assert run.stderr.len == 0u64
+    }
+}
+
+test "sysroot-sync rejects missing Dockerfiles" {
+    provide { std.sys.MemFs } {
+        let td: str = "/zd-policy-sysroot-missing"
+        let run: GateRun = run_sysroot_sync(td)
+        assert run.exit_code == 1u8
+        assert std.text.contains(run.stderr.clone(), "check-sysroot-sync: missing ")
+        assert std.text.contains(run.stderr.clone(), "Dockerfile")
+    }
+}
+
+test "sysroot-sync rejects missing stages and missing sysroot blocks" {
+    provide { std.sys.MemFs } {
+        let td: str = "/zd-policy-sysroot-nostage-main"
+        let root: str = td
+        let empty: str = ""
+        ss_setup(root.clone(), "FROM ubuntu AS blood\nRUN true\n", ss_blood(empty, "/usr/lib64"))
+        let no_main_stage: GateRun = run_sysroot_sync(root)
+        assert no_main_stage.exit_code == 1u8
+        assert std.text.contains(no_main_stage.stderr.clone(), "check-sysroot-sync: Dockerfile has no glibc-sysroot stage")
+
+        let td2: str = "/zd-policy-sysroot-nostage-blood"
+        let root2: str = td2
+        let empty: str = ""
+        ss_setup(root2.clone(), ss_main(empty, "/usr/lib64"), "FROM ubuntu AS blood-base\n")
+        let no_blood_stage: GateRun = run_sysroot_sync(root2)
+        assert no_blood_stage.exit_code == 1u8
+        assert std.text.contains(no_blood_stage.stderr.clone(), "check-sysroot-sync: tools/blood/Dockerfile has no glibc-sysroot stage")
+
+        let td3: str = "/zd-policy-sysroot-noblock-main"
+        let root3: str = td3
+        let empty: str = ""
+        let stage: str = ss_stage(empty.clone())
+        let minimal_main: str = "${stage}FROM ubuntu AS blood\nRUN true\n"
+        ss_setup(root3.clone(), minimal_main, ss_blood(empty.clone(), "/usr/lib64"))
+        let no_main_block: GateRun = run_sysroot_sync(root3)
+        assert no_main_block.exit_code == 1u8
+        assert std.text.contains(no_main_block.stderr.clone(), "check-sysroot-sync: Dockerfile has no complete /opt/glibc-sysroot copy/rewrite block")
+
+        let td4: str = "/zd-policy-sysroot-noblock-blood"
+        let root4: str = td4
+        let empty: str = ""
+        let stage: str = ss_stage(empty.clone())
+        let minimal_blood: str = "${stage}FROM ubuntu AS blood-base\nRUN true\n"
+        ss_setup(root4.clone(), ss_main(empty.clone(), "/usr/lib64"), minimal_blood)
+        let no_blood_block: GateRun = run_sysroot_sync(root4)
+        assert no_blood_block.exit_code == 1u8
+        assert std.text.contains(no_blood_block.stderr.clone(), "check-sysroot-sync: tools/blood/Dockerfile has no complete /opt/glibc-sysroot copy/rewrite block")
+    }
+}
+
+test "sysroot-sync rejects diverged stages and diverged sysroot blocks" {
+    provide { std.sys.MemFs } {
+        let td: str = "/zd-policy-sysroot-divstage"
+        let root: str = td
+        let empty: str = ""
+        ss_setup(root.clone(), ss_main(empty, "/usr/lib64"), ss_blood("RUN extra\n", "/usr/lib64"))
+        let bad_stage: GateRun = run_sysroot_sync(root)
+        assert bad_stage.exit_code == 1u8
+        assert std.text.contains(bad_stage.stderr.clone(), "check-sysroot-sync: Dockerfile and tools/blood/Dockerfile glibc-sysroot setup diverged")
+
+        let td2: str = "/zd-policy-sysroot-divblock"
+        let root2: str = td2
+        let empty: str = ""
+        ss_setup(root2.clone(), ss_main(empty.clone(), "/usr/lib64"), ss_blood(empty.clone(), "/usr/lib/x86_64-linux-gnu"))
+        let bad_block: GateRun = run_sysroot_sync(root2)
+        assert bad_block.exit_code == 1u8
+        assert std.text.contains(bad_block.stderr.clone(), "check-sysroot-sync: Dockerfile and tools/blood/Dockerfile glibc-sysroot setup diverged")
+    }
+}

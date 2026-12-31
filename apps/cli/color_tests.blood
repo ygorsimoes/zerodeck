@@ -3,10 +3,14 @@ namespace zerodeck_cli
 
 fn color_strip_sgr(text: str) -> str {
     let out: str = ""
+    let seg = 0u64
     let i = 0u64
     while i < text.len {
         let b = text.byte(i)
         if b == 27u8 && i + 1u64 < text.len && text.byte(i + 1u64) == 91u8 {
+            if i > seg {
+                out.push(text[seg..i].clone())
+            }
             i = i + 2u64
             while i < text.len {
                 let c = text.byte(i)
@@ -15,10 +19,13 @@ fn color_strip_sgr(text: str) -> str {
                     break
                 }
             }
+            seg = i
             continue
         }
-        out.push_byte(b)
         i = i + 1u64
+    }
+    if seg < text.len {
+        out.push(text[seg..text.len].clone())
     }
     out
 }
@@ -48,13 +55,20 @@ fn assert_flag_accepted(args: [str], flag: str) needs { std.test.Asserts } {
 
 fn compact_ws(text: str) -> str {
     let out: str = ""
+    let start = 0u64
     let i = 0u64
     while i < text.len {
         let b = text.byte(i)
-        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
-            out.push_byte(b)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            if i > start {
+                out.push(text[start..i].clone())
+            }
+            start = i + 1u64
         }
         i = i + 1u64
+    }
+    if start < text.len {
+        out.push(text[start..text.len].clone())
     }
     out
 }
@@ -82,13 +96,13 @@ fn find_needle(text: str, needle: str) -> Option<u64> {
     .None
 }
 
-fn line_has_long_command(line: str, width: u64) -> bool {
-    let needles: [str] = ["zerodeck ".clone(), "./scripts/dev ".clone()]
+priv fn line_has_long_command(line: str, width: u64) -> bool {
+    let needles: [str] = ["zerodeck ", "./scripts/dev "]
     let i = 0u64
     while i < needles.len() {
-        match find_needle(line.clone(), needles[i].clone()) {
+        match find_needle(line, needles[i]) {
             .Some(idx) => {
-                if terminal.display_width(line[idx..line.len].trim().clone()) >= width {
+                if terminal.display_width(line[idx..line.len].trim()) >= width {
                     return true
                 }
             }
@@ -151,64 +165,64 @@ fn disabled_copy() -> GlobalFlags {
 }
 
 test "--no-color and --color are accepted by every subcommand and global positions" {
-    assert_flag_accepted(["qam".clone(), "status".clone()], "--no-color".clone())
-    assert_flag_accepted(["qam".clone(), "status".clone()], "--color".clone())
-    assert_flag_accepted(["status".clone()], "--no-color".clone())
-    assert_flag_accepted(["status".clone()], "--color".clone())
-    assert_flag_accepted(["restart".clone()], "--no-color".clone())
-    assert_flag_accepted(["restart".clone()], "--color".clone())
-    assert_flag_accepted(["reset-cef".clone()], "--no-color".clone())
-    assert_flag_accepted(["reset-cef".clone()], "--color".clone())
-    assert_flag_accepted(["update".clone()], "--no-color".clone())
-    assert_flag_accepted(["update".clone()], "--color".clone())
-    assert_flag_accepted(["upgrade".clone(), "--check".clone()], "--no-color".clone())
-    assert_flag_accepted(["upgrade".clone(), "--check".clone()], "--color".clone())
-    assert_flag_accepted(["switch".clone(), "stable".clone()], "--no-color".clone())
-    assert_flag_accepted(["switch".clone(), "stable".clone()], "--color".clone())
-    assert_flag_accepted(["rollback".clone()], "--no-color".clone())
-    assert_flag_accepted(["rollback".clone()], "--color".clone())
-    assert_flag_accepted(["repair".clone(), "--check".clone()], "--no-color".clone())
-    assert_flag_accepted(["repair".clone(), "--check".clone()], "--color".clone())
-    assert_flag_accepted(["doctor".clone()], "--no-color".clone())
-    assert_flag_accepted(["doctor".clone()], "--color".clone())
-    assert_flag_accepted(["dashboard".clone()], "--no-color".clone())
-    assert_flag_accepted(["dashboard".clone()], "--color".clone())
-    assert_flag_accepted(["logs".clone()], "--no-color".clone())
-    assert_flag_accepted(["logs".clone()], "--color".clone())
-    assert_flag_accepted(["backup".clone(), "--output".clone(), "/tmp/b.tar.gz".clone()], "--no-color".clone())
-    assert_flag_accepted(["backup".clone(), "--output".clone(), "/tmp/b.tar.gz".clone()], "--color".clone())
-    assert_flag_accepted(["restore".clone(), "--archive".clone(), "a".clone(), "--sha256".clone(), "b".clone()], "--no-color".clone())
-    assert_flag_accepted(["restore".clone(), "--archive".clone(), "a".clone(), "--sha256".clone(), "b".clone()], "--color".clone())
-    assert_flag_accepted(["uninstall".clone()], "--no-color".clone())
-    assert_flag_accepted(["uninstall".clone()], "--color".clone())
-    assert_flag_accepted(["completions".clone()], "--no-color".clone())
-    assert_flag_accepted(["completions".clone()], "--color".clone())
-    assert_flag_accepted(["bootstrap".clone()], "--no-color".clone())
-    assert_flag_accepted(["bootstrap".clone()], "--color".clone())
-    assert_flag_accepted(["url".clone()], "--no-color".clone())
-    assert_flag_accepted(["url".clone()], "--color".clone())
-    assert_flag_accepted(["token".clone()], "--no-color".clone())
-    assert_flag_accepted(["token".clone()], "--color".clone())
-    assert_flag_accepted(["help".clone()], "--no-color".clone())
-    assert_flag_accepted(["help".clone()], "--color".clone())
+    assert_flag_accepted(["qam", "status"], "--no-color")
+    assert_flag_accepted(["qam", "status"], "--color")
+    assert_flag_accepted(["status"], "--no-color")
+    assert_flag_accepted(["status"], "--color")
+    assert_flag_accepted(["restart"], "--no-color")
+    assert_flag_accepted(["restart"], "--color")
+    assert_flag_accepted(["reset-cef"], "--no-color")
+    assert_flag_accepted(["reset-cef"], "--color")
+    assert_flag_accepted(["update"], "--no-color")
+    assert_flag_accepted(["update"], "--color")
+    assert_flag_accepted(["upgrade", "--check"], "--no-color")
+    assert_flag_accepted(["upgrade", "--check"], "--color")
+    assert_flag_accepted(["switch", "stable"], "--no-color")
+    assert_flag_accepted(["switch", "stable"], "--color")
+    assert_flag_accepted(["rollback"], "--no-color")
+    assert_flag_accepted(["rollback"], "--color")
+    assert_flag_accepted(["repair", "--check"], "--no-color")
+    assert_flag_accepted(["repair", "--check"], "--color")
+    assert_flag_accepted(["doctor"], "--no-color")
+    assert_flag_accepted(["doctor"], "--color")
+    assert_flag_accepted(["dashboard"], "--no-color")
+    assert_flag_accepted(["dashboard"], "--color")
+    assert_flag_accepted(["logs"], "--no-color")
+    assert_flag_accepted(["logs"], "--color")
+    assert_flag_accepted(["backup", "--output", "/tmp/b.tar.gz"], "--no-color")
+    assert_flag_accepted(["backup", "--output", "/tmp/b.tar.gz"], "--color")
+    assert_flag_accepted(["restore", "--archive", "a", "--sha256", "b"], "--no-color")
+    assert_flag_accepted(["restore", "--archive", "a", "--sha256", "b"], "--color")
+    assert_flag_accepted(["uninstall"], "--no-color")
+    assert_flag_accepted(["uninstall"], "--color")
+    assert_flag_accepted(["completions"], "--no-color")
+    assert_flag_accepted(["completions"], "--color")
+    assert_flag_accepted(["bootstrap"], "--no-color")
+    assert_flag_accepted(["bootstrap"], "--color")
+    assert_flag_accepted(["url"], "--no-color")
+    assert_flag_accepted(["url"], "--color")
+    assert_flag_accepted(["token"], "--no-color")
+    assert_flag_accepted(["token"], "--color")
+    assert_flag_accepted(["help"], "--no-color")
+    assert_flag_accepted(["help"], "--color")
 
     // Flags are global and also accepted after the subcommand.
-    match parse(["status".clone(), "--no-color".clone()]) {
+    match parse(["status", "--no-color"]) {
         .Ok(.Status { flags, .. }) => assert flags.no_color,
         _ => assert false,
     }
-    match parse(["status".clone(), "--color".clone()]) {
+    match parse(["status", "--color"]) {
         .Ok(.Status { flags, .. }) => assert flags.color,
         _ => assert false,
     }
-    match parse(["--color".clone(), "--no-color".clone(), "status".clone()]) {
+    match parse(["--color", "--no-color", "status"]) {
         .Err(err) => assert err.kind == .Conflict,
         .Ok(_) => assert false,
     }
 }
 
 test "help lists both color flags and next-step commands for every topic" {
-    assert parse(["--help".clone(), "doctor".clone()]) is .Ok(.Help { target: .Doctor, .. })
+    assert parse(["--help", "doctor"]) is .Ok(.Help { target: .Doctor, .. })
     let root = help_text(.Root)
     assert root.contains("--no-color")
     assert root.contains("--color")
@@ -259,7 +273,7 @@ test "styled help errors and url remain plain when monochrome and strip back whe
     assert colored_help.contains("\x1b[38;2;88;166;255m")
     assert color_strip_sgr(colored_help) == plain_help
 
-    let err = CliError.new(.UnknownCommand, "unrecognized subcommand 'x'\n  next: run `zerodeck doctor`\n  fix: check the command name".clone(), .Usage)
+    let err = CliError.new(.UnknownCommand, "unrecognized subcommand 'x'\n  next: run `zerodeck doctor`\n  fix: check the command name", .Usage)
     let plain_err = usage_error(err.clone())
     assert usage_error_themed(mono, err.clone()) == plain_err
     let colored_err = usage_error_themed(color, err)
@@ -267,34 +281,34 @@ test "styled help errors and url remain plain when monochrome and strip back whe
     assert colored_err.contains("\x1b[1;38;2;255;90;31m")
     assert color_strip_sgr(colored_err) == plain_err
 
-    let message = "cannot run zerodeckctl: No such file or directory\n  next: run ./scripts/dev bootstrap (or ./scripts/dev) from the checkout\n  hint: pass `--controller <PATH>`".clone()
+    let message = "cannot run zerodeckctl: No such file or directory\n  next: run ./scripts/dev bootstrap (or ./scripts/dev) from the checkout\n  hint: pass `--controller <PATH>`"
     assert error_message_themed(mono, message.clone()) == "zerodeck: ${message}"
     let colored_message = error_message_themed(color, message)
     assert colored_message.contains("\x1b[1;38;2;248;81;73m")
     assert colored_message.contains("\x1b[38;2;88;166;255m")
     assert color_strip_sgr(colored_message) == "zerodeck: ${message}"
 
-    let url = "url:        http://127.0.0.1:1337\nhealth:     http://127.0.0.1:1337/healthz\n".clone()
+    let url = "url:        http://127.0.0.1:1337\nhealth:     http://127.0.0.1:1337/healthz\n"
     assert url_output_themed(mono, url.clone()) == url
     let colored_url = url_output_themed(color, url.clone())
     assert colored_url.contains("\x1b[38;2;88;166;255m")
     assert colored_url.contains("\x1b[2;38;2;139;148;158m")
     assert color_strip_sgr(colored_url) == url
 
-    assert version_text_themed(mono, "1.2.3".clone()) == "zerodeck 1.2.3"
-    let colored_version = version_text_themed(color, "1.2.3".clone())
+    assert version_text_themed(mono, "1.2.3") == "zerodeck 1.2.3"
+    let colored_version = version_text_themed(color, "1.2.3")
     assert colored_version.contains("\x1b[1;38;2;255;90;31m")
     assert color_strip_sgr(colored_version) == "zerodeck 1.2.3"
 }
 
 test "output wrapping wraps explanations but keeps copyable commands and pipe output stable" {
-    let text = "run `zerodeck bootstrap --root /home/deck/.local/share/zerodeck` then `zerodeck doctor`".clone()
+    let text = "run `zerodeck bootstrap --root /home/deck/.local/share/zerodeck` then `zerodeck doctor`"
     assert wrap_output(text.clone(), 0u64) == text
     let wrapped = wrap_output(text.clone(), 36u64)
     assert wrapped.contains("\n")
     assert wrapped.contains("`zerodeck bootstrap --root /home/deck/.local/share/zerodeck`")
     assert wrapped.contains("`zerodeck doctor`")
-    assert terminal.display_width("`zerodeck doctor`".clone()) <= 36u64
+    assert terminal.display_width("`zerodeck doctor`") <= 36u64
 }
 
 test "env_ci detects only a non-empty CI variable" {
@@ -322,7 +336,7 @@ test "process theme honors --color even with NO_COLOR and non-TTY stdout" {
         let forced = color_flags()
         forced.color = true
         assert theme_from_flags(forced).is_colored()
-        assert !theme_from_args(["--no-color".clone(), "status".clone()]).is_colored()
+        assert !theme_from_args(["--no-color", "status"]).is_colored()
     }
 }
 
@@ -339,29 +353,35 @@ test "real help and error output wraps at 40 80 and 120 columns without losing t
         let plain = help_text(targets[t])
         let w = 0u64
         while w < widths.len() {
-            assert_wrapped_contract(plain.clone(), widths[w], anchors.clone())
+            assert_wrapped_contract(plain, widths[w], anchors)
             w = w + 1u64
         }
         t = t + 1u64
     }
 
-    let parse_err = match parse(["frobnicate".clone()]) {
+    let parse_err = match parse(["frobnicate"]) {
         .Err(err) => err,
         .Ok(_) => CliError.new(.UnknownCommand, "unexpected ok", .Usage),
     }
     let parse_plain = usage_error(parse_err)
     let w2 = 0u64
     while w2 < widths.len() {
-        assert_wrapped_contract(parse_plain.clone(), widths[w2], [])
+        assert_wrapped_contract(parse_plain, widths[w2], [])
         w2 = w2 + 1u64
     }
 
-    let exec_message = "cannot run zerodeckctl: No such file or directory\n  next: run ./scripts/dev bootstrap (or ./scripts/dev) from the checkout\n  hint: pass `--controller <PATH>` or set ZERODECK_CONTROLLER (dev env: ZERODECK_CONTROLLER, ZERODECK_UPDATE_ROOT, UNPRIVILEGED_PATH, PRIVILEGED_PATH)".clone()
+    let exec_message = "cannot run zerodeckctl: No such file or directory\n  next: run ./scripts/dev bootstrap (or ./scripts/dev) from the checkout\n  hint: pass `--controller <PATH>` or set ZERODECK_CONTROLLER (dev env: ZERODECK_CONTROLLER, ZERODECK_UPDATE_ROOT, UNPRIVILEGED_PATH, PRIVILEGED_PATH)"
     let exec_plain = "zerodeck: ${exec_message}"
     let exec_anchors: [str] = ["./scripts/dev bootstrap", "./scripts/dev)", "`--controller <PATH>`"]
     let w3 = 0u64
     while w3 < widths.len() {
-        assert_wrapped_contract(exec_plain.clone(), widths[w3], exec_anchors.clone())
+        assert_wrapped_contract(exec_plain, widths[w3], exec_anchors)
         w3 = w3 + 1u64
     }
+}
+
+test "color helpers preserve non-ASCII UTF-8" {
+    assert compact_ws(" a \u{e9} \u{65e5} \u{1f600}\n") == "a\u{e9}\u{65e5}\u{1f600}"
+    let text = "caf\u{e9} \u{65e5}\u{672c}\u{8a9e} \u{1f600}"
+    assert color_strip_sgr("\x1b[1;38;2;255;90;31mcaf\u{e9} \u{65e5}\u{672c}\u{8a9e} \u{1f600}\x1b[0m") == text
 }

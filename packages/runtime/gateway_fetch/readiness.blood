@@ -6,13 +6,13 @@
 namespace gateway_fetch
 
 /// Maximum accepted `/readyz` response body size (64 KiB).
-pub const READY_MAX_BODY_BYTES: u64 = 64u64 * 1024u64
+priv const READY_MAX_BODY_BYTES: u64 = 64u64 * 1024u64
 /// Per-request timeout for readiness probe GETs (2 s).
-pub const READY_TIMEOUT_MS: u64 = 2000u64
+priv const READY_TIMEOUT_MS: u64 = 2000u64
 
 /// Identity reported by authenticated `GET /readyz`.
 @derive(Eq)
-pub struct ReadyIdentity {
+priv struct ReadyIdentity {
     pub version: str,
     pub build_id: str,
     pub python_host_ready: bool,
@@ -27,6 +27,7 @@ pub enum ReadyFetchError {
     Network { detail: str },
     Http { path: str, status: u16 },
     Malformed { detail: str },
+    NotReady { detail: str },
 }
 
 /// Human-readable diagnostic message for a readiness failure.
@@ -36,6 +37,7 @@ pub fn ReadyFetchError.message(err: ReadyFetchError) -> str {
         .Network { detail } => "readiness request failed: ${detail}",
         .Http { path, status } => "readiness request `${path}` returned HTTP ${status}",
         .Malformed { detail } => "malformed readiness response: ${detail}",
+        .NotReady { detail } => "daemon not ready: ${detail}",
     }
 }
 
@@ -123,7 +125,7 @@ priv fn fetch_loopback_get(
     let headers = Vec.new<network_policy.HeaderPair>()
     match auth_header {
         .Some(token) => headers.push(network_policy.HeaderPair {
-            name: "X-Decky-Auth".clone(),
+            name: "X-Decky-Auth",
             value: token.clone(),
         }),
         .None => {}
@@ -147,9 +149,9 @@ priv fn fetch_loopback_get(
 pub fn fetch_ready_identity(ready_url: str) -> Result<ReadyIdentity, ReadyFetchError> needs {
     HostResolver, FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock
 } {
-    let (token_status, token_body) = fetch_loopback_get(ready_url.clone(), "/auth/token".clone(), .None, 4096u64)?
+    let (token_status, token_body) = fetch_loopback_get(ready_url.clone(), "/auth/token", .None, 4096u64)?
     if token_status != 200u16 {
-        return .Err(.Http { path: "/auth/token".clone(), status: token_status })
+        return .Err(.Http { path: "/auth/token", status: token_status })
     }
     let token = match (try std.bytes.to_str(token_body.view_of())) {
         .Ok(t) => t.trim().clone(),
@@ -160,12 +162,12 @@ pub fn fetch_ready_identity(ready_url: str) -> Result<ReadyIdentity, ReadyFetchE
     }
     let (ready_status, ready_body) = fetch_loopback_get(
         ready_url,
-        "/readyz".clone(),
+        "/readyz",
         .Some(token),
         READY_MAX_BODY_BYTES,
     )?
     if ready_status != 200u16 {
-        return .Err(.Http { path: "/readyz".clone(), status: ready_status })
+        return .Err(.Http { path: "/readyz", status: ready_status })
     }
     let value = match (try std.json.Value.parse_bytes(ready_body.view_of())) {
         .Ok(v) => v,
@@ -251,7 +253,7 @@ pub fn verify_ready_identity(
         })
     }
     if !observed.python_host_ready {
-        return .Err(.Malformed { detail: "python host is not ready" })
+        return .Err(.NotReady { detail: "python host is not ready" })
     }
     .Ok(())
 }

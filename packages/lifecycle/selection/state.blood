@@ -2,7 +2,7 @@
 namespace selection
 
 /// Creates an empty v2 `SelectionState`.
-pub fn empty_selection_state() -> SelectionState {
+priv fn empty_selection_state() -> SelectionState {
     SelectionState {
         schema: UPDATE_STATE_SCHEMA,
         confirmed: .None,
@@ -18,13 +18,13 @@ pub fn empty_selection_state() -> SelectionState {
 }
 
 /// Returns the active confirmed generation.
-pub fn select_generation(state: SelectionState) -> Option<ConfirmedGeneration> {
+priv fn select_generation(state: SelectionState) -> Option<ConfirmedGeneration> {
     state.confirmed.clone()
 }
 
 /// Whether `switch <channel>` is an offline no-op because the confirmed generation already
 /// follows `channel`.
-pub fn is_idempotent_channel_switch(state: SelectionState, channel: trust.Channel) -> bool {
+priv fn is_idempotent_channel_switch(state: SelectionState, channel: trust.Channel) -> bool {
     match state.preview {
         .Some(_) => return false,
         .None => {}
@@ -39,7 +39,7 @@ pub fn is_idempotent_channel_switch(state: SelectionState, channel: trust.Channe
 }
 
 /// Automatic upgrades refuse a pinned selection (ADR 0018).
-pub fn can_auto_upgrade(state: SelectionState) -> bool {
+priv fn can_auto_upgrade(state: SelectionState) -> bool {
     match state.confirmed {
         .Some(c) => match c.selection {
             .Pinned { .. } => false,
@@ -47,22 +47,6 @@ pub fn can_auto_upgrade(state: SelectionState) -> bool {
         },
         .None => true,
     }
-}
-
-priv fn is_lower_hex_byte(b: u8) -> bool {
-    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
-}
-
-priv fn is_valid_sha256(value: str) -> bool {
-    if value.len() != 64u64 {
-        return false
-    }
-    for i in 0u64..64u64 {
-        if !is_lower_hex_byte(value.byte(i)) {
-            return false
-        }
-    }
-    true
 }
 
 priv fn is_blank(s: str) -> bool {
@@ -124,11 +108,7 @@ priv fn slice_str(s: str, start: u64, end: u64) -> str {
     for i in start..end {
         out.push_byte(s.byte(i))
     }
-    try {
-        out.into_str()?
-    } catch {
-        std.Malformed { .. } => "",
-    }
+    (out.into_str() ?? "")
 }
 
 priv fn parse_u64_strict(raw: str) -> Option<u64> {

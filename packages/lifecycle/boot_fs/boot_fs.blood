@@ -9,17 +9,17 @@
 namespace boot_fs
 
 /// Schema version of the boot recovery marker.
-pub const BOOT_MARKER_SCHEMA: u32 = 1u32
+priv const BOOT_MARKER_SCHEMA: u32 = 1u32
 /// Relative path of the boot recovery marker under the update root.
-pub const BOOT_MARKER_FILE: str = "state/boot-recovery.json"
+priv const BOOT_MARKER_FILE: str = "state/boot-recovery.json"
 /// Kernel boot id source used on Linux.
-pub const BOOT_ID_PATH: str = "/proc/sys/kernel/random/boot_id"
+priv const BOOT_ID_PATH: str = "/proc/sys/kernel/random/boot_id"
 /// Maximum size of the boot recovery marker file (4 KiB).
-pub const MAX_BOOT_MARKER_BYTES: u64 = 4096u64
+priv const MAX_BOOT_MARKER_BYTES: u64 = 4096u64
 /// Maximum size of the kernel boot id file (256 bytes).
-pub const MAX_BOOT_ID_BYTES: u64 = 256u64
+priv const MAX_BOOT_ID_BYTES: u64 = 256u64
 /// Default mode for the marker file (`0644`).
-pub const MARKER_FILE_MODE: u32 = 420u32 // 0o644, Rust SchemaFile::MODE default
+priv const MARKER_FILE_MODE: u32 = 420u32 // 0o644, Rust SchemaFile::MODE default
 
 priv const MAX_TEMP_ATTEMPTS: u64 = 64u64
 
@@ -36,7 +36,7 @@ pub enum BootError {
 }
 
 /// Returns the absolute boot marker path under `root`.
-pub fn marker_path(root: str) -> str {
+priv fn marker_path(root: str) -> str {
     std.path.join(root, BOOT_MARKER_FILE)
 }
 
@@ -53,7 +53,7 @@ priv fn read_limited(path: str, max_bytes: u64)
         }
     }
     defer {
-        let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+        std.sys.Fs.close_quiet(move fd)
     }
     let st: std.sys.Stat = try {
         std.sys.Fs.stat_fd(fd)?
@@ -141,11 +141,11 @@ priv fn write_private_atomic(path: str, bytes: [u8])
         err => .Err(err),
     }
     if write_res is .Err(err) {
-        let _ = try { std.sys.Fs.remove_os(tmp_os)?; () } catch { _ => () }
+        let _ = std.sys.Fs.remove_os(tmp_os) ?? ()
         return .Err(.Io { path: err.path, kind: err.kind })
     }
     if close_res is .Err(err) {
-        let _ = try { std.sys.Fs.remove_os(tmp_os)?; () } catch { _ => () }
+        let _ = std.sys.Fs.remove_os(tmp_os) ?? ()
         return .Err(.Io { path: err.path, kind: err.kind })
     }
     let target_os: std.path.OsPath = std.path.OsPath.from_str(path)
@@ -156,7 +156,7 @@ priv fn write_private_atomic(path: str, bytes: [u8])
         err => .Err(err),
     }
     if rename_res is .Err(err) {
-        let _ = try { std.sys.Fs.remove_os(tmp_os)?; () } catch { _ => () }
+        let _ = std.sys.Fs.remove_os(tmp_os) ?? ()
         return .Err(.Io { path: err.path, kind: err.kind })
     }
     let parent_os: std.path.OsPath = std.path.OsPath.from_str(parent)
@@ -170,7 +170,7 @@ priv fn write_private_atomic(path: str, bytes: [u8])
 
 /// Reads the kernel boot id from `path` (bounded to `MAX_BOOT_ID_BYTES`). Fails closed when the
 /// file is missing, empty, non-UTF-8, or unreadable.
-pub fn read_boot_id_from(path: str) -> Result<str, BootError> needs { std.sys.Fs } {
+priv fn read_boot_id_from(path: str) -> Result<str, BootError> needs { std.sys.Fs } {
     // Kernel procfs files report st.len == 0 on stat_fd, so read with `read_some_max` directly.
     let fd: std.os.Fd = try {
         std.sys.Fs.open(path, .ReadNonBlock)?
@@ -178,7 +178,7 @@ pub fn read_boot_id_from(path: str) -> Result<str, BootError> needs { std.sys.Fs
         std.sys.IoError { .. } => return .Err(.BootIdUnavailable { path: path.clone() }),
     }
     defer {
-        let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+        std.sys.Fs.close_quiet(move fd)
     }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
     let total: u64 = 0u64
@@ -210,13 +210,13 @@ pub fn read_boot_id_from(path: str) -> Result<str, BootError> needs { std.sys.Fs
 }
 
 /// Reads the kernel boot id from `BOOT_ID_PATH`, failing closed when unavailable.
-pub fn read_boot_id() -> Result<str, BootError> needs { std.sys.Fs } {
+priv fn read_boot_id() -> Result<str, BootError> needs { std.sys.Fs } {
     read_boot_id_from(BOOT_ID_PATH)
 }
 
 /// Reads the optional `state/boot-recovery.json` marker. Refuses unknown/future schemas without
 /// modifying the file.
-pub fn read_marker(root: str) -> Result<Option<str>, BootError> needs { std.sys.Fs } {
+priv fn read_marker(root: str) -> Result<Option<str>, BootError> needs { std.sys.Fs } {
     let path: str = marker_path(root)
     let .Some(bytes) = read_limited(path.clone(), MAX_BOOT_MARKER_BYTES)? else {
         return .Ok(.None)
@@ -237,7 +237,7 @@ pub fn read_marker(root: str) -> Result<Option<str>, BootError> needs { std.sys.
 }
 
 /// Records `boot_id` atomically in `state/boot-recovery.json` (schema v1, mode `0o644`).
-pub fn record_boot_id(root: str, boot_id: str) -> Result<(), BootError> needs { std.sys.Fs } {
+priv fn record_boot_id(root: str, boot_id: str) -> Result<(), BootError> needs { std.sys.Fs } {
     let trimmed: str = boot_id.trim().clone()
     if trimmed.is_empty() {
         return .Err(.BootIdUnavailable { path: "boot_id" })
@@ -257,7 +257,7 @@ pub fn record_boot_id(root: str, boot_id: str) -> Result<(), BootError> needs { 
 }
 
 /// Records the boot id read from `boot_id_path` into the root's marker file.
-pub fn record_with_boot_id_path(root: str, boot_id_path: str)
+priv fn record_with_boot_id_path(root: str, boot_id_path: str)
     -> Result<(), BootError> needs { std.sys.Fs } {
     let boot_id: str = read_boot_id_from(boot_id_path)?
     record_boot_id(root, boot_id)
@@ -269,7 +269,7 @@ pub fn record(root: str) -> Result<(), BootError> needs { std.sys.Fs } {
 }
 
 /// Verifies that disk recovery completed for the boot id stored at `boot_id_path`.
-pub fn verify_with_boot_id_path(root: str, boot_id_path: str)
+priv fn verify_with_boot_id_path(root: str, boot_id_path: str)
     -> Result<(), BootError> needs { std.sys.Fs } {
     let boot_id: str = read_boot_id_from(boot_id_path)?
     match read_marker(root)? {
@@ -291,7 +291,7 @@ pub fn verify(root: str) -> Result<(), BootError> needs { std.sys.Fs } {
 
 /// Explicit gate for `exec-current`: refuses to launch a generation without a matching marker for
 /// the current kernel boot.
-pub fn require_exec_current(root: str, boot_id_path: str)
+priv fn require_exec_current(root: str, boot_id_path: str)
     -> Result<(), BootError> needs { std.sys.Fs } {
     verify_with_boot_id_path(root, boot_id_path)
 }

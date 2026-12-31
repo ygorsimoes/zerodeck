@@ -139,17 +139,17 @@ pub fn CefMachine.qam_mode_snapshot(m: CefMachine) -> QamModeSnapshot {
 
 /// Updates requested mode without restarting.
 /// Returns `true` when the mode value changed.
-pub fn CefMachine.set_qam_mode(mut m: CefMachine, mode: QamMode) -> bool {
+priv fn CefMachine.set_qam_mode(mut m: CefMachine, mode: QamMode) -> bool {
     m.qam_mode.set_mode(mode)
 }
 
 /// Records the mode that will be embedded in the next outgoing injection.
-pub fn CefMachine.prepare_qam_mode(mut m: CefMachine, attempt: str) -> QamMode {
+priv fn CefMachine.prepare_qam_mode(mut m: CefMachine, attempt: str) -> QamMode {
     m.qam_mode.prepare_injection(attempt)
 }
 
 /// Applies a stale-checked live source read for the QAM mode.
-pub fn CefMachine.apply_qam_mode_source(
+priv fn CefMachine.apply_qam_mode_source(
     mut m: CefMachine,
     observed_version: u64,
     raw: str,
@@ -158,6 +158,6 @@ pub fn CefMachine.apply_qam_mode_source(
 }
 
 /// Monotonic QAM mode version used to reject stale live source reads.
-pub fn CefMachine.qam_mode_version(m: CefMachine) -> u64 {
+priv fn CefMachine.qam_mode_version(m: CefMachine) -> u64 {
     m.qam_mode.version()
 }

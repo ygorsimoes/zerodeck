@@ -10,7 +10,6 @@ namespace processes
 /// extern call below unpacks the buffers as slices (`[u8]` crosses as pointer+length) because
 /// Blood application code cannot take a slice's raw address into a `u64` field; `spawn.c`
 /// rebuilds this exact struct from those pairs before `fork`.
-@derive(Copy)
 @repr(C)
 priv struct SpawnReq {
     path: u64,
@@ -127,7 +126,7 @@ pub fn SpawnRequest.arg(mut req: SpawnRequest, value: str) {
 }
 
 /// Appends several arguments to `argv`.
-pub fn SpawnRequest.args(mut req: SpawnRequest, values: [str]) {
+priv fn SpawnRequest.args(mut req: SpawnRequest, values: [str]) {
     for i in 0u64..values.len() {
         req.argv.push(values[i].clone())
     }
@@ -141,7 +140,7 @@ pub fn SpawnRequest.env(mut req: SpawnRequest, key: str, value: str) {
 }
 
 /// Appends one exact raw `KEY=VALUE` entry.
-pub fn SpawnRequest.env_entry(mut req: SpawnRequest, entry: str) {
+priv fn SpawnRequest.env_entry(mut req: SpawnRequest, entry: str) {
     req.envp.push(entry.clone());
 }
 

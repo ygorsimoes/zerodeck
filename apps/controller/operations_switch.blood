@@ -1,7 +1,7 @@
 /// Channel, exact-version and PR preview switch operations.
 namespace controller
 
-fn ops_switch_emit_noop(target: str, json: bool, detail: str) -> str {
+priv fn ops_switch_emit_noop(target: str, json: bool, detail: str) -> str {
     if json {
         let active: Option<str> = if target.len() == 0u64 { Option.None } else { Option.Some(target.clone()) }
         let w = std.json.Writer.new()
@@ -20,7 +20,7 @@ fn ops_switch_emit_noop(target: str, json: bool, detail: str) -> str {
     }
 }
 
-fn ops_switch_channel(root: str, channel: trust.Channel, json: bool, start: bool) -> Result<str, OpError> needs {
+priv fn ops_switch_channel(root: str, channel: trust.Channel, json: bool, start: bool) -> Result<str, OpError> needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env,
     std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
 } {
@@ -41,7 +41,7 @@ fn ops_switch_channel(root: str, channel: trust.Channel, json: bool, start: bool
         .Some(confirmed) => match confirmed.selection.clone() {
             .Follow { channel: active } => {
                 if active == wanted_channel {
-                    let cur = match read_current(root.clone()) { .Some(g) => g.as_str(), .None => "".clone() }
+                    let cur = match read_current(root.clone()) { .Some(g) => g.as_str(), .None => "" }
                     return .Ok(ops_switch_emit_noop(cur, json, "zerodeckctl: already following ${channel_name}".clone()))
                 }
             }
@@ -60,7 +60,7 @@ fn ops_switch_channel(root: str, channel: trust.Channel, json: bool, start: bool
                 .None
             } else {
                 let .Some(gen) = ops_parse_generation_id(rel.digest.clone()) else { return .Err(op_fail("catalog candidate digest is invalid")) }
-                match read_generation_release(root.clone(), gen.clone()) {
+                match read_generation_release(root.clone(), gen) {
                     .Some(info) => .Some((gen, info, state.Selection.Follow { channel: ops_from_trust_channel(channel) })),
                     .None => return .Err(op_fail("staged generation ${gen.as_str()} is not installed")),
                 }
@@ -75,7 +75,7 @@ fn ops_switch_channel(root: str, channel: trust.Channel, json: bool, start: bool
                 .Some(sel) => match sel {
                     .Follow { channel: c } => {
                         if c == wanted_channel {
-                            match read_generation_release(root.clone(), rt.clone()) {
+                            match read_generation_release(root.clone(), rt) {
                                 .Some(info) => .Some((rt, info)),
                                 .None => .None,
                             }
@@ -134,7 +134,7 @@ fn ops_switch_channel(root: str, channel: trust.Channel, json: bool, start: bool
     )
 }
 
-fn ops_from_trust_channel(channel: trust.Channel) -> state.Channel {
+priv fn ops_from_trust_channel(channel: trust.Channel) -> state.Channel {
     match channel {
         .Stable => .Stable,
         .Beta => .Beta,
@@ -146,7 +146,7 @@ fn ops_from_trust_channel(channel: trust.Channel) -> state.Channel {
 /// preview (`pr N`, with `full` allowed only for previews), or an exact installed version.
 /// Rejects pending activations and channel changes while a preview is active, and emits a no-op
 /// result when the target is already active.
-pub fn op_switch(root: str, target: str, start: bool, full: bool, json: bool) -> OpOutcome needs {
+priv fn op_switch(root: str, target: str, start: bool, full: bool, json: bool) -> OpOutcome needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll,
     gateway_fetch.HostResolver, tls_native.TlsClient, trust_crypto.SodiumHost
 } {
@@ -169,27 +169,27 @@ pub fn op_switch(root: str, target: str, start: bool, full: bool, json: bool) ->
                 .Some(session) => {
                     match session.anchor.clone() {
                         .Some(anchor) => {
-                            let .Some(info) = read_generation_release(root.clone(), anchor.generation.clone()) else {
+                            let .Some(info) = read_generation_release(root.clone(), anchor.generation) else {
                                 return op_from_result(.Err(op_fail("preview anchor generation is not installed")))
                             }
                             let cleared = state.clone()
                             return op_from_result(ops_activate_generation(
                                 root.clone(),
                                 cleared,
-                                anchor.generation.clone(),
+                                anchor.generation,
                                 info,
-                                anchor.selection.clone(),
+                                anchor.selection,
                                 anchor.data_schema,
                                 true,
-                                "returned from preview".clone(),
+                                "returned from preview",
                                 json,
                                 start,
                             ))
                         }
-                        .None => return op_from_result(ops_rollback_inner(root.clone(), json, "returned from preview".clone(), start)),
+                        .None => return op_from_result(ops_rollback_inner(root.clone(), json, "returned from preview", start)),
                     }
                 }
-                .None => return op_from_result(ops_rollback_inner(root.clone(), json, "switched back".clone(), start)),
+                .None => return op_from_result(ops_rollback_inner(root.clone(), json, "switched back", start)),
             }
         }
         if target_trim == "stable" || target_trim == "beta" || target_trim == "testing" {
@@ -204,7 +204,7 @@ pub fn op_switch(root: str, target: str, start: bool, full: bool, json: bool) ->
         if is_pr {
             let pr_text = target_trim[3u64..target_trim.len()].trim().clone()
             let pr = try {
-                std.num.parse_u64(pr_text.clone())?
+                std.num.parse_u64(pr_text)?
             } catch {
                 _ => return op_from_result(.Err(op_fail("pr target must be a number")))
             }
@@ -218,7 +218,7 @@ pub fn op_switch(root: str, target: str, start: bool, full: bool, json: bool) ->
             }
             if state.preview.clone() is .Some(session) {
                 if session.pr == pr {
-                    let cur = match read_current(root.clone()) { .Some(g) => g.as_str(), .None => "".clone() }
+                    let cur = match read_current(root.clone()) { .Some(g) => g.as_str(), .None => "" }
                     return op_from_result(.Ok(ops_switch_emit_noop(cur, json, "zerodeckctl: preview PR #${pr} is already active".clone())))
                 }
             }

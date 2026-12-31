@@ -11,7 +11,7 @@
 #
 # Blood binaries are built on Ubuntu 26.04 (glibc 2.43, OpenSSL 3.5.5) with Clang 21 but linked
 # through a pinned Debian bookworm sysroot (glibc 2.36, OpenSSL 3.0.22, libsodium 1.0.18) and gated
-# by `tools/check-symbol-floor.sh` (GLIBC <= 2.36 with DT_RELR, OPENSSL <= 3.0.9, no GLIBCXX),
+# by `zerodeck-policy symbol-floor` (GLIBC <= 2.36 with DT_RELR, OPENSSL <= 3.0.9, no GLIBCXX),
 # matching `debian:bookworm-slim` and SteamOS. The pinned Blood std-store pulls
 # cfgetispeed/cfgetospeed, which the host glibc 2.43 would version at GLIBC_2.42.
 
@@ -111,7 +111,8 @@ RUN ln -s usr/lib /opt/glibc-sysroot/lib \
     && chmod 0755 /opt/glibc-sysroot/bin/clang \
     && chmod -R a+rX /opt/glibc-sysroot
 
-# Download and install Blood with fail-closed SHA-256 verification (including share/migrations for blood rewrite --to).
+# Download and install Blood with fail-closed SHA-256 verification (including share/migrations for
+# blood rewrite --to and share/guide for blood guide).
 RUN set -eu; . /tmp/blood-toolchain.env; \
     arch="$(dpkg --print-architecture)" \
     && case "${arch}" in \
@@ -137,6 +138,10 @@ RUN set -eu; . /tmp/blood-toolchain.env; \
     && if [ -d "${src_root}/share/migrations" ]; then \
         mkdir -p /opt/blood/share/blood \
         && cp -a "${src_root}/share/migrations" /opt/blood/share/blood/migrations; \
+    fi \
+    && if [ -d "${src_root}/share/guide" ]; then \
+        mkdir -p /opt/blood/share/blood \
+        && cp -a "${src_root}/share/guide" /opt/blood/share/blood/guide; \
     fi \
     && if [ -f "${src_root}/LICENSE" ]; then install -m 0644 "${src_root}/LICENSE" /opt/blood/LICENSE; fi \
     && if [ -f "${src_root}/THIRD-PARTY-NOTICES.md" ]; then install -m 0644 "${src_root}/THIRD-PARTY-NOTICES.md" /opt/blood/THIRD-PARTY-NOTICES.md; fi \
@@ -165,9 +170,6 @@ ARG TARGETARCH
 ARG JUST_VERSION=1.59.0
 ARG JUST_SHA256_AMD64=409044617b6f06517c1035e55ca38c8c856ff8b650e41bc2aa1ef82d5903a23e
 ARG JUST_SHA256_ARM64=23871b1702bfd550fb5f901778fd4290ecf2ee034a45a889fbe96d89b188086d
-ARG GIT_CLIFF_VERSION=2.14.2
-ARG GIT_CLIFF_SHA256_AMD64=24f397c733add5390fdceee3a2088588ab0d5f944ce00d34cb7029b888cf2db4
-ARG GIT_CLIFF_SHA256_ARM64=69e208f6e4baef3a0f9b759d5f44223aa9336b86c691072a3d0c98d35a816e69
 ARG GH_VERSION=2.106.1
 ARG GH_SHA256_AMD64=1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d
 ARG GH_SHA256_ARM64=b661012cb007e5bb27ddc95946c1a4280d266f93af0c99cae7623b7480b72024
@@ -208,10 +210,10 @@ COPY --from=uv /uv /uvx /usr/local/bin/
 RUN UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/bin UV_PYTHON_DOWNLOADS=never \
     uv tool install "ruff==${RUFF_VERSION}"
 
-# Prebuilt just, git-cliff and gh, verified against SHA-256 digests pinned in this file (fail closed).
+# Prebuilt just and gh, verified against SHA-256 digests pinned in this file (fail closed).
 RUN case "${TARGETARCH:-amd64}" in \
-        amd64) triple="x86_64-unknown-linux-musl"; just_sha="${JUST_SHA256_AMD64}"; cliff_sha="${GIT_CLIFF_SHA256_AMD64}"; gh_arch="amd64"; gh_sha="${GH_SHA256_AMD64}" ;; \
-        arm64) triple="aarch64-unknown-linux-musl"; just_sha="${JUST_SHA256_ARM64}"; cliff_sha="${GIT_CLIFF_SHA256_ARM64}"; gh_arch="arm64"; gh_sha="${GH_SHA256_ARM64}" ;; \
+        amd64) triple="x86_64-unknown-linux-musl"; just_sha="${JUST_SHA256_AMD64}"; gh_arch="amd64"; gh_sha="${GH_SHA256_AMD64}" ;; \
+        arm64) triple="aarch64-unknown-linux-musl"; just_sha="${JUST_SHA256_ARM64}"; gh_arch="arm64"; gh_sha="${GH_SHA256_ARM64}" ;; \
         *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac \
     && tmp="$(mktemp -d)" \
@@ -219,18 +221,13 @@ RUN case "${TARGETARCH:-amd64}" in \
         "https://github.com/casey/just/releases/download/${JUST_VERSION}/just-${JUST_VERSION}-${triple}.tar.gz" \
     && echo "${just_sha}  ${tmp}/just.tar.gz" | sha256sum -c - \
     && tar -xzf "${tmp}/just.tar.gz" -C /usr/local/bin just \
-    && curl -fsSL -o "${tmp}/git-cliff.tar.gz" \
-        "https://github.com/orhun/git-cliff/releases/download/v${GIT_CLIFF_VERSION}/git-cliff-${GIT_CLIFF_VERSION}-${triple/unknown-linux-musl/unknown-linux-gnu}.tar.gz" \
-    && echo "${cliff_sha}  ${tmp}/git-cliff.tar.gz" | sha256sum -c - \
-    && tar -xzf "${tmp}/git-cliff.tar.gz" -C /usr/local/bin --strip-components=1 \
-        "git-cliff-${GIT_CLIFF_VERSION}/git-cliff" \
     && curl -fsSL -o "${tmp}/gh.tar.gz" \
         "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${gh_arch}.tar.gz" \
     && echo "${gh_sha}  ${tmp}/gh.tar.gz" | sha256sum -c - \
     && tar -xzf "${tmp}/gh.tar.gz" -C /usr/local/bin --strip-components=2 \
         "gh_${GH_VERSION}_linux_${gh_arch}/bin/gh" \
     && rm -rf "${tmp}" \
-    && just --version && git-cliff --version \
+    && just --version \
     && gh --version && ruff --version && pyright --version && pnpm --version
 
 # Day-to-day development image: `just <recipe>` runs here (see compose.yaml `dev`). The user takes
@@ -317,14 +314,15 @@ RUN --mount=type=cache,target=/root/.cache/blood \
     blood pkg fetch
 RUN --mount=type=cache,target=/root/.cache/blood \
     mkdir -p /app/out \
-    && blood build --release daemon.main -o /app/out/zerodeckd \
-    && blood build --release zerodeck_cli.main -o /app/out/zerodeck \
-    && blood build --release controller.main -o /app/out/zerodeckctl \
-    && blood build --release installer.main -o /app/out/zerodeck-install \
-    && blood build --release recover.main -o /app/out/zerodeck-recover \
-    && blood build --release release.main -o /app/out/zerodeck-release \
-    && blood build --release signer.main -o /app/out/zerodeck-signer \
-    && ./tools/check-symbol-floor.sh \
+    && blood build --release --opt z daemon.main -o /app/out/zerodeckd \
+    && blood build --release --opt z zerodeck_cli.main -o /app/out/zerodeck \
+    && blood build --release --opt z controller.main -o /app/out/zerodeckctl \
+    && blood build --release --opt z installer.main -o /app/out/zerodeck-install \
+    && blood build --release --opt z recover.main -o /app/out/zerodeck-recover \
+    && blood build --release --opt z release.main -o /app/out/zerodeck-release \
+    && blood build --release --opt z signer.main -o /app/out/zerodeck-signer \
+    && blood build --release --opt z policy.main -o /app/out/zerodeck-policy \
+    && /app/out/zerodeck-policy symbol-floor \
         /app/out/zerodeckd \
         /app/out/zerodeck \
         /app/out/zerodeckctl \

@@ -10,14 +10,14 @@ pub enum ConfirmationFormat {
 
 /// Parsed page confirmation or heartbeat with explicit legacy/structured classification.
 @derive(Eq)
-pub struct ParsedConfirmation {
+priv struct ParsedConfirmation {
     pub confirmation: steam.CefConfirmation,
     pub format: ConfirmationFormat,
 }
 
 /// Unified typed page message delivered to the CEF supervisor.
 @derive(Eq)
-pub enum PageMessage {
+priv enum PageMessage {
     Confirmation { parsed: ParsedConfirmation },
     Heartbeat { parsed: ParsedConfirmation },
     Bootstrap { report: steam.BootstrapReport },

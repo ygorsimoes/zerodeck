@@ -6,7 +6,7 @@
 namespace zerodeck_cli
 
 /// True if the command accepts `--json`.
-pub fn supports_json(cmd: Command) -> bool {
+priv fn supports_json(cmd: Command) -> bool {
     match cmd {
         .Status { .. }
         | .Doctor { .. }
@@ -33,7 +33,7 @@ pub fn supports_json(cmd: Command) -> bool {
 }
 
 /// True if the command accepts `--quiet`.
-pub fn supports_quiet(cmd: Command) -> bool {
+priv fn supports_quiet(cmd: Command) -> bool {
     match cmd {
         .Qam { .. }
         | .Status { .. }
@@ -60,7 +60,7 @@ pub fn supports_quiet(cmd: Command) -> bool {
 }
 
 /// True if the command accepts `--yes`.
-pub fn supports_yes(cmd: Command) -> bool {
+priv fn supports_yes(cmd: Command) -> bool {
     match cmd {
         .Repair { .. } | .Uninstall { .. } => true,
         _ => false,
@@ -68,19 +68,19 @@ pub fn supports_yes(cmd: Command) -> bool {
 }
 
 /// True if the command accepts `--no-color`; the flag is global and accepted everywhere.
-pub fn supports_no_color(cmd: Command) -> bool {
+priv fn supports_no_color(cmd: Command) -> bool {
     let _ = cmd
     true
 }
 
 /// True if the command accepts `--color`; the flag is global and accepted everywhere.
-pub fn supports_color(cmd: Command) -> bool {
+priv fn supports_color(cmd: Command) -> bool {
     let _ = cmd
     true
 }
 
 /// True if the command accepts `--check`.
-pub fn supports_check(cmd: Command) -> bool {
+priv fn supports_check(cmd: Command) -> bool {
     match cmd {
         .Update { .. } | .Upgrade { .. } | .Repair { .. } => true,
         _ => false,
@@ -88,7 +88,7 @@ pub fn supports_check(cmd: Command) -> bool {
 }
 
 /// True if the command accepts `--offline`.
-pub fn supports_offline(cmd: Command) -> bool {
+priv fn supports_offline(cmd: Command) -> bool {
     match cmd {
         .Update { .. }
         | .Status { .. }
@@ -105,7 +105,7 @@ pub fn supports_offline(cmd: Command) -> bool {
 ///
 /// Note: `zerodeck qam status` and `zerodeck upgrade --check` both return `true` because they
 /// read root-owned state.
-pub fn needs_privilege(cmd: Command) -> bool {
+priv fn needs_privilege(cmd: Command) -> bool {
     match cmd {
         .Update { .. }
         | .Upgrade { .. }
@@ -132,7 +132,7 @@ pub fn needs_privilege(cmd: Command) -> bool {
 }
 
 /// True if `--quiet` must NOT silence stdout (machine-consumed streams).
-pub fn keeps_stdout(cmd: Command) -> bool {
+priv fn keeps_stdout(cmd: Command) -> bool {
     match cmd {
         .Status { .. }
         | .Doctor { .. }
@@ -146,7 +146,7 @@ pub fn keeps_stdout(cmd: Command) -> bool {
 }
 
 /// True if `zerodeck repair` is allowed to run (requires `--check` or `--yes`).
-pub fn repair_allowed(flags: GlobalFlags) -> Result<(), CliError> {
+priv fn repair_allowed(flags: GlobalFlags) -> Result<(), CliError> {
     if !flags.check && !flags.yes {
         return .Err(CliError.new(
             .RepairRequiresYes,
@@ -160,7 +160,7 @@ pub fn repair_allowed(flags: GlobalFlags) -> Result<(), CliError> {
 /// Public `uninstall` never demands a local confirmation flag: like Rust `zerodeck.rs`, it
 /// forwards the plain command to `zerodeckctl`, which owns the prompt/confirmation check and
 /// returns exit code 2 when the operator has not confirmed.
-pub fn uninstall_confirmation(flags: GlobalFlags) -> Result<(), CliError> {
+priv fn uninstall_confirmation(flags: GlobalFlags) -> Result<(), CliError> {
     let _ = flags.yes
     .Ok(())
 }
@@ -168,7 +168,7 @@ pub fn uninstall_confirmation(flags: GlobalFlags) -> Result<(), CliError> {
 /// Returns the argument vector forwarded to `zerodeckctl`, or `None` for commands handled
 /// directly by `zerodeck` (`dashboard`, `completions`, `restart`, `repair`,
 /// `logs --install`, `help`, `version`).
-pub fn controller_args(cmd: Command) -> Option<Vec<str>> {
+priv fn controller_args(cmd: Command) -> Option<Vec<str>> {
     let args = Vec.new<str>()
     let flags = cmd.flags()
     match cmd {
@@ -351,7 +351,7 @@ pub fn controller_args(cmd: Command) -> Option<Vec<str>> {
 }
 
 /// Builds the concrete `sudo`/`zerodeckctl` invocation matching `zerodeck.rs`'s helper.
-pub fn invocation_for(cmd: Command, euid: u32) -> Option<Invocation> {
+priv fn invocation_for(cmd: Command, euid: u32) -> Option<Invocation> {
     let .Some(cargs) = controller_args(cmd) else {
         return .None
     }
@@ -379,7 +379,7 @@ pub fn invocation_for(cmd: Command, euid: u32) -> Option<Invocation> {
 }
 
 /// Builds the exact `sudo`/controller invocation for `dashboard`'s QAM status probe.
-pub fn qam_status_invocation(controller: str, root: str, euid: u32, no_color: bool) -> Invocation {
+priv fn qam_status_invocation(controller: str, root: str, euid: u32, no_color: bool) -> Invocation {
     let use_sudo = euid != 0u32
     let program = if use_sudo { "sudo" } else { controller.clone() }
     let full = Vec.new<str>()

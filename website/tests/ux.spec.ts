@@ -146,8 +146,11 @@ test.describe('skip link and landmarks', () => {
 test('control border and placeholder tokens meet WCAG AA contrast in both themes', async ({
   page,
 }) => {
-  for (const scheme of ['light', 'dark'] as const) {
-    await page.emulateMedia({ colorScheme: scheme });
+  for (const scheme of ['dark', 'light'] as const) {
+    await page.addInitScript((target) => {
+      if (target === 'light') localStorage.setItem('theme', 'light');
+      else localStorage.removeItem('theme');
+    }, scheme);
     await page.goto(`${BASE}/download/`);
 
     const result = await page.evaluate(() => {
@@ -451,14 +454,14 @@ test.describe('320px and 360px overflow', () => {
   }
 });
 
-test('theme applies from system preference, persists across pages and exposes theme-color', async ({
+test('theme defaults to dark, toggles to light, persists across pages and exposes theme-color', async ({
   page,
 }) => {
-  await page.emulateMedia({ colorScheme: 'dark' });
+  await page.emulateMedia({ colorScheme: 'light' });
   await page.goto(`${BASE}/`);
   await expect(page.locator('html')).toHaveClass(/dark/);
   const background = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
-  expect(background).toBe('rgb(10, 5, 7)');
+  expect(background).toBe('rgb(14, 14, 14)');
   const themeColors = await page.locator('meta[name="theme-color"]').evaluateAll((metas) =>
     metas.map((meta) => ({
       media: meta.getAttribute('media'),
@@ -467,8 +470,8 @@ test('theme applies from system preference, persists across pages and exposes th
   );
   expect(themeColors).toEqual(
     expect.arrayContaining([
-      { media: '(prefers-color-scheme: light)', content: '#fdf7f7' },
-      { media: '(prefers-color-scheme: dark)', content: '#0a0507' },
+      { media: '(prefers-color-scheme: light)', content: '#f4f4f2' },
+      { media: '(prefers-color-scheme: dark)', content: '#0e0e0e' },
     ]),
   );
 
@@ -499,6 +502,53 @@ test('theme applies from system preference, persists across pages and exposes th
   await expect(page.locator('html')).toHaveClass(
     new RegExp(afterLanding?.includes('dark') ? 'dark' : '^(?!.*dark).*$'),
   );
+});
+
+test('brutalist identity enforces sharp corners, flat surfaces and rough crimson underline', async ({
+  page,
+}) => {
+  await page.goto(`${BASE}/`);
+  const landing = await page.evaluate(() => {
+    const radii = [
+      '.zd-button-primary',
+      '.zd-button-secondary',
+      '.zd-terminal',
+      '.zd-feature-card',
+      '.zd-theme-toggle',
+      '.zd-tag-crimson',
+    ].map((sel) => {
+      const el = document.querySelector(sel);
+      return [sel, el ? getComputedStyle(el).borderRadius : 'missing'] as const;
+    });
+    return {
+      radii,
+      bodyBgImage: getComputedStyle(document.body).backgroundImage,
+      wordmark: Boolean(document.querySelector('.zd-wordmark')),
+      droplet: Boolean(document.querySelector('.zd-droplet')),
+      activeUnderline: Boolean(
+        document.querySelector('.zd-section-tab[aria-current="location"] .zd-rough-underline'),
+      ),
+    };
+  });
+  for (const [sel, radius] of landing.radii) {
+    expect(radius, sel).toBe('0px');
+  }
+  expect(landing.bodyBgImage).toBe('none');
+  expect(landing.wordmark).toBe(true);
+  expect(landing.droplet).toBe(true);
+  expect(landing.activeUnderline).toBe(true);
+
+  await page.goto(`${BASE}/download/`);
+  const downloadRadii = await page.evaluate(() => {
+    const selector = document.querySelector('[data-install-selector]');
+    const copy = document.querySelector('[data-install-copy]');
+    return {
+      selector: selector ? getComputedStyle(selector).borderRadius : 'missing',
+      copy: copy ? getComputedStyle(copy).borderRadius : 'missing',
+    };
+  });
+  expect(downloadRadii.selector).toBe('0px');
+  expect(downloadRadii.copy).toBe('0px');
 });
 
 test('SEO metadata, social cards, robots.txt and 404 indexing are complete', async ({

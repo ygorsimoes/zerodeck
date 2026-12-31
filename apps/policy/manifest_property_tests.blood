@@ -1,0 +1,89 @@
+/// Property and fuzz tests for the policy package manifest parser.
+namespace policy
+
+priv fn manifest_fuzz_case(mut t: std.Tape) -> bool {
+    let raw = if t.bool() { t.ascii(200u64) } else { t.utf8(140u64) }
+    let errors = Vec.new<str>()
+    match gp_parse_manifest("packages/fuzz/package.blood", raw, mut errors) {
+        .Some(pkg) => {
+            pkg.name.len() > 0u64
+                && pkg.rel_manifest == "packages/fuzz/package.blood"
+                && pkg.dir == "packages/fuzz"
+        },
+        .None => errors.len() > 0u64,
+    }
+}
+
+priv fn manifest_structured_case(mut t: std.Tape) -> bool {
+    let names: [str; 4] = ["alpha", "beta", "gamma", "delta"]
+    let cap_names: [str; 6] = ["Clock", "Env", "Fs", "Net", "Process", "Stdio"]
+    let package_name = names[t.pick(names.len())]
+    let cap_count = t.uint_span(0u64, 4u64)
+    let caps = Vec.new<str>()
+    let cap_text = ""
+    for i in 0u64..cap_count {
+        let cap = cap_names[i]
+        caps.push(cap.clone())
+        if cap_text.len() > 0u64 {
+            cap_text.push(", ")
+        }
+        cap_text.push(".${cap}")
+    }
+    let dep_count = t.uint_span(0u64, 3u64)
+    let dep_names: [str; 4] = ["contracts", "journal", "storage_pure", "trust"]
+    let dep_text = ""
+    for _ in 0u64..dep_count {
+        let dep = dep_names[t.pick(dep_names.len())]
+        if dep_text.len() > 0u64 {
+            dep_text.push("\n")
+        }
+        dep_text.push("        Dep { name: \"${dep}\", caps: [] }")
+    }
+    let manifest = "Package {\n    name: \"${package_name}\"\n    version: \"0.1.7\"\n    caps: [${cap_text}]\n    test_caps: []\n    deps: [\n${dep_text}\n    ]\n}\n"
+    let errors = Vec.new<str>()
+    match gp_parse_manifest("packages/${package_name}/package.blood".clone(), manifest, mut errors) {
+        .Some(pkg) => {
+            if pkg.name != package_name {
+                return false
+            }
+            if pkg.caps.len() != caps.len() {
+                return false
+            }
+            for i in 0u64..caps.len() {
+                if pkg.caps[i] != caps[i] {
+                    return false
+                }
+            }
+            if pkg.deps.len() != dep_count {
+                return false
+            }
+            for dep in pkg.deps {
+                if dep.caps.len() != 0u64 || dep.allow_ffi {
+                    return false
+                }
+            }
+            if errors.len() != 0u64 {
+                return false
+            }
+            true
+        },
+        .None => false,
+    }
+}
+
+test "arbitrary manifest text never traps and yields diagnostics when rejected" {
+    verify.property(name: "policy_manifest_fuzz", seed: 0x5EED_9011, trials: 128u64) { mut t =>
+        manifest_fuzz_case(mut t)
+    }
+}
+
+test "generated package manifests parse with matching caps and dependency edges" {
+    verify.property(name: "policy_manifest_structured", seed: 0x5EED_9012, trials: 96u64) { mut t =>
+        manifest_structured_case(mut t)
+    }
+}
+
+test "seeded policy manifest fuzz corpus" (seed: u64, word: u64) {
+    let t = std.tape.fresh(seed ^ word)
+    assert manifest_fuzz_case(mut t) && manifest_structured_case(mut t)
+}

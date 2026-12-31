@@ -132,7 +132,7 @@ test "load_config accepts loopback binds without opt-in" {
 
 test "preflight_bind rejects invalid hosts and non-address-in-use failures accurately" {
     provide { std.sys.Host } {
-        match preflight_bind("not-a-host".clone(), 1337u16) {
+        match preflight_bind("not-a-host", 1337u16) {
             .Err(msg) => {
                 assert std.text.contains(msg, "invalid bind host 'not-a-host'")
                 assert std.text.contains(msg, "cannot bind not-a-host:1337")
@@ -142,7 +142,7 @@ test "preflight_bind rejects invalid hosts and non-address-in-use failures accur
         }
         // 192.0.2.1 is TEST-NET-1 and not assigned locally, so bind fails with EADDRNOTAVAIL
         // rather than EADDRINUSE.
-        match preflight_bind("192.0.2.1".clone(), 0u16) {
+        match preflight_bind("192.0.2.1", 0u16) {
             .Err(msg) => {
                 assert std.text.contains(msg, "cannot bind 192.0.2.1:0")
                 assert !std.text.contains(msg, "already in use")
@@ -164,7 +164,7 @@ test "preflight_bind rejects a busy loopback port with a clear hint" {
                 fail err
             }
         }
-        let busy = preflight_bind("127.0.0.1".clone(), port)
+        let busy = preflight_bind("127.0.0.1", port)
         assert busy is .Err(_)
         if busy is .Err(msg) {
             assert std.text.contains(msg, "already in use")
@@ -172,34 +172,34 @@ test "preflight_bind rejects a busy loopback port with a clear hint" {
             assert std.text.contains(msg, "--port")
         }
         std.sys.Net.close_quiet(move listener)
-        assert preflight_bind("127.0.0.1".clone(), port) is .Ok(_)
+        assert preflight_bind("127.0.0.1", port) is .Ok(_)
     }
 }
 
 test "startup_log_line includes frontend, python host and update root fields" {
     let line = startup_log_line(
-        "0.1.7".clone(),
-        "/tmp/plugins".clone(),
+        "0.1.7",
+        "/tmp/plugins",
         2u64,
         true,
-        .Some("/tmp/frontend".clone()),
+        .Some("/tmp/frontend"),
         true,
-        "/tmp/hosts/python".clone(),
-        "/tmp/update-root".clone(),
+        "/tmp/hosts/python",
+        "/tmp/update-root",
     )
     assert std.text.contains(line, "frontend_dir=/tmp/frontend")
     assert std.text.contains(line, "frontend_ready=true")
     assert std.text.contains(line, "python_host_dir=/tmp/hosts/python")
     assert std.text.contains(line, "update_root=/tmp/update-root")
     let no_frontend = startup_log_line(
-        "0.1.7".clone(),
-        "/tmp/plugins".clone(),
+        "0.1.7",
+        "/tmp/plugins",
         0u64,
         false,
         .None,
         false,
-        "/tmp/hosts/python".clone(),
-        "/tmp/update-root".clone(),
+        "/tmp/hosts/python",
+        "/tmp/update-root",
     )
     assert std.text.contains(no_frontend, "frontend_dir=none")
     assert std.text.contains(no_frontend, "frontend_ready=false")
@@ -280,7 +280,7 @@ test "load_plugin_scope_file blocks symlinked dist, assets, and data subroots an
 }
 
 test "PluginWorker.stop enforces deadline and SIGKILLs a worker ignoring SIGTERM" {
-    provide { processes.SpawnHost, std.sys.Host } {
+    provide { TestHostSpawn } {
         let req = processes.SpawnRequest.new("/bin/sh")
         req.arg("-c")
         req.arg("trap '' TERM; printf READY; sleep 30")
@@ -312,7 +312,7 @@ test "PluginWorker.stop enforces deadline and SIGKILLs a worker ignoring SIGTERM
             },
             pid: spawned.pid,
             generation: "gen-stubborn-1",
-            state: "running",
+            state: plugins.PluginState.Running,
             sock: sock_a,
             out_fd,
             err_fd,
@@ -331,7 +331,7 @@ test "PluginWorker.stop enforces deadline and SIGKILLs a worker ignoring SIGTERM
 }
 
 test "all 25 WS routes dispatch cleanly without panic" {
-    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+    provide { TestHostResolver } {
 
     let coord = CallCoordinator.new()
     let scope = replay.SyncScope.Session("route-table-test")
@@ -340,7 +340,7 @@ test "all 25 WS routes dispatch cleanly without panic" {
         let act = coord.handle_call(
             1000u64,
             1u64,
-            scope.clone(),
+            scope,
             replay.WS_CODE_CALL,
             ParsedCall { id, route: r.name.clone(), args_json: "[]" },
             "[]",
@@ -357,6 +357,7 @@ test "all 25 WS routes dispatch cleanly without panic" {
             .SendNow { frame: .Discard { .. } } => assert false,
             .Joined => assert false,
             .Queued => assert false,
+            .DeferredSettingsAck => assert false,
         }
         id = id + 1u64
     }
@@ -377,7 +378,7 @@ test "all 25 WS routes dispatch cleanly without panic" {
 }
 
 test "scenario ID 41: disconnect before permit, FULL_SYNC reattaches, ACK evicts, second FULL_SYNC is indeterminate" {
-    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+    provide { TestHostResolver } {
 
     let coord = CallCoordinator.with_limits(256u64, 300_000_000_000u64, 1u64, 16u64, 1u64)
     let scope = replay.SyncScope.Session("id41-session")
@@ -597,7 +598,7 @@ test "probe_python_host runs real import and distinguishes missing, broken, corr
 }
 
 test "read_jailed_manifest_text rejects symlinked and oversized plugin.json" {
-    provide { storage.SafeFsHost, std.sys.Host } {
+    provide { TestHostSafeFs } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-manifest")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -625,7 +626,7 @@ test "read_jailed_manifest_text rejects symlinked and oversized plugin.json" {
 }
 
 test "PluginDirCache resolves by manifest name without rescanning on repeated lookups" {
-    provide { storage.SafeFsHost, std.sys.Host } {
+    provide { TestHostSafeFs } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-cache")?
         defer std.r#test.TempDir.close_quiet(move td)
         let plugins_dir = td.path()
@@ -646,5 +647,318 @@ test "PluginDirCache resolves by manifest name without rescanning on repeated lo
         cache.invalidate()
         assert cache.resolve_dir("Alpha Plugin") == .Some("dir-alpha")
         assert cache.rebuild_count() == 2u64
+    }
+}
+
+priv fn serializer_test_worker(name: str, state: plugins.PluginState, pid: i32, dead: bool) -> PluginWorker {
+    PluginWorker {
+        info: DiscoveredPlugin {
+            name: name.clone(),
+            dir: "/var/tmp/${name}",
+            entrypoint: "/var/tmp/${name}/main.py",
+            version: .Some("1.0.0"),
+            api_version: 1i64,
+            passive: false,
+            root_flag: false,
+            directory: "dir-${name}",
+            revision: .Some("rev-${name}".clone()),
+        },
+        pid,
+        generation: "gen-${name}",
+        state,
+        sock: std.os.from_raw(-1i32),
+        out_fd: std.os.from_raw(-1i32),
+        err_fd: std.os.from_raw(-1i32),
+        rx_buf: std.bytes.Bytes.new(),
+        tx_buf: std.bytes.Bytes.new(),
+        scratch: std.bytes.Bytes.new(),
+        tx_off: 0u64,
+        dead,
+    }
+}
+
+priv fn dispose_serializer_worker(move w: PluginWorker) needs { std.sys.Net } {
+    let PluginWorker { sock, out_fd, err_fd, .. } = move w
+    std.sys.Net.close_quiet(move sock)
+    std.sys.Net.close_quiet(move out_fd)
+    std.sys.Net.close_quiet(move err_fd)
+}
+
+priv fn dispose_serializer_workers(move workers: Vec<PluginWorker>) needs { std.sys.Net } {
+    for w in move workers {
+        dispose_serializer_worker(move w)
+    }
+}
+
+test "parse_ws_inbound and parse_plugin_rpc_args forward raw JSON slices" {
+    match parse_ws_inbound(" {\"type\":0,\"id\":7,\"route\":\"loader/call_plugin_method\",\"args\":[ \"a\" , {\"k\" : 1} ]} ") {
+        .Call { call } => {
+            assert call.id == 7u64
+            assert call.route == "loader/call_plugin_method"
+            assert call.args_json == "[ \"a\" , {\"k\" : 1} ]"
+        }
+        _ => assert false
+    }
+    match parse_ws_inbound("{\"type\":4,\"messages\":[{\"id\":3,\"route\":\"utilities/ping\",\"args\":[ 1 ]}]}") {
+        .FullSync { calls } => {
+            assert calls.len() == 1u64
+            assert calls[0u64].args_json == "[ 1 ]"
+        }
+        _ => assert false
+    }
+    match parse_plugin_rpc_args(false, "[\"Plug\",\"meth\", {\"a\" : 1},\t[2, 3]]") {
+        .Ok((plugin, method, forwarded, legacy)) => {
+            assert plugin == "Plug"
+            assert method == "meth"
+            assert forwarded == "[{\"a\" : 1},[2, 3]]"
+            assert !legacy
+        }
+        .Err(_) => assert false
+    }
+    match parse_plugin_rpc_args(true, "[\"Plug\",\"meth\", {\"x\" : 1} ]") {
+        .Ok((_plugin, _method, forwarded, legacy)) => {
+            assert forwarded == "{\"x\" : 1}"
+            assert legacy
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "parse_ipc_message forwards raw res and event args" {
+    match parse_ipc_message("Plug", "{\"type\":1,\"id\":\"9\",\"success\":true,\"res\": { \"a\" : 1 }}") {
+        .Some(.Reply(rep)) => {
+            assert rep.ipc_id == "9"
+            assert rep.success
+            assert rep.res_json == "{ \"a\" : 1 }"
+        }
+        _ => assert false
+    }
+    match parse_ipc_message("Plug", "{\"type\":2,\"event\":\"changed\",\"args\":[ 1 , {\"b\":2} ]}") {
+        .Some(.Event(ev)) => {
+            assert ev.plugin == "Plug"
+            assert ev.event == "changed"
+            assert ev.args_json == "[ 1 , {\"b\":2} ]"
+        }
+        _ => assert false
+    }
+}
+
+test "build_live_plugins_json and build_live_health_json match DTO wire bytes at P=20" {
+    provide { TestHostSafeFs } {
+        let coord = CallCoordinator.new()
+        coord.plugin_manager_ready = true
+        let catalog = Vec.with_capacity<DiscoveredPlugin>(20u64)
+        for i in 0u64..20u64 {
+            let directory = if i < 10u64 { "dir-0${i}" } else { "dir-${i}" }
+            catalog.push(DiscoveredPlugin {
+                name: "Plug${i}",
+                dir: "/var/tmp/${directory}",
+                entrypoint: "/var/tmp/${directory}/main.py",
+                version: if i % 2u64 == 0u64 { .Some("v${i}") } else { .None },
+                api_version: if i % 2u64 == 0u64 { 1i64 } else { 0i64 },
+                passive: i == 4u64,
+                root_flag: false,
+                directory,
+                load_type: if i % 2u64 == 0u64 { 1u8 } else { 0u8 },
+                revision: if i % 5u64 == 0u64 { .Some("r${i}") } else { .None },
+            })
+        }
+        coord.plugins = move catalog
+        coord.disabled_plugins.push("Plug1")
+        coord.disabled_plugins.push("Plug3")
+        coord.plugin_order.push("Plug19")
+        coord.plugin_order.push("Plug0")
+        coord.plugin_failures.push(("Plug5", "blocked"))
+        coord.plugin_restarts.push(PluginRestartState {
+            plugin_name: "Plug7",
+            recent_crashes_ns: Vec.new<u64>(),
+            startup_failures: 1u64,
+            backoff_ns: 1_000_000_000u64,
+            next_retry_at_ns: 2_000_000_000u64,
+            tripped: false,
+            last_spawned_at_ns: 0u64,
+        })
+        coord.plugin_restarts.push(PluginRestartState {
+            plugin_name: "Plug9",
+            recent_crashes_ns: Vec.new<u64>(),
+            startup_failures: 5u64,
+            backoff_ns: 30_000_000_000u64,
+            next_retry_at_ns: 900_000_000_000u64,
+            tripped: true,
+            last_spawned_at_ns: 0u64,
+        })
+        let workers = Vec.new_linear<PluginWorker>()
+        workers.push_linear(serializer_test_worker("Plug2", plugins.PluginState.Running, 0i32, false))
+        workers.push_linear(serializer_test_worker("Plug4", plugins.PluginState.Running, 0i32, true))
+        workers.push_linear(serializer_test_worker("Plug6", plugins.PluginState.Starting, 0i32, false))
+
+        let order = Vec.with_capacity<u64>(20u64)
+        order.push(19u64)
+        order.push(0u64)
+        for i in 1u64..19u64 {
+            order.push(i)
+        }
+
+        let expected_plugins = std.bytes.Bytes.with_capacity(4096u64)
+        expected_plugins.push_byte(91u8)
+        let expected_health = std.bytes.Bytes.with_capacity(4096u64)
+        expected_health.push_byte(91u8)
+        for pos in 0u64..20u64 {
+            if pos > 0u64 {
+                expected_plugins.push_byte(44u8)
+                expected_health.push_byte(44u8)
+            }
+            let idx = order[pos]
+            let name = "Plug${idx}"
+            let disabled = idx == 1u64 || idx == 3u64
+            let state = if idx == 2u64 {
+                "Running"
+            } else if idx == 6u64 {
+                "Starting"
+            } else if idx == 7u64 {
+                "BackingOff"
+            } else if idx == 5u64 || idx == 9u64 {
+                "Failed"
+            } else {
+                "Stopped"
+            }
+            let summary = PluginSummaryDto {
+                name: name.clone(),
+                version: if idx % 2u64 == 0u64 { .Some("v${idx}") } else { .None },
+                load_type: if idx % 2u64 == 0u64 { 1u8 } else { 0u8 },
+                disabled,
+                loadable: !disabled,
+                passive: idx == 4u64,
+                state: state.clone(),
+                failure_reason: if idx == 5u64 { .Some("blocked") } else { .None },
+                revision: if idx % 5u64 == 0u64 { .Some("r${idx}") } else { .None },
+            }
+            expected_plugins.push_str(std.json.encode(summary))
+            let health = PluginHealthDto {
+                name,
+                state: state.clone(),
+                pid: .None,
+                rss_bytes: .None,
+                cpu_seconds: .None,
+            }
+            expected_health.push_str(std.json.encode(health))
+        }
+        expected_plugins.push_byte(93u8)
+        expected_health.push_byte(93u8)
+        let expected_plugins_text = match (try expected_plugins.into_str()) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+        let expected_health_text = match (try expected_health.into_str()) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+
+        let plugins_json = build_live_plugins_json(coord.clone(), workers)
+        let health_json = build_live_health_json(coord.clone(), workers)
+        assert plugins_json == expected_plugins_text
+        assert health_json == expected_health_text
+        dispose_serializer_workers(move workers)
+    }
+}
+
+test "health RSS cache reuses a sample within TTL and refreshes after it" {
+    provide { TestHostSafeFs } {
+        let coord = CallCoordinator.new()
+        coord.plugin_manager_ready = true
+        coord.last_reactor_now_ns = 5_000_000_000u64
+        coord.plugins.push(DiscoveredPlugin {
+            name: "Live",
+            dir: "/var/tmp/Live",
+            entrypoint: "/var/tmp/Live/main.py",
+            version: .Some("1.0.0"),
+            api_version: 1i64,
+            passive: false,
+            root_flag: false,
+            directory: "Live",
+        })
+        let workers = Vec.new_linear<PluginWorker>()
+        let pid = std.os.current_pid().to_i32()
+        workers.push_linear(serializer_test_worker("Live", plugins.PluginState.Running, pid, false))
+        let first = build_live_health_json(coord.clone(), workers)
+        assert first.contains("\"rss_bytes\":")
+        assert workers.items[0u64].rss_sample_pid.get() == pid.to_i64()
+        assert workers.items[0u64].rss_sample_ns.get() == 5_000_000_000u64
+        workers.items[0u64].rss_sample_bytes.set(987654321i64)
+        let cached = build_live_health_json(coord.clone(), workers)
+        assert cached.contains("\"rss_bytes\":987654321")
+        coord.last_reactor_now_ns = 7_000_000_000u64
+        let refreshed = build_live_health_json(coord.clone(), workers)
+        assert !refreshed.contains("\"rss_bytes\":987654321")
+        dispose_serializer_workers(move workers)
+    }
+}
+
+test "R1-07 cached SafePath jails recover after the plugin root inode is replaced" {
+    provide { TestHostSafeFs, gateway_fetch.DisabledFetchTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-jail-refresh")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let plugins_dir = "${root}/plugins"
+        let data_dir = "${root}/data"
+        std.sys.Fs.create_dir(plugins_dir.clone())?
+        std.sys.Fs.create_dir(data_dir.clone())?
+        std.sys.Fs.create_dir("${plugins_dir}/dir-alpha")?
+        std.sys.Fs.create_dir("${plugins_dir}/dir-alpha/dist")?
+        std.sys.Fs.write("${plugins_dir}/dir-alpha/plugin.json", std.bytes.of_str("{\"name\":\"Alpha\"}"))?
+        std.sys.Fs.write("${plugins_dir}/dir-alpha/dist/index.js", std.bytes.of_str("v1"))?
+        let cache = PluginDirCache.new(plugins_dir.clone())
+        defer cache.release()
+        let cond = gateway_http.AssetCondition {
+            no_store: false,
+            if_none_match: .None,
+            if_modified_since_ns: .None,
+            now_secs: 0u64,
+        }
+        let first = fetch_plugin_scope_file_cached(
+            cache,
+            data_dir.clone(),
+            "Alpha",
+            .Dist,
+            "index.js",
+            cond.clone(),
+        )
+        match first {
+            .Some(.Body { body }) => {
+                let text = std.bytes.to_str(body.body.view_of()) ?? ""
+                assert text == "v1"
+            },
+            _ => {
+                std.test.fail_msg("initial cached fetch failed")
+                return
+            }
+        }
+
+        // Replace the plugins root with a new directory inode and updated content.
+        std.sys.Fs.rename(plugins_dir.clone(), "${root}/plugins-old")?
+        std.sys.Fs.create_dir(plugins_dir.clone())?
+        std.sys.Fs.create_dir("${plugins_dir}/dir-alpha")?
+        std.sys.Fs.create_dir("${plugins_dir}/dir-alpha/dist")?
+        std.sys.Fs.write("${plugins_dir}/dir-alpha/plugin.json", std.bytes.of_str("{\"name\":\"Alpha\"}"))?
+        std.sys.Fs.write("${plugins_dir}/dir-alpha/dist/index.js", std.bytes.of_str("v2"))?
+
+        let second = fetch_plugin_scope_file_cached(
+            cache,
+            data_dir,
+            "Alpha",
+            .Dist,
+            "index.js",
+            cond,
+        )
+        match second {
+            .Some(.Body { body }) => {
+                let text = std.bytes.to_str(body.body.view_of()) ?? ""
+                assert text == "v2"
+            },
+            _ => {
+                std.test.fail_msg("cached SafePath jail stayed stale after root replacement")
+                return
+            }
+        }
     }
 }

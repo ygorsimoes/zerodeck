@@ -2,7 +2,7 @@
 namespace daemon
 
 /// Renders a boolean as the JSON literal `true` or `false`.
-pub fn json_bool(b: bool) -> str {
+priv fn json_bool(b: bool) -> str {
     if b { "true" } else { "false" }
 }
 
@@ -59,14 +59,14 @@ priv fn json_set_path(cur: std.json.Value, segments: Vec<str>, idx: u64, value: 
         if keys[i] == key {
             found = true
             if final_seg {
-                ob.push(key.clone(), value.clone())
+                ob.push(key, value)
             } else {
                 let child = values[i].clone()
                 if !(child is .Object { .. }) {
                     return .Err("invalid setting: `${full_path}` traverses a non-object")
                 }
-                let updated = json_set_path(child, segments.clone(), idx + 1u64, value.clone(), full_path.clone())?
-                ob.push(key.clone(), updated)
+                let updated = json_set_path(child, segments, idx + 1u64, value, full_path)?
+                ob.push(key, updated)
             }
         } else {
             ob.push(keys[i].clone(), values[i].clone())
@@ -74,11 +74,11 @@ priv fn json_set_path(cur: std.json.Value, segments: Vec<str>, idx: u64, value: 
     }
     if !found {
         if final_seg {
-            ob.push(key.clone(), value.clone())
+            ob.push(key, value)
         } else {
             let empty = std.json.object().finish()
-            let updated = json_set_path(empty, segments.clone(), idx + 1u64, value.clone(), full_path.clone())?
-            ob.push(key.clone(), updated)
+            let updated = json_set_path(empty, segments, idx + 1u64, value, full_path)?
+            ob.push(key, updated)
         }
     }
     .Ok(ob.finish())
@@ -87,7 +87,7 @@ priv fn json_set_path(cur: std.json.Value, segments: Vec<str>, idx: u64, value: 
 /// Sets dotted `key` to the parsed `value_json` in `settings_json` and returns the encoded updated
 /// object, creating nested objects as needed. Rejects invalid dotted paths or JSON and treats a
 /// non-object existing document as `{}`; unlike `settings_set`, it does not reject managed keys.
-pub fn settings_set_json(settings_json: str, key: str, value_json: str) -> Result<str, str> {
+priv fn settings_set_json(settings_json: str, key: str, value_json: str) -> Result<str, str> {
     let .Ok(segments) = inventory.parse_dotted_segments(key) else {
         return .Err("invalid setting: `${key}`")
     }
@@ -104,15 +104,15 @@ pub fn settings_set_json(settings_json: str, key: str, value_json: str) -> Resul
     } else {
         std.json.object().finish()
     }
-    let updated = json_set_path(obj_root, segments, 0u64, value, key.clone())?
+    let updated = json_set_path(obj_root, segments, 0u64, value, key)?
     .Ok(std.json.encode(updated))
 }
 
 /// Removes a top-level key from the settings object (used to retire legacy managed keys).
-pub fn settings_remove_top_key(settings_json: str, key: str) -> str {
+priv fn settings_remove_top_key(settings_json: str, key: str) -> str {
     let root = match (try std.json.Value.parse(settings_json)) {
         .Ok(v) => v,
-        .Err(_) => return "{}".clone(),
+        .Err(_) => return "{}",
     }
     if root is .Object { keys, values } {
         let ob = std.json.object()
@@ -123,7 +123,7 @@ pub fn settings_remove_top_key(settings_json: str, key: str) -> str {
         }
         return std.json.encode(ob.finish())
     }
-    "{}".clone()
+    "{}"
 }
 
 priv fn settings_set(settings_json: str, key: str, value: std.json.Value) -> Result<str, str> {
@@ -151,7 +151,7 @@ priv fn update_status_reply_json(coord: CallCoordinator) -> str {
         .None => "{\"outcome\":\"never\"}",
         .Some(raw) => {
             let parsed_opt: Option<std.json.Value> = try {
-                .Some(std.json.Value.parse(raw.clone())?)
+                .Some(std.json.Value.parse(raw)?)
             } catch {
                 std.json.Bad { .. } => .None,
             }
@@ -223,7 +223,7 @@ priv fn parse_plan_id_arg(args_json: str) -> Result<str, (str, str)> {
 
 /// Dispatches the non-RPC routes among the 25 frozen WS routes. Returns either the JSON result
 /// text or a wire `(error_name, message)` pair.
-pub fn dispatch_route(
+priv fn dispatch_route(
     mut coord: CallCoordinator,
     route: str,
     args_json: str,
@@ -234,13 +234,8 @@ pub fn dispatch_route(
     now_ns: u64,
 ) -> Result<str, (str, str)> needs {
     std.sys.Fs,
-    std.sys.Random,
     std.sys.Clock,
-    std.sys.Poll,
-    std.sys.Net,
     std.sys.Process,
-    std.sys.Env,
-    gateway_fetch.HostResolver,
     gateway_fetch.FetchTls,
 } {
     if route == "utilities/filepicker" {
@@ -353,7 +348,7 @@ pub fn dispatch_route(
             .Err(msg) => return .Err(("ValueError", msg)),
         }
         if coord.plugin_manager_ready {
-            match set_plugin_order_managed(mut coord, order) {
+            match set_plugin_order_managed(mut coord, order, now_ns) {
                 .Ok(result) => return .Ok(result),
                 .Err(err) => return .Err(err),
             }
@@ -377,12 +372,9 @@ pub fn dispatch_route(
             .Ok(next_json) => {
                 coord.settings_json = next_json
                 coord.settings_dirty = true
-                if coord.plugin_manager_ready {
-                    match persist_loader_settings(mut coord) {
-                        .Ok(()) => {}
-                        .Err(err) => return .Err(err),
-                    }
-                }
+                coord.settings_revision = coord.settings_revision + 1u64
+                // Coalesce onto the background settings writer; the reply is deferred until the
+                // writer confirms the durable flush (see `CallCoordinator.handle_call_with`).
                 return .Ok("true")
             }
             .Err(msg) => return .Err(("ValueError", msg)),

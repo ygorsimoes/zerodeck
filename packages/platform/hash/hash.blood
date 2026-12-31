@@ -137,7 +137,7 @@ priv fn sha256_block(block: [u8], state: [u32; 8]) -> [u32; 8] {
 }
 
 /// SHA-256 over a byte slice.
-pub fn sha256(bytes: [u8]) -> [u8; 32] {
+priv fn sha256(bytes: [u8]) -> [u8; 32] {
     let state: [u32; 8] = [
         0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
         0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32,
@@ -309,7 +309,7 @@ pub fn Sha256.new() -> Sha256 {
     }
 }
 
-fn sha256_absorb(mut s: Sha256) -> Sha256 {
+priv fn sha256_absorb(mut s: Sha256) -> Sha256 {
     if s.buf_len == 64u64 {
         s.state = sha256_block(s.buf, s.state)
         s.buf_len = 0u64

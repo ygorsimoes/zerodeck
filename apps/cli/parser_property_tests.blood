@@ -1,0 +1,138 @@
+/// Property and fuzz tests for the public `zerodeck` CLI parser.
+namespace zerodeck_cli
+
+priv fn known_command_name(name: str) -> bool {
+    let names: [str; 21] = [
+        "qam",
+        "status",
+        "restart",
+        "reset-cef",
+        "update",
+        "upgrade",
+        "switch",
+        "rollback",
+        "repair",
+        "doctor",
+        "dashboard",
+        "logs",
+        "backup",
+        "restore",
+        "uninstall",
+        "completions",
+        "bootstrap",
+        "url",
+        "token",
+        "help",
+        "version",
+    ]
+    for candidate in names {
+        if candidate == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cli_parse_fuzz_case(mut t: std.Tape) -> bool {
+    let tokens: [str; 20] = [
+        "qam",
+        "status",
+        "restart",
+        "reset-cef",
+        "update",
+        "upgrade",
+        "switch",
+        "rollback",
+        "repair",
+        "doctor",
+        "logs",
+        "backup",
+        "restore",
+        "uninstall",
+        "completions",
+        "bootstrap",
+        "-h",
+        "--json",
+        "--root",
+        "--",
+    ]
+    let args = Vec.new<str>()
+    let count = t.uint_span(0u64, 9u64)
+    for _ in 0u64..count {
+        if t.pick(4u64) == 0u64 {
+            let raw = if t.bool() { t.ascii(18u64) } else { t.utf8(12u64) }
+            args.push(raw)
+        } else {
+            let idx = t.pick(tokens.len())
+            args.push(tokens[idx].clone())
+        }
+    }
+    match parse(args.view_of()) {
+        .Ok(cmd) => known_command_name(cmd.name()),
+        .Err(err) => {
+            if err.message.is_empty() {
+                return false
+            }
+            let code = err.exit_code.code()
+            code == 2u8 || code == 75u8
+        },
+    }
+}
+
+priv fn cli_flag_fuzz_case(mut t: std.Tape) -> bool {
+    let commands: [str; 8] = [
+        "status",
+        "update",
+        "upgrade",
+        "switch",
+        "logs",
+        "backup",
+        "restore",
+        "bootstrap",
+    ]
+    let flags: [str; 10] = [
+        "--json",
+        "--quiet",
+        "--offline",
+        "--check",
+        "--yes",
+        "--color",
+        "--no-color",
+        "--follow",
+        "--lines",
+        "--full",
+    ]
+    let args = Vec.new<str>()
+    let command = commands[t.pick(commands.len())]
+    if t.bool() {
+        args.push("--root")
+        args.push("/home/deck/.zerodeck")
+    }
+    args.push(command.clone())
+    let flag_count = t.uint_span(0u64, 5u64)
+    for _ in 0u64..flag_count {
+        let flag = flags[t.pick(flags.len())]
+        args.push(flag.clone())
+    }
+    match parse(args.view_of()) {
+        .Ok(cmd) => known_command_name(cmd.name()),
+        .Err(err) => err.message.len() > 0u64 && err.exit_code.code() == 2u8,
+    }
+}
+
+test "arbitrary argv never traps the public parser and success names a real command" {
+    verify.property(name: "cli_parse_fuzz", seed: 0x5EED_C1A1, trials: 128u64) { mut t =>
+        cli_parse_fuzz_case(mut t)
+    }
+}
+
+test "generated subcommand argv with random flags never traps" {
+    verify.property(name: "cli_flag_combination_fuzz", seed: 0x5EED_C1A2, trials: 96u64) { mut t =>
+        cli_flag_fuzz_case(mut t)
+    }
+}
+
+test "seeded CLI parser fuzz corpus" (seed: u64, word: u64) {
+    let t = std.tape.fresh(seed ^ word)
+    assert cli_parse_fuzz_case(mut t)
+}

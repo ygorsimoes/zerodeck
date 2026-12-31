@@ -9,13 +9,13 @@
 namespace steam
 
 /// Cap on diagnostic text emitted by the QAM host (200 UTF-8 scalar values).
-pub const MAX_DIAGNOSTIC_CHARS: u64 = 200u64
+priv const MAX_DIAGNOSTIC_CHARS: u64 = 200u64
 
 /// Canonical id of the single ZeroDeck native QAM tab.
-pub const ZERODECK_TAB_ID: str = "zerodeck-qam"
+priv const ZERODECK_TAB_ID: str = "zerodeck-qam"
 
 /// Default max repeated structural failures per Steam build before the guard blocks it.
-pub const DEFAULT_QAM_GUARD_MAX_FAILURES: u64 = 2u64
+priv const DEFAULT_QAM_GUARD_MAX_FAILURES: u64 = 2u64
 
 /// Truncates `text` to at most `max_chars` UTF-8 scalar values so a page cannot grow
 /// supervisor state or logs without bound.
@@ -37,7 +37,7 @@ pub fn bound_str(text: str, max_chars: u64) -> str {
 }
 
 /// Optional variant of `bound_str` that preserves `.None`.
-pub fn bound_opt_str(value: Option<str>, max_chars: u64) -> Option<str> {
+priv fn bound_opt_str(value: Option<str>, max_chars: u64) -> Option<str> {
     match value {
         .Some(s) => .Some(bound_str(s, max_chars)),
         .None => .None,
@@ -95,7 +95,7 @@ pub fn QamMode.wants_native(mode: QamMode) -> bool {
 /// True when this mode falls back to the overlay surface if native is unavailable or off
 /// (`docs/architecture/adr/0021-native-qam-adapter.md`).
 /// Even in `On` QA mode, structural validation still fails closed.
-pub fn QamMode.allows_overlay_fallback(mode: QamMode) -> bool {
+priv fn QamMode.allows_overlay_fallback(mode: QamMode) -> bool {
     match mode {
         .Off | .Auto => true,
         .On => true,
@@ -111,7 +111,7 @@ pub enum QamSurface {
 }
 
 /// Stable lowercase wire name for `QamSurface`.
-pub fn QamSurface.as_str(surface: QamSurface) -> str {
+priv fn QamSurface.as_str(surface: QamSurface) -> str {
     match surface {
         .None => "none",
         .Native => "native",
@@ -130,7 +130,7 @@ pub enum QamPhase {
 }
 
 /// Stable lowercase wire name for `QamPhase`.
-pub fn QamPhase.as_str(phase: QamPhase) -> str {
+priv fn QamPhase.as_str(phase: QamPhase) -> str {
     match phase {
         .Waiting => "waiting",
         .Prepared => "prepared",
@@ -177,7 +177,7 @@ pub fn QamStatus.normalize(qam: QamStatus) -> QamStatus {
 
 /// Mode bound to a single injection attempt.
 @derive(Eq)
-pub struct InjectionMode {
+priv struct InjectionMode {
     pub attempt: str,
     pub mode: QamMode,
 }
@@ -224,17 +224,17 @@ pub fn QamModeState.version(s: QamModeState) -> u64 {
 }
 
 /// Mode of the last successfully injected attempt, if any.
-pub fn QamModeState.injected(s: QamModeState) -> Option<InjectionMode> {
+priv fn QamModeState.injected(s: QamModeState) -> Option<InjectionMode> {
     s.injected.clone()
 }
 
 /// Mode confirmed by the frontend for the matching injection attempt, if any.
-pub fn QamModeState.confirmed(s: QamModeState) -> Option<InjectionMode> {
+priv fn QamModeState.confirmed(s: QamModeState) -> Option<InjectionMode> {
     s.confirmed.clone()
 }
 
 /// Mode selected for the in-flight injection attempt not yet resolved.
-pub fn QamModeState.pending_injection(s: QamModeState) -> Option<InjectionMode> {
+priv fn QamModeState.pending_injection(s: QamModeState) -> Option<InjectionMode> {
     s.pending_injection.clone()
 }
 
@@ -250,7 +250,7 @@ pub fn QamModeState.set_mode(mut s: QamModeState, mode: QamMode) -> bool {
 
 /// Applies a raw mode string update (normalizing unknowns to `Auto`).
 /// Returns `true` when the effective mode value changed.
-pub fn QamModeState.set_mode_raw(mut s: QamModeState, raw: str) -> bool {
+priv fn QamModeState.set_mode_raw(mut s: QamModeState, raw: str) -> bool {
     s.set_mode(QamMode.normalize(raw))
 }
 
@@ -319,7 +319,7 @@ pub fn QamModeState.needs_reinject(s: QamModeState) -> bool {
 }
 
 /// Returns the confirmed mode only when the CEF machine is `Active` and on the same attempt.
-pub fn QamModeState.active_mode(
+priv fn QamModeState.active_mode(
     s: QamModeState,
     cef_is_active: bool,
     current_attempt: Option<str>,
@@ -362,7 +362,7 @@ pub fn QamModeState.snapshot(
 /// Decision for whether an incoming injection reuses an existing page mount or tears it down
 /// and replaces it.
 @derive(Copy, Eq)
-pub enum BootstrapReuseDecision {
+priv enum BootstrapReuseDecision {
     /// Active mount matches context, daemon instance and effective mode: update attempt in place.
     ReuseActive,
     /// Any mismatch or non-active mount: dispatch teardown (`zerodeck:bootstrap-retry`) and replace.
@@ -370,7 +370,7 @@ pub enum BootstrapReuseDecision {
 }
 
 /// Reuses an active mount only when context, daemon instance and effective mode all match.
-pub fn decide_bootstrap_reuse(
+priv fn decide_bootstrap_reuse(
     existing_active: bool,
     existing_context: str,
     existing_instance: str,
@@ -393,7 +393,7 @@ pub fn decide_bootstrap_reuse(
 /// Outcome of restoring a transactional renderer patch
 /// (`frontend/src/steam/patch.ts:62-72`).
 @derive(Copy, Eq)
-pub enum RestoreOutcome {
+priv enum RestoreOutcome {
     /// The slot was still owned by `token`, so the original property reference was restored.
     Restored,
     /// The handle was already restored or superseded; retained wrapper stays inert.
@@ -516,7 +516,7 @@ pub fn TabList.remove_owned(mut list: TabList, tab_id: str) -> bool {
 
 /// Result of attempting to mount a panel root (`frontend/src/qam/host.ts:101-156`).
 @derive(Copy, Eq)
-pub enum MountOutcome {
+priv enum MountOutcome {
     /// Mounted a fresh single root owned by `generation`.
     Mounted { generation: u64 },
     /// A root is already mounted; reused without creating a duplicate root.
@@ -609,7 +609,7 @@ pub fn QamGuard.failures(g: QamGuard) -> u64 {
     g.failures
 }
 
-fn QamGuard.observe_build(mut g: QamGuard, build: Option<str>) {
+priv fn QamGuard.observe_build(mut g: QamGuard, build: Option<str>) {
     match build {
         .None => {}
         .Some(next) => {
@@ -653,7 +653,7 @@ pub fn QamGuard.record_success(mut g: QamGuard) {
 }
 
 /// Clears failure count, blocked build, and observed build identity.
-pub fn QamGuard.reset(mut g: QamGuard) {
+priv fn QamGuard.reset(mut g: QamGuard) {
     g.failures = 0u64
     g.blocked_build = .None
     g.build = .None

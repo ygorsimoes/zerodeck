@@ -8,7 +8,6 @@
 namespace notify
 
 /// Linux `sockaddr_un`: two-byte family followed by `char sun_path[108]`.
-@derive(Copy)
 @repr(C)
 priv struct UnixSockAddr {
     family: u16,

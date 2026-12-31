@@ -2,7 +2,7 @@
 namespace steam_bundle
 
 /// Rejects CDP methods outside the supervisor's strict allowlist.
-pub fn ensure_allowed_method(method: str) -> Result<(), steam.CefError> {
+priv fn ensure_allowed_method(method: str) -> Result<(), steam.CefError> {
     if method == CDP_ALLOWED_METHOD {
         .Ok(())
     } else {
@@ -38,7 +38,7 @@ pub fn build_runtime_evaluate_command(
 
 /// Parsed outcome of a matching CDP `Runtime.evaluate` reply.
 @derive(Eq)
-pub enum CdpEvalOutcome {
+priv enum CdpEvalOutcome {
     /// Clean evaluation with no protocol error or JS exception.
     Ok,
     /// Top-level JSON-RPC `error` object (`code` and `message`).

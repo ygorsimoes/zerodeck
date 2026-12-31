@@ -73,7 +73,7 @@ pub layer LiteralResolver: HostResolver {
     }
 
     fn resolve_poll(_job: ResolveJob) -> ResolvePoll {
-        .Failed { err: ResolveError { host: "".clone(), detail: "no pending resolution".clone() } }
+        .Failed { err: ResolveError { host: "", detail: "no pending resolution" } }
     }
 
     fn resolve_cancel(_job: ResolveJob) {}
@@ -111,7 +111,7 @@ pub layer StaticResolver(entries: Vec<DnsEntry>): HostResolver {
     }
 
     fn resolve_poll(_job: ResolveJob) -> ResolvePoll {
-        .Failed { err: ResolveError { host: "".clone(), detail: "no pending resolution".clone() } }
+        .Failed { err: ResolveError { host: "", detail: "no pending resolution" } }
     }
 
     fn resolve_cancel(_job: ResolveJob) {}

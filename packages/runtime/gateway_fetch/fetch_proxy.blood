@@ -1,6 +1,6 @@
 /// Streaming `/fetch?fetch_url=<url>` HTTP/1.1 proxy server adapter.
 ///
-/// `pkg/http` 0.0.26 streaming limitation (documented for review):
+/// `pkg/http` 0.0.28 streaming limitation (documented for review):
 /// - `http.App` returns a single buffered `http.Response`.
 /// - `http.Handler` writes into one request `tx` buffer flushed after `handle` returns.
 /// - `http.StreamApp` / `http.StreamHandler` expose `StartSse` (`push_sse_raw`, SSE-only with no
@@ -34,7 +34,7 @@ pub struct FetchOutcome {
 
 /// Early `http.Handler.check_head` guard returning `Some(413)` when `Content-Length` exceeds
 /// `max_body_bytes` (default `16 MiB`), before buffering the request body.
-pub fn check_fetch_head(head: http.RequestHead, max_body_bytes: u64) -> Option<u16> {
+priv fn check_fetch_head(head: http.RequestHead, max_body_bytes: u64) -> Option<u16> {
     if head.content_length > max_body_bytes {
         .Some(413u16)
     } else {
@@ -42,38 +42,14 @@ pub fn check_fetch_head(head: http.RequestHead, max_body_bytes: u64) -> Option<u
     }
 }
 
-priv fn hex_val(b: u8) -> Option<u8> {
-    if b >= 48u8 && b <= 57u8 {
-        .Some(b - 48u8)
-    } else if b >= 65u8 && b <= 70u8 {
-        .Some(b - 55u8)
-    } else if b >= 97u8 && b <= 102u8 {
-        .Some(b - 87u8)
-    } else {
-        .None
-    }
-}
-
 /// Percent-decodes a query component (`%XX` -> byte; leaves other bytes intact).
-pub fn percent_decode(raw: [u8]) -> Option<str> {
-    let out = std.bytes.Bytes.with_capacity(raw.len())
-    let i: u64 = 0u64
-    while i < raw.len() {
-        let b = raw[i]
-        if b == 37u8 {
-            if i + 2u64 >= raw.len() {
-                return .None
-            }
-            let .Some(hi) = hex_val(raw[i + 1u64]) else { return .None }
-            let .Some(lo) = hex_val(raw[i + 2u64]) else { return .None }
-            out.push_byte((hi << 4u8) | lo)
-            i = i + 3u64
-        } else {
-            out.push_byte(b)
-            i = i + 1u64
-        }
+priv fn percent_decode(raw: [u8]) -> Option<str> {
+    let decoded = try {
+        std.enc.percent_decode_bytes(raw)?
+    } catch {
+        std.Malformed { .. } => return .None,
     }
-    match (try std.bytes.to_str(out.view_of())) {
+    match (try std.bytes.to_str(decoded.view_of())) {
         .Ok(s) => .Some(s.clone()),
         .Err(_) => .None,
     }
@@ -359,7 +335,7 @@ priv fn read_request_body_bounded(
 
 /// Handles one incoming HTTP/1.1 `/fetch` proxy connection end-to-end with zero whole-body
 /// response buffering. Closes `client_fd` before returning.
-pub fn handle_fetch_fd(
+priv fn handle_fetch_fd(
     move client_fd: std.os.Fd,
     cfg: FetchConfig,
     date: [u8],

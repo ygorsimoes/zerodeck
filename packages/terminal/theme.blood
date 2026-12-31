@@ -31,7 +31,7 @@ pub struct Theme {
 ///
 /// `Auto` follows the terminal facts (stdout TTY, non-empty `NO_COLOR`, `TERM=dumb`, non-empty `CI`);
 /// `Always` forces color for explicit `--color`; `Never` disables it for `--no-color` or
-/// non-interactive output. `std.sys.ColorMode.is_enabled` in Blood 0.0.26 requires
+/// non-interactive output. `std.sys.ColorMode.is_enabled` in Blood 0.0.28 requires
 /// `{ std.sys.Env, std.sys.Stdio, std.os.Libc }` caps, so this pure package keeps its own policy
 /// and hosts pass the real environment/TTY facts; `packages/terminal` stays `caps: []`.
 @derive(Copy, Eq)
@@ -42,11 +42,11 @@ pub enum ColorMode {
 }
 
 /// Red channel of the ZeroDeck brand accent (true-color SGR).
-pub const BRAND_ACCENT_R: u8 = 255u8
+priv const BRAND_ACCENT_R: u8 = 255u8
 /// Green channel of the ZeroDeck brand accent (true-color SGR).
-pub const BRAND_ACCENT_G: u8 = 90u8
+priv const BRAND_ACCENT_G: u8 = 90u8
 /// Blue channel of the ZeroDeck brand accent (true-color SGR).
-pub const BRAND_ACCENT_B: u8 = 31u8
+priv const BRAND_ACCENT_B: u8 = 31u8
 
 /// Builds a theme for an explicit color decision.
 pub fn Theme.resolve(colored: bool) -> Theme {
@@ -110,7 +110,7 @@ pub fn Theme.paint(t: Theme, style: Style, text: str) -> str {
     "${prefix}${text}${RESET}"
 }
 
-fn count_leading_spaces(line: str) -> u64 {
+priv fn count_leading_spaces(line: str) -> u64 {
     let n = 0u64
     while n < line.len && line.byte(n) == 32u8 {
         n = n + 1u64
@@ -118,7 +118,7 @@ fn count_leading_spaces(line: str) -> u64 {
     n
 }
 
-fn find_double_space(text: str) -> Option<u64> {
+priv fn find_double_space(text: str) -> Option<u64> {
     if text.len < 3u64 {
         return .None
     }
@@ -133,15 +133,15 @@ fn find_double_space(text: str) -> Option<u64> {
     .None
 }
 
-fn style_help_line(t: Theme, line: str, first: bool) -> str {
+priv fn style_help_line(t: Theme, line: str, first: bool) -> str {
     if line.len == 0u64 {
-        return "".clone()
+        return ""
     }
     if first {
         return t.paint(.Accent, line)
     }
     if line.starts_with("Usage:") {
-        let head = t.paint(.Info, "Usage:".clone())
+        let head = t.paint(.Info, "Usage:")
         return "${head}${line[6u64..line.len].clone()}"
     }
     let indent = count_leading_spaces(line.clone())
@@ -205,21 +205,21 @@ pub fn Theme.style_help(t: Theme, text: str) -> str {
     out
 }
 
-fn is_hint_label(trimmed: str) -> bool {
+priv fn is_hint_label(trimmed: str) -> bool {
     trimmed.starts_with("next:")
         || trimmed.starts_with("fix:")
         || trimmed.starts_with("hint:")
         || trimmed.starts_with("tip:")
 }
 
-fn style_error_line(t: Theme, line: str, first: bool) -> str {
+priv fn style_error_line(t: Theme, line: str, first: bool) -> str {
     if first && line.len > 0u64 {
         return t.paint(.Danger, line)
     }
     let indent = count_leading_spaces(line.clone())
     let trimmed = line[indent..line.len].clone()
     if trimmed.len == 0u64 {
-        return "".clone()
+        return ""
     }
     if is_hint_label(trimmed) {
         let label_len: u64 = if trimmed.starts_with("next:") || trimmed.starts_with("hint:") {
@@ -269,27 +269,27 @@ pub fn Theme.style_error(t: Theme, text: str) -> str {
 pub fn Theme.sgr(t: Theme, style: Style) -> str {
     if !t.colored {
         return match style {
-            .Normal | .Ok | .Info | .Preview => "".clone()
-            .Accent | .Title | .Header => "\x1b[1m".clone()
-            .Warn | .Danger => "\x1b[1m".clone()
-            .Muted | .Border => "\x1b[2m".clone()
-            .Selection => "\x1b[7m".clone()
+            .Normal | .Ok | .Info | .Preview => ""
+            .Accent | .Title | .Header => "\x1b[1m"
+            .Warn | .Danger => "\x1b[1m"
+            .Muted | .Border => "\x1b[2m"
+            .Selection => "\x1b[7m"
         }
     }
     match style {
-        .Normal => "".clone(),
-        .Accent | .Title => "\x1b[1;38;2;255;90;31m".clone(),
-        .Ok => "\x1b[38;2;63;185;80m".clone(),
-        .Warn => "\x1b[1;38;2;210;153;34m".clone(),
-        .Danger => "\x1b[1;38;2;248;81;73m".clone(),
-        .Info => "\x1b[38;2;88;166;255m".clone(),
-        .Preview => "\x1b[2;38;2;188;140;255m".clone(),
-        .Muted => "\x1b[2;38;2;139;148;158m".clone(),
-        .Selection => "\x1b[1;38;2;255;255;255;48;2;48;54;61m".clone(),
-        .Header => "\x1b[1;38;2;255;255;255m".clone(),
-        .Border => "\x1b[38;2;48;54;61m".clone(),
+        .Normal => "",
+        .Accent | .Title => "\x1b[1;38;2;255;90;31m",
+        .Ok => "\x1b[38;2;63;185;80m",
+        .Warn => "\x1b[1;38;2;210;153;34m",
+        .Danger => "\x1b[1;38;2;248;81;73m",
+        .Info => "\x1b[38;2;88;166;255m",
+        .Preview => "\x1b[2;38;2;188;140;255m",
+        .Muted => "\x1b[2;38;2;139;148;158m",
+        .Selection => "\x1b[1;38;2;255;255;255;48;2;48;54;61m",
+        .Header => "\x1b[1;38;2;255;255;255m",
+        .Border => "\x1b[38;2;48;54;61m",
     }
 }
 
 /// Reset sequence emitted between style runs.
-pub const RESET: str = "\x1b[0m"
+priv const RESET: str = "\x1b[0m"

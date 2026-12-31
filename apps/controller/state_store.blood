@@ -6,33 +6,33 @@
 namespace controller
 
 /// Relative directory holding controller-private state under the update root.
-pub const STATE_DIR: str = "state"
+priv const STATE_DIR: str = "state"
 /// Relative path of the primary persisted update state document.
-pub const UPDATE_STATE_FILE: str = "state/update.json"
+priv const UPDATE_STATE_FILE: str = "state/update.json"
 /// Relative path of the world-readable public status sidecar.
-pub const PUBLIC_STATUS_FILE: str = "public-status.json"
+priv const PUBLIC_STATUS_FILE: str = "public-status.json"
 /// Relative path of the monotonic trust state (`state/trust.json`).
-pub const TRUST_STATE_FILE: str = "state/trust.json"
+priv const TRUST_STATE_FILE: str = "state/trust.json"
 /// Relative path of the cached update check result.
-pub const UPDATE_CHECK_FILE: str = "state/update-check.json"
+priv const UPDATE_CHECK_FILE: str = "state/update-check.json"
 /// Relative path of the persisted native QAM mode selection.
-pub const QAM_MODE_FILE: str = "state/qam-mode.json"
+priv const QAM_MODE_FILE: str = "state/qam-mode.json"
 /// Relative path of the native QAM runtime mode record.
-pub const QAM_RUNTIME_FILE: str = "state/qam-mode-runtime.json"
+priv const QAM_RUNTIME_FILE: str = "state/qam-mode-runtime.json"
 /// Relative path of the single-slot apply request consumed by the host transaction.
-pub const APPLY_REQUEST_FILE: str = "state/apply.json"
+priv const APPLY_REQUEST_FILE: str = "state/apply.json"
 /// Relative path of the active-generation pointer file.
-pub const CURRENT_FILE: str = "current"
+priv const CURRENT_FILE: str = "current"
 /// Relative directory holding immutable installed generations.
-pub const GENERATIONS_DIR: str = "generations"
+priv const GENERATIONS_DIR: str = "generations"
 /// Byte ceiling accepted when reading or writing the update state document.
-pub const MAX_STATE_FILE_BYTES: u64 = 2u64 * 1024u64 * 1024u64
+priv const MAX_STATE_FILE_BYTES: u64 = 2u64 * 1024u64 * 1024u64
 /// Byte ceiling for small controller metadata files.
-pub const MAX_SMALL_FILE_BYTES: u64 = 1024u64 * 1024u64
+priv const MAX_SMALL_FILE_BYTES: u64 = 1024u64 * 1024u64
 /// Mode for root-owned files that may contain private state or credentials.
-pub const PRIVATE_MODE: u32 = 0o600u32
+priv const PRIVATE_MODE: u32 = 0o600u32
 /// Mode for deliberately public, world-readable status snapshots.
-pub const PUBLIC_MODE: u32 = 0o644u32
+priv const PUBLIC_MODE: u32 = 0o644u32
 
 /// Failures from reading or writing the controller state files.
 @derive(Eq)
@@ -86,63 +86,63 @@ priv fn map_io(path: str, err: std.sys.IoError) -> StoreError {
 }
 
 /// Absolute path of `state/update.json` under `root`.
-pub fn state_path(root: str) -> str {
+priv fn state_path(root: str) -> str {
     std.path.join_in(.Posix, root, UPDATE_STATE_FILE)
 }
 
 /// Absolute path of the public status sidecar under `root`.
-pub fn public_status_path(root: str) -> str {
+priv fn public_status_path(root: str) -> str {
     std.path.join_in(.Posix, root, PUBLIC_STATUS_FILE)
 }
 
 /// Absolute path of `state/trust.json` under `root`.
-pub fn trust_path(root: str) -> str {
+priv fn trust_path(root: str) -> str {
     std.path.join_in(.Posix, root, TRUST_STATE_FILE)
 }
 
 /// Absolute path of the cached update-check document under `root`.
-pub fn update_check_path(root: str) -> str {
+priv fn update_check_path(root: str) -> str {
     std.path.join_in(.Posix, root, UPDATE_CHECK_FILE)
 }
 
 /// Absolute path of the persisted QAM mode selection under `root`.
-pub fn qam_mode_path(root: str) -> str {
+priv fn qam_mode_path(root: str) -> str {
     std.path.join_in(.Posix, root, QAM_MODE_FILE)
 }
 
 /// Absolute path of the QAM runtime mode record under `root`.
-pub fn qam_runtime_path(root: str) -> str {
+priv fn qam_runtime_path(root: str) -> str {
     std.path.join_in(.Posix, root, QAM_RUNTIME_FILE)
 }
 
 /// Absolute path of the single-slot apply request under `root`.
-pub fn apply_request_path(root: str) -> str {
+priv fn apply_request_path(root: str) -> str {
     std.path.join_in(.Posix, root, APPLY_REQUEST_FILE)
 }
 
 /// Absolute path of the active-generation pointer file under `root`.
-pub fn current_path(root: str) -> str {
+priv fn current_path(root: str) -> str {
     std.path.join_in(.Posix, root, CURRENT_FILE)
 }
 
 /// Absolute path of `state/last-committed`, the transaction commit marker.
-pub fn marker_path(root: str) -> str {
+priv fn marker_path(root: str) -> str {
     std.path.join_in(.Posix, root, "state/last-committed")
 }
 
 /// Absolute path of one immutable generation directory under `root/generations`.
-pub fn generation_dir(root: str, generation: state.GenerationId) -> str {
+priv fn generation_dir(root: str, generation: state.GenerationId) -> str {
     std.path.join_in(.Posix, std.path.join_in(.Posix, root, GENERATIONS_DIR), generation.as_str())
 }
 
 /// Absolute path of the authenticated integrity inventory for a generation.
-pub fn integrity_path(root: str, generation: state.GenerationId) -> str {
+priv fn integrity_path(root: str, generation: state.GenerationId) -> str {
     let path = std.path.join_in(.Posix, root, "state/integrity")
     std.path.join_in(.Posix, path, "${generation.as_str()}.json")
 }
 
 /// Reads an optional regular file with an explicit byte ceiling, refusing symlinks and specials.
-pub fn read_optional_bytes(path: str, max_bytes: u64) -> Result<Option<Vec<u8>>, StoreError> needs { std.sys.Fs } {
+priv fn read_optional_bytes(path: str, max_bytes: u64) -> Result<Option<Vec<u8>>, StoreError> needs { std.sys.Fs } {
     let observed: Result<std.sys.Stat, StoreError> = try {
         let st = std.sys.Fs.lstat(path.clone())?
         .Ok(st)
@@ -179,14 +179,14 @@ pub fn read_optional_bytes(path: str, max_bytes: u64) -> Result<Option<Vec<u8>>,
     }
 }
 
-fn write_secret_bytes(path: str, bytes: [u8]) -> Result<(), StoreError> needs { std.sys.Fs } {
+priv fn write_secret_bytes(path: str, bytes: [u8]) -> Result<(), StoreError> needs { std.sys.Fs } {
     match host_fs.write_file_durable(path.clone(), bytes, PRIVATE_MODE, true) {
         .Ok(()) => .Ok(()),
         .Err(err) => .Err(.Io { path: path.clone(), kind: .Invalid }),
     }
 }
 
-fn write_public_bytes(path: str, bytes: [u8]) -> Result<(), StoreError> needs { std.sys.Fs } {
+priv fn write_public_bytes(path: str, bytes: [u8]) -> Result<(), StoreError> needs { std.sys.Fs } {
     match host_fs.write_file_durable(path.clone(), bytes, PUBLIC_MODE, false) {
         .Ok(()) => .Ok(()),
         .Err(err) => .Err(.Io { path: path.clone(), kind: .Invalid }),
@@ -194,7 +194,7 @@ fn write_public_bytes(path: str, bytes: [u8]) -> Result<(), StoreError> needs { 
 }
 
 /// Reads `state/update.json`, returning `None` only when the file is absent.
-pub fn read_state(root: str) -> Result<Option<state.UpdateState>, StoreError> needs { std.sys.Fs } {
+priv fn read_state(root: str) -> Result<Option<state.UpdateState>, StoreError> needs { std.sys.Fs } {
     let path = state_path(root.clone())
     let bytes = match read_optional_bytes(path.clone(), MAX_STATE_FILE_BYTES)? {
         .Some(b) => b,
@@ -212,7 +212,7 @@ pub fn read_state(root: str) -> Result<Option<state.UpdateState>, StoreError> ne
 }
 
 /// Reads the persisted update state or returns an empty v2 document.
-pub fn read_state_or_empty(root: str) -> Result<state.UpdateState, StoreError> needs { std.sys.Fs } {
+priv fn read_state_or_empty(root: str) -> Result<state.UpdateState, StoreError> needs { std.sys.Fs } {
     match read_state(root) {
         .Ok(.Some(state)) => .Ok(state),
         .Ok(.None) => .Ok(state.empty()),
@@ -221,9 +221,9 @@ pub fn read_state_or_empty(root: str) -> Result<state.UpdateState, StoreError> n
 }
 
 /// Writes `state/update.json` atomically (mode `0600`) and refreshes the public sidecar.
-pub fn write_state(root: str, value: state.UpdateState) -> Result<(), StoreError> needs { std.sys.Fs, std.sys.Clock } {
+priv fn write_state(root: str, value: state.UpdateState) -> Result<(), StoreError> needs { std.sys.Fs, std.sys.Clock } {
     let path = state_path(root.clone())
-    let bytes = state.to_bytes(value.clone())
+    let bytes = state.to_bytes(value)
     write_secret_bytes(path, bytes.view_of())?
     // Best-effort public snapshot refresh; a sidecar failure must not make a durable state
     // transition fail.
@@ -232,7 +232,7 @@ pub fn write_state(root: str, value: state.UpdateState) -> Result<(), StoreError
 }
 
 /// Rewrites the public-status sidecar for an existing state file.
-pub fn refresh_public_status(root: str) -> Result<(), StoreError> needs { std.sys.Fs, std.sys.Clock } {
+priv fn refresh_public_status(root: str) -> Result<(), StoreError> needs { std.sys.Fs, std.sys.Clock } {
     match read_state(root.clone()) {
         .Ok(.Some(state)) => {
             write_status_sidecar_best_effort(root, state)
@@ -244,30 +244,30 @@ pub fn refresh_public_status(root: str) -> Result<(), StoreError> needs { std.sy
 }
 
 /// Parses a 64-character lowercase hex generation digest without shadowing the `state` package.
-pub fn ops_parse_generation_id(raw: str) -> Option<state.GenerationId> {
+priv fn ops_parse_generation_id(raw: str) -> Option<state.GenerationId> {
     state.parse_generation_id(raw)
 }
 
 /// Reads the active-generation pointer, returning `None` when absent, unreadable, or malformed.
-pub fn read_current(root: str) -> Option<state.GenerationId> needs { std.sys.Fs } {
+priv fn read_current(root: str) -> Option<state.GenerationId> needs { std.sys.Fs } {
     let path = current_path(root)
     let raw = try {
         std.sys.Fs.read_text(path)?
     } catch {
-        _ => return .None,
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
     }
     state.parse_generation_id(raw.trim().clone())
 }
 
 /// Writes the active-generation pointer atomically with private permissions.
-pub fn write_current(root: str, generation: state.GenerationId) -> Result<(), StoreError> needs { std.sys.Fs } {
+priv fn write_current(root: str, generation: state.GenerationId) -> Result<(), StoreError> needs { std.sys.Fs } {
     let text = "${generation.as_str()}\n"
     let bytes = std.bytes.of_str(text)
     write_secret_bytes(current_path(root), bytes.view_of())
 }
 
 /// Reads `state/last-committed` (canonical UUID text + newline) when present.
-pub fn read_last_committed(root: str) -> Result<Option<str>, StoreError> needs { std.sys.Fs } {
+priv fn read_last_committed(root: str) -> Result<Option<str>, StoreError> needs { std.sys.Fs } {
     let path = marker_path(root)
     let bytes = match read_optional_bytes(path.clone(), 1024u64)? {
         .Some(b) => b,
@@ -286,14 +286,14 @@ pub fn read_last_committed(root: str) -> Result<Option<str>, StoreError> needs {
 }
 
 /// Writes `state/last-committed` atomically with the canonical UUID and newline.
-pub fn write_last_committed(root: str, id: std.Uuid) -> Result<(), StoreError> needs { std.sys.Fs } {
+priv fn write_last_committed(root: str, id: std.Uuid) -> Result<(), StoreError> needs { std.sys.Fs } {
     let text = "${id.text()}\n"
     let bytes = std.bytes.of_str(text)
     write_secret_bytes(marker_path(root), bytes.view_of())
 }
 
 /// Reads `state/trust.json`, defaulting to an empty monotonic trust state when absent.
-pub fn read_trust(root: str) -> Result<trust.TrustState, StoreError> needs { std.sys.Fs } {
+priv fn read_trust(root: str) -> Result<trust.TrustState, StoreError> needs { std.sys.Fs } {
     let path = trust_path(root)
     let bytes = match read_optional_bytes(path.clone(), trust.MAX_TRUST_BYTES)? {
         .Some(b) => b,
@@ -310,13 +310,13 @@ pub fn read_trust(root: str) -> Result<trust.TrustState, StoreError> needs { std
 }
 
 /// Writes `state/trust.json` atomically as root-only state.
-pub fn write_trust(root: str, state: trust.TrustState) -> Result<(), StoreError> needs { std.sys.Fs } {
+priv fn write_trust(root: str, state: trust.TrustState) -> Result<(), StoreError> needs { std.sys.Fs } {
     let bytes = trust.to_bytes(state)
     write_secret_bytes(trust_path(root), bytes.view_of())
 }
 
 /// Reads a bounded optional text file (`root`-relative path already resolved by caller).
-pub fn read_text_optional(path: str, max_bytes: u64) -> Result<Option<str>, StoreError> needs { std.sys.Fs } {
+priv fn read_text_optional(path: str, max_bytes: u64) -> Result<Option<str>, StoreError> needs { std.sys.Fs } {
     let bytes = match read_optional_bytes(path.clone(), max_bytes)? {
         .Some(b) => b,
         .None => return .Ok(.None),
@@ -330,7 +330,7 @@ pub fn read_text_optional(path: str, max_bytes: u64) -> Result<Option<str>, Stor
 }
 
 /// Writes a public (`0644`) JSON text file atomically; used for `public-status.json`.
-pub fn write_public_text(path: str, text: str) -> Result<(), StoreError> needs { std.sys.Fs } {
+priv fn write_public_text(path: str, text: str) -> Result<(), StoreError> needs { std.sys.Fs } {
     let bytes = std.bytes.of_str(text)
     write_public_bytes(path, bytes.view_of())
 }
@@ -350,7 +350,7 @@ pub struct GenerationReleaseInfo {
 
 /// Parses `release.json`, returning `(version, build_id, data_schema)` or `None` when malformed;
 /// a missing or invalid `data_schema` falls back to the current schema.
-pub fn parse_generation_manifest(bytes: [u8]) -> Option<(str, str, u32)> {
+priv fn parse_generation_manifest(bytes: [u8]) -> Option<(str, str, u32)> {
     let value = try {
         std.json.Value.parse_bytes(bytes)?
     } catch {
@@ -377,8 +377,8 @@ pub fn parse_generation_manifest(bytes: [u8]) -> Option<(str, str, u32)> {
 }
 
 /// Opens and validates a generation directory (mirrors `GenerationStore::verify_generation`).
-pub fn read_generation_release(root: str, generation: state.GenerationId) -> Option<GenerationReleaseInfo> needs { std.sys.Fs } {
-    let dir = generation_dir(root, generation.clone())
+priv fn read_generation_release(root: str, generation: state.GenerationId) -> Option<GenerationReleaseInfo> needs { std.sys.Fs } {
+    let dir = generation_dir(root, generation)
     let layout = match storage.GenerationLayout.open(dir.clone()) {
         .Ok(layout) => layout,
         .Err(_) => return .None,
@@ -397,14 +397,14 @@ pub fn read_generation_release(root: str, generation: state.GenerationId) -> Opt
 }
 
 /// Appends the active reference to a public status document (helper for status.blood).
-pub fn read_installed_identity(root: str, state: state.UpdateState) -> Option<(str, str, str)> needs { std.sys.Fs } {
+priv fn read_installed_identity(root: str, state: state.UpdateState) -> Option<(str, str, str)> needs { std.sys.Fs } {
     let .Some(confirmed) = state.confirmed.clone() else { return .None }
-    let info = read_generation_release(root, confirmed.generation.clone())?
+    let info = read_generation_release(root, confirmed.generation)?
     .Some((info.version, info.build_id, confirmed.generation.as_str()))
 }
 
 /// Converts controller state.Channel to the pure `trust.Channel` domain type.
-pub fn to_trust_channel(channel: state.Channel) -> trust.Channel {
+priv fn to_trust_channel(channel: state.Channel) -> trust.Channel {
     match channel {
         .Stable => .Stable,
         .Beta => .Beta,
@@ -413,7 +413,7 @@ pub fn to_trust_channel(channel: state.Channel) -> trust.Channel {
 }
 
 /// Converts a pure `trust.Channel` domain type back to controller state's channel enum.
-pub fn from_trust_channel(channel: trust.Channel) -> state.Channel {
+priv fn from_trust_channel(channel: trust.Channel) -> state.Channel {
     match channel {
         .Stable => .Stable,
         .Beta => .Beta,
@@ -423,7 +423,7 @@ pub fn from_trust_channel(channel: trust.Channel) -> state.Channel {
 
 /// Projects controller state's selection into the pure trust selection model; pinned identity
 /// loses its tag because the trust package tracks only version and build id.
-pub fn to_trust_selection(selection: state.Selection) -> trust.Selection {
+priv fn to_trust_selection(selection: state.Selection) -> trust.Selection {
     let owned = selection.clone()
     match move owned {
         .Unknown => trust.Selection.Unknown,
@@ -437,7 +437,7 @@ pub fn to_trust_selection(selection: state.Selection) -> trust.Selection {
 }
 
 /// Converts a pure trust selection back to controller state, dropping any trust-side tag.
-pub fn from_trust_selection(selection: trust.Selection) -> state.Selection {
+priv fn from_trust_selection(selection: trust.Selection) -> state.Selection {
     let owned = selection.clone()
     match move owned {
         .Unknown => state.Selection.Unknown,
@@ -449,13 +449,13 @@ pub fn from_trust_selection(selection: trust.Selection) -> state.Selection {
 }
 
 /// Trust floor for one channel, read from `state/trust.json`.
-pub fn trust_channel_floor(root: str, channel: state.Channel) -> Result<u64, StoreError> needs { std.sys.Fs } {
+priv fn trust_channel_floor(root: str, channel: state.Channel) -> Result<u64, StoreError> needs { std.sys.Fs } {
     let state = read_trust(root)?
     .Ok(trust.channel_floor(state, to_trust_channel(channel)))
 }
 
 /// Trust floor for one exact-release descriptor tag, read from `state/trust.json`.
-pub fn trust_descriptor_floor(root: str, tag: str) -> Result<u64, StoreError> needs { std.sys.Fs } {
+priv fn trust_descriptor_floor(root: str, tag: str) -> Result<u64, StoreError> needs { std.sys.Fs } {
     let state = read_trust(root)?
     .Ok(trust.descriptor_floor(state, tag))
 }

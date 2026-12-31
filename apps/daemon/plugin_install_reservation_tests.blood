@@ -32,10 +32,10 @@ priv fn pir_prepare(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 
 priv fn pir_coord(root: str) -> CallCoordinator needs { std.sys.Fs } {
     let coord = CallCoordinator.new()
-    coord.version = "0.1.7".clone()
-    coord.build_id = "pir".clone()
-    coord.invocation_id = "pir".clone()
-    coord.settings_json = "{}".clone()
+    coord.version = "0.1.7"
+    coord.build_id = "pir"
+    coord.invocation_id = "pir"
+    coord.settings_json = "{}"
     coord.filepicker_home = root.clone()
     coord.filepicker_roots = [root.clone()]
     coord.plugins = Vec.new<DiscoveredPlugin>()
@@ -62,7 +62,7 @@ priv fn pir_fixture_zip(root: str) -> (str, str) needs { std.sys.Fs } fails { st
     std.sys.Fs.write(zip.clone(), bytes)?
     pir_chmod(zip.clone(), 0o644u32)
     let zip_bytes = std.sys.Fs.read(zip.clone())?
-    let sha = archives.sha256_hex(zip_bytes.view_of())
+    let sha = hash.sha256_hex(zip_bytes.view_of())
     (zip, sha)
 }
 
@@ -75,10 +75,10 @@ priv fn pir_req(
     InstallRequest {
         url_or_path: zip.clone(),
         is_remote: false,
-        expected_name: .Some("FixturePlug".clone()),
+        expected_name: .Some("FixturePlug"),
         expected_version: .Some(version.clone()),
         sha256: .Some(sha.clone()),
-        install_type: "local".clone(),
+        install_type: "local",
         user_confirmed: true,
         directory_hint: hint.clone(),
     }
@@ -86,10 +86,10 @@ priv fn pir_req(
 
 priv fn pir_key(id: u64) -> replay.DedupKey {
     replay.DedupKey {
-        scope: replay.SyncScope.Session("pir".clone()),
+        scope: replay.SyncScope.Session("pir"),
         id,
-        route: "loader/install_plugin".clone(),
-        args_key: "[]".clone(),
+        route: "loader/install_plugin",
+        args_key: "[]",
     }
 }
 
@@ -154,7 +154,7 @@ priv fn pir_assert_concurrent(root: str, first_hint: str, second_hint: str) need
     start_plugin_install_job(
         mut jobs,
         mut coord,
-        pir_req(zip.clone(), sha.clone(), "1.0.0".clone(), .Some(first_hint.clone())),
+        pir_req(zip.clone(), sha.clone(), "1.0.0", .Some(first_hint.clone())),
         1u64,
         pir_key(1u64),
         1u64,
@@ -163,7 +163,7 @@ priv fn pir_assert_concurrent(root: str, first_hint: str, second_hint: str) need
     start_plugin_install_job(
         mut jobs,
         mut coord,
-        pir_req(zip.clone(), sha.clone(), "1.0.0".clone(), .Some(second_hint.clone())),
+        pir_req(zip.clone(), sha.clone(), "1.0.0", .Some(second_hint.clone())),
         2u64,
         pir_key(2u64),
         2u64,
@@ -200,7 +200,7 @@ priv fn pir_assert_concurrent(root: str, first_hint: str, second_hint: str) need
     start_plugin_install_job(
         mut jobs,
         mut coord,
-        pir_req(zip.clone(), sha.clone(), "1.0.0".clone(), .Some(second_hint.clone())),
+        pir_req(zip.clone(), sha.clone(), "1.0.0", .Some(second_hint.clone())),
         3u64,
         pir_key(3u64),
         1u64,
@@ -220,18 +220,18 @@ priv fn pir_assert_concurrent(root: str, first_hint: str, second_hint: str) need
 }
 
 test "concurrent same-name async installs with different hints keep one identity in both orders" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+    provide { TestSafeSpawnHosts } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-pir-concurrent-a")?
         defer std.r#test.TempDir.close_quiet(move td)
-        pir_assert_concurrent(td.path().clone(), "Alpha".clone(), "Beta".clone())?
+        pir_assert_concurrent(td.path().clone(), "Alpha", "Beta")?
         let td2 = std.r#test.TempDir.new_in("/var/tmp", "zc-pir-concurrent-b")?
         defer std.r#test.TempDir.close_quiet(move td2)
-        pir_assert_concurrent(td2.path().clone(), "Beta".clone(), "Alpha".clone())?
+        pir_assert_concurrent(td2.path().clone(), "Beta", "Alpha")?
     }
 }
 
 test "failed async install before and after journal releases reservation and converges" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+    provide { TestSafeSpawnHosts } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-pir-rollback")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
@@ -248,7 +248,7 @@ test "failed async install before and after journal releases reservation and con
         start_plugin_install_job(
             mut jobs,
             mut coord,
-            pir_req(zip.clone(), sha.clone(), "9.9.9".clone(), .Some("BeforeJournal".clone())),
+            pir_req(zip.clone(), sha.clone(), "9.9.9", .Some("BeforeJournal")),
             1u64,
             pir_key(1u64),
             1u64,
@@ -267,7 +267,7 @@ test "failed async install before and after journal releases reservation and con
         start_plugin_install_job(
             mut jobs,
             mut coord,
-            pir_req(zip.clone(), sha.clone(), "1.0.0".clone(), .Some("RollbackPlug".clone())),
+            pir_req(zip.clone(), sha.clone(), "1.0.0", .Some("RollbackPlug")),
             2u64,
             pir_key(2u64),
             1u64,
@@ -283,7 +283,7 @@ test "failed async install before and after journal releases reservation and con
         assert jobs.len_linear() == 1u64
         assert jobs.items[0u64].phase == INSTALL_JOB_CONFIRM
         assert pir_exists("${root}/plugins/RollbackPlug/plugin.json")
-        assert pir_exists("${root}/plugins/${plugins.journal_file_name("RollbackPlug".clone())}")
+        assert pir_exists("${root}/plugins/${plugins.journal_file_name("RollbackPlug")}")
         assert coord.plugin_install_reservations.len() == 1u64
         assert coord.plugin_install_reservations[0u64].directory == "RollbackPlug"
 
@@ -294,14 +294,14 @@ test "failed async install before and after journal releases reservation and con
         assert timed_outs[0u64].text.contains("CallTimeoutError")
         assert coord.plugin_install_reservations.len() == 0u64
         assert !pir_exists("${root}/plugins/RollbackPlug")
-        assert !pir_exists("${root}/plugins/${plugins.journal_file_name("RollbackPlug".clone())}")
+        assert !pir_exists("${root}/plugins/${plugins.journal_file_name("RollbackPlug")}")
         assert coord.plugins.len() == 0u64
 
         // Retry after both failures succeeds with the same identity.
         start_plugin_install_job(
             mut jobs,
             mut coord,
-            pir_req(zip.clone(), sha.clone(), "1.0.0".clone(), .Some("RollbackPlug".clone())),
+            pir_req(zip.clone(), sha.clone(), "1.0.0", .Some("RollbackPlug")),
             3u64,
             pir_key(3u64),
             1u64,
@@ -323,14 +323,14 @@ test "failed async install before and after journal releases reservation and con
 test "directory reservation applies to every name reservation held by the same job" {
     provide { std.sys.Host } {
         let coord = CallCoordinator.new()
-        match reserve_plugin_install_name(mut coord, "OldName".clone(), "job-1".clone()) {
+        match reserve_plugin_install_name(mut coord, "OldName", "job-1") {
             .Ok(()) => {}
             .Err(_) => {
                 assert false
                 return
             }
         }
-        match reserve_plugin_install_name(mut coord, "NewName".clone(), "job-1".clone()) {
+        match reserve_plugin_install_name(mut coord, "NewName", "job-1") {
             .Ok(()) => {}
             .Err(_) => {
                 assert false
@@ -338,7 +338,7 @@ test "directory reservation applies to every name reservation held by the same j
             }
         }
         assert coord.plugin_install_reservations.len() == 2u64
-        match reserve_plugin_install_directory(mut coord, "job-1".clone(), "PlugDir".clone()) {
+        match reserve_plugin_install_directory(mut coord, "job-1", "PlugDir") {
             .Ok(()) => {}
             .Err(_) => {
                 assert false
@@ -348,30 +348,30 @@ test "directory reservation applies to every name reservation held by the same j
         assert coord.plugin_install_reservations.len() == 2u64
         assert coord.plugin_install_reservations[0u64].directory == "PlugDir"
         assert coord.plugin_install_reservations[1u64].directory == "PlugDir"
-        assert install_reservation_blocks(coord.clone(), "PlugDir".clone()) is true
+        assert install_reservation_blocks(coord.clone(), "PlugDir") is true
 
-        match reserve_plugin_install_name(mut coord, "OtherName".clone(), "job-2".clone()) {
+        match reserve_plugin_install_name(mut coord, "OtherName", "job-2") {
             .Ok(()) => {}
             .Err(_) => {
                 assert false
                 return
             }
         }
-        match reserve_plugin_install_directory(mut coord, "job-2".clone(), "PlugDir".clone()) {
+        match reserve_plugin_install_directory(mut coord, "job-2", "PlugDir") {
             .Err(err) => assert err.0 == "OperationConflictError",
             .Ok(_) => {
                 std.test.fail_msg("directory reservation accepted a conflicting owner")
                 return
             }
         }
-        release_plugin_install_reservation(mut coord, "job-1".clone())
+        release_plugin_install_reservation(mut coord, "job-1")
         assert coord.plugin_install_reservations.len() == 1u64
         assert coord.plugin_install_reservations[0u64].plugin_name == "OtherName"
     }
 }
 
 test "uninstall reload and disable racing an in-flight install fail closed then succeed after commit" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+    provide { TestSafeSpawnHosts } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-pir-admin-race")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
@@ -388,7 +388,7 @@ test "uninstall reload and disable racing an in-flight install fail closed then 
         start_plugin_install_job(
             mut jobs,
             mut coord,
-            pir_req(zip.clone(), sha.clone(), "1.0.0".clone(), .None),
+            pir_req(zip.clone(), sha.clone(), "1.0.0", .None),
             1u64,
             pir_key(1u64),
             1u64,
@@ -403,7 +403,7 @@ test "uninstall reload and disable racing an in-flight install fail closed then 
         start_plugin_install_job(
             mut jobs,
             mut coord,
-            pir_req(zip.clone(), sha.clone(), "1.0.0".clone(), .Some("UpgradeHint".clone())),
+            pir_req(zip.clone(), sha.clone(), "1.0.0", .Some("UpgradeHint")),
             2u64,
             pir_key(2u64),
             1u64,
@@ -420,21 +420,21 @@ test "uninstall reload and disable racing an in-flight install fail closed then 
         assert coord.plugin_install_reservations.len() == 1u64
         assert coord.plugins.len() == 0u64
 
-        match uninstall_plugin_managed(mut coord, "FixturePlug".clone(), true, now) {
+        match uninstall_plugin_managed(mut coord, "FixturePlug", true, now) {
             .Err(err) => assert err.0 == "OperationConflictError",
             .Ok(_) => {
                 std.test.fail_msg("uninstall was accepted while install reserved the identity")
                 return
             }
         }
-        match reload_plugin_managed(mut coord, "FixturePlug".clone(), now) {
+        match reload_plugin_managed(mut coord, "FixturePlug", now) {
             .Err(err) => assert err.0 == "OperationConflictError",
             .Ok(_) => {
                 std.test.fail_msg("reload was accepted while install reserved the identity")
                 return
             }
         }
-        match set_plugin_disabled(mut coord, "FixturePlug".clone(), true, now) {
+        match set_plugin_disabled(mut coord, "FixturePlug", true, now) {
             .Err(err) => assert err.0 == "OperationConflictError",
             .Ok(_) => {
                 std.test.fail_msg("disable was accepted while install reserved the identity")
@@ -442,7 +442,7 @@ test "uninstall reload and disable racing an in-flight install fail closed then 
             }
         }
         let reserved_order = Vec.new<str>()
-        reserved_order.push("FixturePlug".clone())
+        reserved_order.push("FixturePlug")
         match set_plugin_order_managed(mut coord, reserved_order) {
             .Err(err) => assert err.0 == "OperationConflictError",
             .Ok(_) => {
@@ -454,7 +454,7 @@ test "uninstall reload and disable racing an in-flight install fail closed then 
         start_plugin_install_job(
             mut jobs,
             mut coord,
-            pir_req(zip.clone(), sha.clone(), "1.0.0".clone(), .Some("OtherHint".clone())),
+            pir_req(zip.clone(), sha.clone(), "1.0.0", .Some("OtherHint")),
             3u64,
             pir_key(3u64),
             1u64,
@@ -476,14 +476,14 @@ test "uninstall reload and disable racing an in-flight install fail closed then 
         assert final_outs[0u64].text.contains("\"type\":1")
         assert coord.plugin_install_reservations.len() == 0u64
         assert coord.plugins.len() == 1u64
-        match reload_plugin_managed(mut coord, "FixturePlug".clone(), now) {
+        match reload_plugin_managed(mut coord, "FixturePlug", now) {
             .Ok(result) => assert result == "true",
             .Err(err) => {
                 std.test.fail_msg("reload after commit failed: ${err.0}: ${err.1}")
                 return
             }
         }
-        match set_plugin_disabled(mut coord, "FixturePlug".clone(), true, now) {
+        match set_plugin_disabled(mut coord, "FixturePlug", true, now) {
             .Ok(result) => assert result == "true",
             .Err(err) => {
                 std.test.fail_msg("disable after commit failed: ${err.0}: ${err.1}")
@@ -491,7 +491,7 @@ test "uninstall reload and disable racing an in-flight install fail closed then 
             }
         }
         let committed_order = Vec.new<str>()
-        committed_order.push("FixturePlug".clone())
+        committed_order.push("FixturePlug")
         match set_plugin_order_managed(mut coord, committed_order) {
             .Ok(result) => assert result == "true",
             .Err(err) => {
@@ -499,7 +499,7 @@ test "uninstall reload and disable racing an in-flight install fail closed then 
                 return
             }
         }
-        match uninstall_plugin_managed(mut coord, "FixturePlug".clone(), true, now) {
+        match uninstall_plugin_managed(mut coord, "FixturePlug", true, now) {
             .Ok(result) => assert result == "true",
             .Err(err) => {
                 std.test.fail_msg("uninstall after commit failed: ${err.0}: ${err.1}")

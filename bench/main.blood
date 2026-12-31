@@ -24,7 +24,7 @@ priv fn write_stderr_line(s: str) needs { std.sys.Stdio } {
 
 /// Entry point: parses argv, runs preflight before touching disk, writes reports and exits 0/1/2
 /// according to `BenchError.exit_code` and scenario result status.
-pub fn main() needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+pub fn main() needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals } {
     let args: Vec<str> = std.os.args()
     let code: u8 = match parse_args(args.view_of()) {
         .Err(err) => {
@@ -43,6 +43,26 @@ pub fn main() needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, s
             write_stdout_line(targets_text())
             0u8
         }
+        .Ok(.RuntimeSmoke(smoke)) => match run_runtime_smoke(smoke) {
+            .Ok(message) => {
+                write_stdout_line(message)
+                0u8
+            }
+            .Err(msg) => {
+                write_stderr_line(msg)
+                1u8
+            }
+        }
+        .Ok(.BrowserSmoke(bs_args)) => {
+            let (exit_code, is_stderr, message) = run_browser_smoke(bs_args)
+            if is_stderr {
+                write_stderr_line(message)
+            } else {
+                write_stdout_line(message)
+            }
+            exit_code
+        }
+        .Ok(.FakeDaemon(fd_args)) => run_fake_daemon(fd_args)
         .Ok(.Run(config)) => match preflight(config) {
             .Err(err) => {
                 write_stderr_line("zerodeck-bench: ${err.message}\n\nRun 'zerodeck-bench --help' for usage.")

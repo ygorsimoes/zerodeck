@@ -2,19 +2,31 @@
 namespace terminal
 
 /// Renders the dashboard as plain text (no ANSI), dimensions taken from the machine.
-pub fn render_plain(m: Machine, ctx: CommandContext) -> str {
+priv fn render_plain(m: Machine, ctx: CommandContext) -> str {
     let canvas = build_canvas(m, ctx)
     canvas.to_plain()
 }
 
+/// Renders the dashboard as plain text, reusing caller-owned `canvas` and appending into `out`.
+priv fn render_plain_into(m: Machine, ctx: CommandContext, mut canvas: Canvas, mut out: std.bytes.Bytes) {
+    build_canvas_into(mut canvas, m, ctx)
+    canvas.to_plain_into(mut out)
+}
+
 /// Renders the dashboard as a full-frame ANSI string (no cursor positioning).
-pub fn render_ansi(m: Machine, ctx: CommandContext) -> str {
+priv fn render_ansi(m: Machine, ctx: CommandContext) -> str {
     let canvas = build_canvas(m, ctx)
     canvas.to_ansi(m.theme)
 }
 
+/// Renders the dashboard as ANSI, reusing caller-owned `canvas` and appending into `out`.
+pub fn render_ansi_into(m: Machine, ctx: CommandContext, mut canvas: Canvas, mut out: std.bytes.Bytes) {
+    build_canvas_into(mut canvas, m, ctx)
+    canvas.to_ansi_into(m.theme, mut out)
+}
+
 /// Renders with explicit dimensions/theme without mutating the machine.
-pub fn render_plain_sized(
+priv fn render_plain_sized(
     width: u64,
     height: u64,
     colored: bool,
@@ -29,7 +41,7 @@ pub fn render_plain_sized(
 }
 
 /// Renders ANSI with explicit dimensions/theme.
-pub fn render_ansi_sized(
+priv fn render_ansi_sized(
     width: u64,
     height: u64,
     colored: bool,
@@ -43,22 +55,22 @@ pub fn render_ansi_sized(
     render_ansi(copy, ctx)
 }
 
-fn r_sub(a: u64, b: u64) -> u64 {
+priv fn r_sub(a: u64, b: u64) -> u64 {
     if a > b { a - b } else { 0u64 }
 }
 
-fn push_pad2(mut s: str, n: u64) {
+priv fn push_pad2(mut s: str, n: u64) {
     if n < 10u64 { s.push("0") }
     s.push_u64(n)
 }
 
-fn push_pad4(mut s: str, n: u64) {
+priv fn push_pad4(mut s: str, n: u64) {
     if n < 1000u64 { s.push("0") }
     push_pad2(mut s, n)
 }
 
 /// Formats Unix seconds as `YYYY-MM-DD HH:MM:SS UTC` (clamped so huge values stay printable).
-pub fn format_timestamp(seconds: u64) -> str {
+priv fn format_timestamp(seconds: u64) -> str {
     let days: i64 = if seconds / 86400u64 > 9223372036854775807u64 {
         9223372036854775807i64
     } else {
@@ -86,7 +98,7 @@ pub fn format_timestamp(seconds: u64) -> str {
     out
 }
 
-fn civil_from_days(days_since_epoch: i64) -> (i64, u64, u64) {
+priv fn civil_from_days(days_since_epoch: i64) -> (i64, u64, u64) {
     let z: i64 = days_since_epoch + 719468i64
     let era: i64 = if z >= 0i64 { z } else { z - 146096i64 } / 146097i64
     let doe: i64 = z - era * 146097i64
@@ -102,18 +114,18 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u64, u64) {
     (year, month, day)
 }
 
-fn is_expired(now_unix: u64, expires: u64) -> bool {
+priv fn is_expired(now_unix: u64, expires: u64) -> bool {
     now_unix > expires
 }
 
-fn option_text(value: Option<str>) -> str {
+priv fn option_text(value: Option<str>) -> str {
     match value {
         .Some(v) => v.clone(),
-        .None => "—".clone(),
+        .None => "—",
     }
 }
 
-fn short_digest(value: str) -> str {
+priv fn short_digest(value: str) -> str {
     let count = scalar_count(value.clone())
     if count <= 20u64 {
         return value.clone()
@@ -123,35 +135,35 @@ fn short_digest(value: str) -> str {
     "${prefix}…${suffix}"
 }
 
-fn short_option(value: Option<str>) -> str {
+priv fn short_option(value: Option<str>) -> str {
     match value {
         .Some(v) => short_digest(v.clone()),
-        .None => "—".clone(),
+        .None => "—",
     }
 }
 
-fn health_badge(doctor: Load<DoctorView>) -> (str, Style) {
+priv fn health_badge(doctor: Load<DoctorView>) -> (str, Style) {
     match doctor {
-        .Loading | .NeedsAuthorization => ("● checking".clone(), .Warn),
-        .Failed(_) => ("● diagnostics unavailable".clone(), .Danger),
+        .Loading | .NeedsAuthorization => ("● checking", .Warn),
+        .Failed(_) => ("● diagnostics unavailable", .Danger),
         .Ready(value) => {
             let (_, warn, fail) = value.counts()
             if fail > 0u64 {
-                ("● failure".clone(), .Danger)
+                ("● failure", .Danger)
             } else if warn > 0u64 || !value.healthy {
-                ("● warning".clone(), .Warn)
+                ("● warning", .Warn)
             } else {
-                ("● healthy".clone(), .Ok)
+                ("● healthy", .Ok)
             }
         }
     }
 }
 
-fn panel(r: Rect, title: str, mut c: Canvas) {
+priv fn panel(r: Rect, title: str, mut c: Canvas) {
     c.panel(r, title)
 }
 
-fn message_panel(
+priv fn message_panel(
     mut c: Canvas,
     area: Rect,
     title: str,
@@ -165,7 +177,7 @@ fn message_panel(
     }
 }
 
-fn failed_panel(
+priv fn failed_panel(
     mut c: Canvas,
     area: Rect,
     title: str,
@@ -182,7 +194,7 @@ fn failed_panel(
     }
 }
 
-fn field(
+priv fn field(
     mut c: Canvas,
     inner: Rect,
     y: u64,
@@ -197,7 +209,7 @@ fn field(
     let _ = c.put_field(inner.x, y, inner.w, label, value, label_style, value_style)
 }
 
-fn styled_field(
+priv fn styled_field(
     mut c: Canvas,
     inner: Rect,
     y: u64,
@@ -207,10 +219,16 @@ fn styled_field(
     field(mut c, inner, y, label, value, .Muted, .Normal)
 }
 
-fn build_canvas(m: Machine, ctx: CommandContext) -> Canvas {
-    let c = Canvas.new(m.width, m.height)
+priv fn build_canvas(m: Machine, ctx: CommandContext) -> Canvas {
+    let c = Canvas.empty()
+    build_canvas_into(mut c, m, ctx)
+    c
+}
+
+priv fn build_canvas_into(mut c: Canvas, m: Machine, ctx: CommandContext) {
+    c.reset(m.width, m.height)
     if m.width == 0u64 || m.height == 0u64 {
-        return c
+        return
     }
     render_header(mut c, m)
     if m.height > 2u64 {
@@ -241,10 +259,9 @@ fn build_canvas(m: Machine, ctx: CommandContext) -> Canvas {
             .None => {}
         }
     }
-    c
 }
 
-fn render_header(mut c: Canvas, m: Machine) {
+priv fn render_header(mut c: Canvas, m: Machine) {
     let status: Option<StatusView> = match m.status.clone() {
         .Ready(value) => Option.Some(value),
         .Loading | .NeedsAuthorization | .Failed(_) => Option.None,
@@ -259,7 +276,7 @@ fn render_header(mut c: Canvas, m: Machine) {
     }
     let version_text = match version {
         .Some(v) => "v${v}",
-        .None => "v—".clone(),
+        .None => "v—",
     }
     let (badge, badge_style) = health_badge(m.doctor.clone())
     let x = c.put_line(0u64, 0u64, m.width, "ZeroDeck", .Accent)
@@ -286,7 +303,7 @@ fn render_header(mut c: Canvas, m: Machine) {
     }
     let source = match status {
         .Some(s) => s.source.label(),
-        .None => "loading status".clone(),
+        .None => "loading status",
     }
     if m.height > 1u64 {
         let _ = c.put_line(
@@ -299,7 +316,7 @@ fn render_header(mut c: Canvas, m: Machine) {
     }
 }
 
-fn render_tabs(mut c: Canvas, m: Machine) {
+priv fn render_tabs(mut c: Canvas, m: Machine) {
     let all = Tab.all()
     let x = 0u64
     let i = 0u64
@@ -316,7 +333,7 @@ fn render_tabs(mut c: Canvas, m: Machine) {
     }
 }
 
-fn render_notice(mut c: Canvas, m: Machine) {
+priv fn render_notice(mut c: Canvas, m: Machine) {
     match m.error.clone() {
         .Some(error) => {
             let text = "Error: ${error}"
@@ -336,25 +353,25 @@ fn render_notice(mut c: Canvas, m: Machine) {
     }
 }
 
-fn footer_hint(m: Machine) -> str {
+priv fn footer_hint(m: Machine) -> str {
     if m.help_open {
-        return "Esc/? close help · q quit".clone()
+        return "Esc/? close help · q quit"
     }
     if m.confirm_action is .Some(_) {
-        return "Enter/y confirm · Esc/n cancel".clone()
+        return "Enter/y confirm · Esc/n cancel"
     }
     match m.tab {
-        .Logs => "Tab/←→ tabs · ↑↓/j k scroll · Home/End/PgUp/PgDn · r refresh · ? help · q quit".clone(),
-        .Qam => "Tab/Shift-Tab/←→ tabs · Enter load QAM via sudo · r refresh · ? help · q quit".clone(),
-        _ => "Tab/Shift-Tab/←→ tabs · ↑↓/j k select · Enter confirm · r refresh · ? help · q quit".clone(),
+        .Logs => "Tab/←→ tabs · ↑↓/j k scroll · Home/End/PgUp/PgDn · r refresh · ? help · q quit",
+        .Qam => "Tab/Shift-Tab/←→ tabs · Enter load QAM via sudo · r refresh · ? help · q quit",
+        _ => "Tab/Shift-Tab/←→ tabs · ↑↓/j k select · Enter confirm · r refresh · ? help · q quit",
     }
 }
 
-fn render_footer(mut c: Canvas, m: Machine, y: u64) {
+priv fn render_footer(mut c: Canvas, m: Machine, y: u64) {
     let _ = c.put_line(0u64, y, m.width, footer_hint(m), .Muted)
 }
 
-fn render_dashboard(mut c: Canvas, m: Machine, area: Rect) {
+priv fn render_dashboard(mut c: Canvas, m: Machine, area: Rect) {
     match m.status.clone() {
         .Loading => message_panel(mut c, area, "Dashboard", "Loading status...", .Info),
         .NeedsAuthorization => message_panel(
@@ -381,7 +398,7 @@ fn render_dashboard(mut c: Canvas, m: Machine, area: Rect) {
     }
 }
 
-fn render_unavailable_panel(mut c: Canvas, area: Rect, status: StatusView) {
+priv fn render_unavailable_panel(mut c: Canvas, area: Rect, status: StatusView) {
     c.panel(area, "Dashboard")
     let inner = panel_inner(area)
     if inner.w == 0u64 || inner.h == 0u64 {
@@ -402,7 +419,7 @@ fn render_unavailable_panel(mut c: Canvas, area: Rect, status: StatusView) {
     }
 }
 
-fn render_status_panels(mut c: Canvas, m: Machine, status: StatusView, area: Rect) {
+priv fn render_status_panels(mut c: Canvas, m: Machine, status: StatusView, area: Rect) {
     if area.w >= 90u64 && area.h >= 12u64 {
         let (h1, h2, h3) = split_percent(area.h, 38u64, 34u64)
         let row0 = Rect { x: area.x, y: area.y, w: area.w, h: h1 }
@@ -448,7 +465,7 @@ fn render_status_panels(mut c: Canvas, m: Machine, status: StatusView, area: Rec
     }
 }
 
-fn render_install_panel(mut c: Canvas, status: StatusView, area: Rect) {
+priv fn render_install_panel(mut c: Canvas, status: StatusView, area: Rect) {
     c.panel(area, "Installation")
     let inner = panel_inner(area)
     let y = inner.y
@@ -493,7 +510,7 @@ fn render_install_panel(mut c: Canvas, status: StatusView, area: Rect) {
     }
 }
 
-fn render_candidate_panel(mut c: Canvas, status: StatusView, area: Rect) {
+priv fn render_candidate_panel(mut c: Canvas, status: StatusView, area: Rect) {
     c.panel(area, "Candidate")
     let inner = panel_inner(area)
     if inner.w == 0u64 || inner.h == 0u64 {
@@ -525,7 +542,7 @@ fn render_candidate_panel(mut c: Canvas, status: StatusView, area: Rect) {
     }
 }
 
-fn render_preview_panel(mut c: Canvas, now_unix: u64, status: StatusView, area: Rect) {
+priv fn render_preview_panel(mut c: Canvas, now_unix: u64, status: StatusView, area: Rect) {
     c.panel(area, "Preview")
     let inner = panel_inner(area)
     if inner.w == 0u64 || inner.h == 0u64 {
@@ -562,7 +579,7 @@ fn render_preview_panel(mut c: Canvas, now_unix: u64, status: StatusView, area: 
     }
 }
 
-fn render_quarantine_panel(mut c: Canvas, status: StatusView, area: Rect) {
+priv fn render_quarantine_panel(mut c: Canvas, status: StatusView, area: Rect) {
     c.panel(area, "Quarantine")
     let inner = panel_inner(area)
     if inner.w == 0u64 || inner.h == 0u64 {
@@ -593,7 +610,7 @@ fn render_quarantine_panel(mut c: Canvas, status: StatusView, area: Rect) {
     }
 }
 
-fn render_result_panel(mut c: Canvas, status: StatusView, area: Rect) {
+priv fn render_result_panel(mut c: Canvas, status: StatusView, area: Rect) {
     c.panel(area, "Last result / error")
     let inner = panel_inner(area)
     if inner.w == 0u64 || inner.h == 0u64 {
@@ -609,7 +626,7 @@ fn render_result_panel(mut c: Canvas, status: StatusView, area: Rect) {
     styled_field(mut c, inner, y, "Error: ", option_text(status.last_error.clone()))
 }
 
-fn render_update_panel(mut c: Canvas, status: StatusView, area: Rect) {
+priv fn render_update_panel(mut c: Canvas, status: StatusView, area: Rect) {
     c.panel(area, "Last update check")
     let inner = panel_inner(area)
     if inner.w == 0u64 || inner.h == 0u64 {
@@ -633,7 +650,7 @@ fn render_update_panel(mut c: Canvas, status: StatusView, area: Rect) {
             y = y + 1u64
             let valid = match update.valid_until {
                 .Some(v) => format_timestamp(v),
-                .None => "—".clone(),
+                .None => "—",
             }
             styled_field(mut c, inner, y, "Valid until: ", valid)
             y = y + 1u64
@@ -641,14 +658,14 @@ fn render_update_panel(mut c: Canvas, status: StatusView, area: Rect) {
             y = y + 1u64
             let checked = match update.checked_at {
                 .Some(v) => format_timestamp(v),
-                .None => "—".clone(),
+                .None => "—",
             }
             styled_field(mut c, inner, y, "Checked at: ", checked)
         }
     }
 }
 
-fn render_diagnostic(mut c: Canvas, m: Machine, area: Rect) {
+priv fn render_diagnostic(mut c: Canvas, m: Machine, area: Rect) {
     match m.doctor.clone() {
         .Loading => message_panel(mut c, area, "Diagnostic", "Loading diagnostics...", .Info),
         .NeedsAuthorization => message_panel(
@@ -669,7 +686,7 @@ fn render_diagnostic(mut c: Canvas, m: Machine, area: Rect) {
     }
 }
 
-fn render_diagnostic_ready(mut c: Canvas, m: Machine, report: DoctorView, area: Rect) {
+priv fn render_diagnostic_ready(mut c: Canvas, m: Machine, report: DoctorView, area: Rect) {
     c.panel(area, "Diagnostic")
     let inner = panel_inner(area)
     if inner.w == 0u64 || inner.h == 0u64 {
@@ -755,7 +772,7 @@ fn render_diagnostic_ready(mut c: Canvas, m: Machine, report: DoctorView, area: 
     }
 }
 
-fn render_qam(mut c: Canvas, m: Machine, area: Rect) {
+priv fn render_qam(mut c: Canvas, m: Machine, area: Rect) {
     match m.qam.clone() {
         .Loading => message_panel(mut c, area, "QAM", "Loading QAM...", .Info),
         .NeedsAuthorization => {
@@ -809,7 +826,7 @@ fn render_qam(mut c: Canvas, m: Machine, area: Rect) {
     }
 }
 
-fn render_logs(mut c: Canvas, m: Machine, area: Rect) {
+priv fn render_logs(mut c: Canvas, m: Machine, area: Rect) {
     c.panel(area, "Logs")
     let inner = panel_inner(area)
     if inner.w == 0u64 || inner.h == 0u64 {
@@ -846,7 +863,7 @@ fn render_logs(mut c: Canvas, m: Machine, area: Rect) {
     }
 }
 
-fn compose_action_line(action: Action) -> str {
+priv fn compose_action_line(action: Action) -> str {
     let out = "${action.label()}  ·  ${action.command_display()}  ·  ${action.privilege_hint()}"
     if action.destructive() {
         return "${out}  ·  destructive"
@@ -854,7 +871,7 @@ fn compose_action_line(action: Action) -> str {
     out
 }
 
-fn render_actions(mut c: Canvas, m: Machine, area: Rect) {
+priv fn render_actions(mut c: Canvas, m: Machine, area: Rect) {
     c.panel(area, "Actions")
     let inner = panel_inner(area)
     if inner.w == 0u64 || inner.h == 0u64 {
@@ -896,7 +913,7 @@ fn render_actions(mut c: Canvas, m: Machine, area: Rect) {
     }
 }
 
-fn render_help(mut c: Canvas, m: Machine) {
+priv fn render_help(mut c: Canvas, m: Machine) {
     if m.width < 30u64 || m.height < 12u64 {
         return
     }
@@ -957,7 +974,7 @@ fn render_help(mut c: Canvas, m: Machine) {
     }
 }
 
-fn pad_end(s: str, width: u64) -> str {
+priv fn pad_end(s: str, width: u64) -> str {
     let out = s.clone()
     let n = scalar_count(out.clone())
     while n < width {
@@ -967,7 +984,7 @@ fn pad_end(s: str, width: u64) -> str {
     out
 }
 
-fn render_confirm(mut c: Canvas, m: Machine, ctx: CommandContext, action: Action) {
+priv fn render_confirm(mut c: Canvas, m: Machine, ctx: CommandContext, action: Action) {
     if m.width < 20u64 || m.height < 10u64 {
         return
     }

@@ -1,14 +1,16 @@
-/// Blood RPC client and readiness probe layered over `bench/transport.py` (JSONL over stdio).
+/// Native Blood loopback HTTP/WebSocket RPC client for the benchmark suite.
 ///
-/// Uses `std.sys.spawn_io`/`IoChild` for the long-lived adapter process and `std.json` for JSON
-/// encoding/decoding. RTT is measured inside the Python adapter at the socket so Blood↔Python IPC
-/// overhead is excluded. Auth tokens are never included in returned errors or logs.
+/// Transport is built directly on `pkg/http` framing primitives (`http.format_request_head`,
+/// `http.parse_reply`, `http.parse_reply_head`, `http.ws_encode_frame`, `http.ws_decode_frame`,
+/// `http.websocket_accept_key`) over loopback TCP (`std.sys.Net` + `std.sys.Poll`). There is no
+/// external adapter process and no JSON-Lines hop: RPC latency is measured in-process at the
+/// socket around the CALL frame send and the matching REPLY/ERROR/DISCARD receive.
 ///
-/// Note on Blood linearity: `std.sys.IoChild` is a structurally linear handle, so `call` and
-/// `pipeline` borrow `mut session: RpcSession` and `close_session` consumes `move session`.
+/// The session is affine on its socket handle: `call`/`pipeline` borrow it mutably and
+/// `close_session` consumes it. Auth tokens are redacted from every public error.
 namespace bench
 
-/// Result of an adapter `http_get`: HTTP status, response body and adapter-measured elapsed ns.
+/// Result of a loopback HTTP GET: HTTP status, response body and wall-to-socket elapsed ns.
 @derive(Eq)
 pub struct HttpResponse {
     pub status: u16
@@ -23,7 +25,7 @@ pub struct RpcError {
     pub message: str
 }
 
-/// One RPC call outcome: `ok`, adapter-measured `elapsed_ns`, error class/JSON on failure or
+/// One RPC call outcome: `ok`, socket-measured `elapsed_ns`, error class/JSON on failure or
 /// `value_json` on success.
 @derive(Eq)
 pub struct RpcSample {
@@ -50,16 +52,164 @@ pub struct ReadyInfo {
     pub python_host_ready: bool
     pub frontend_ready: bool
     pub plugins: Vec<str>
+    pub phases: PhaseTimings
 }
 
-/// State of a long-lived transport adapter subprocess: linear `IoChild`, buffered stdout, next
-/// request id and closed flag. `call`/`pipeline` borrow it mutably; `close_session` consumes it.
+/// Daemon-advertised startup phase timing snapshot from `GET /readyz` `startup_phases`.
+@derive(Eq)
+pub struct DaemonStartupPhases {
+    pub preflight_ms: u64,
+    pub discovery_ms: u64,
+    pub listener_ms: u64,
+    pub python_probe_ms: u64,
+    pub workers_spawn_ms: u64,
+    pub workers_ready_ms: u64,
+    pub python_probe_done: bool,
+    pub workers_starting: u64,
+    pub workers_ready: u64,
+    pub workers_failed: u64,
+}
+
+/// Zeroed daemon startup phases (used when a target omits the additive `startup_phases` object).
+pub fn daemon_startup_phases_new() -> DaemonStartupPhases {
+    DaemonStartupPhases {
+        preflight_ms: 0u64,
+        discovery_ms: 0u64,
+        listener_ms: 0u64,
+        python_probe_ms: 0u64,
+        workers_spawn_ms: 0u64,
+        workers_ready_ms: 0u64,
+        python_probe_done: false,
+        workers_starting: 0u64,
+        workers_ready: 0u64,
+        workers_failed: 0u64,
+    }
+}
+
+/// Client-observed readiness phase durations plus the daemon's own startup phase snapshot.
+@derive(Eq)
+pub struct PhaseTimings {
+    pub healthz_ns: u64,
+    pub auth_ns: u64,
+    pub readyz_ns: u64,
+    pub ws_open_ns: u64,
+    pub ping_ns: u64,
+    pub plugins_ns: u64,
+    pub echo_ns: u64,
+    pub daemon: DaemonStartupPhases,
+}
+
+/// Zeroed phase timings before a readiness probe runs.
+pub fn phase_timings_new() -> PhaseTimings {
+    PhaseTimings {
+        healthz_ns: 0u64,
+        auth_ns: 0u64,
+        readyz_ns: 0u64,
+        ws_open_ns: 0u64,
+        ping_ns: 0u64,
+        plugins_ns: 0u64,
+        echo_ns: 0u64,
+        daemon: daemon_startup_phases_new(),
+    }
+}
+
+/// Additive `/readyz` fields exposed by ZeroDeck's live readiness snapshot.
+@derive(Eq)
+pub struct ReadyzLive {
+    pub version: str
+    pub build_id: str
+    pub python_host_ready: bool
+    pub frontend_ready: bool
+    pub plugins_ready: u64
+    pub plugins_starting: u64
+    pub plugins_failed: u64
+    pub phases: DaemonStartupPhases
+}
+
+priv fn json_u64_or_zero(obj: std.json.Value, key: str) -> u64 {
+    match obj.get_view(key) {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+}
+
+priv fn parse_daemon_phases(obj: std.json.Value) -> DaemonStartupPhases {
+    let out: DaemonStartupPhases = daemon_startup_phases_new()
+    let .Some(phase_v) = obj.get_view("startup_phases") else {
+        return out
+    }
+    if !phase_v.is_object() {
+        return out
+    }
+    out.preflight_ms = json_u64_or_zero(phase_v, "preflight_ms")
+    out.discovery_ms = json_u64_or_zero(phase_v, "discovery_ms")
+    out.listener_ms = json_u64_or_zero(phase_v, "listener_ms")
+    out.python_probe_ms = json_u64_or_zero(phase_v, "python_probe_ms")
+    out.workers_spawn_ms = json_u64_or_zero(phase_v, "workers_spawn_ms")
+    out.workers_ready_ms = json_u64_or_zero(phase_v, "workers_ready_ms")
+    out.python_probe_done = match phase_v.get_view("python_probe_done") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    out.workers_starting = json_u64_or_zero(phase_v, "workers_starting")
+    out.workers_ready = json_u64_or_zero(phase_v, "workers_ready")
+    out.workers_failed = json_u64_or_zero(phase_v, "workers_failed")
+    out
+}
+
+/// State of a long-lived loopback WebSocket RPC session: socket, poller, buffered receive bytes,
+/// fragment reassembly state, request id counters, active auth token and timed-out call ids.
 pub struct RpcSession {
-    priv child: std.sys.IoChild
-    priv rx_buf: std.bytes.Bytes
-    priv next_id: u64
+    priv fd: Option<std.os.Fd>
+    priv poller: std.sys.Poller
+    priv events: Vec<std.sys.PollEvent>
+    priv rx: std.bytes.Bytes
+    priv frag_opcode: u8
+    priv frag_buf: std.bytes.Bytes
+    priv next_ws_id: u64
+    priv token: str
+    priv timed_out_ids: Vec<u64>
     priv closed: bool
 }
+
+/// Result of a pipeline request: per-request samples in request order plus the in-process
+/// execution window in nanoseconds.
+pub struct PipelineResult {
+    pub samples: Vec<RpcSample>
+    pub window_ns: u64
+}
+
+/// Parsed WebSocket envelope text for one server message.
+@derive(Eq)
+pub struct WsEnvelope {
+    pub msg_type: i64
+    pub id: Option<u64>
+    pub has_result: bool
+    pub result_json: Option<str>
+    pub has_error: bool
+    pub error_json: Option<str>
+}
+
+// Protocol constants mirrored from the wire contract.
+priv const WS_TYPE_ERROR: i64 = -1i64
+priv const WS_TYPE_CALL: i64 = 0i64
+priv const WS_TYPE_REPLY: i64 = 1i64
+priv const WS_TYPE_DISCARD: i64 = 2i64
+priv const WS_TYPE_ACK: i64 = 3i64
+priv const WS_TYPE_FULL_SYNC: i64 = 4i64
+priv const WS_TYPE_EVENT: i64 = 5i64
+
+priv const OPCODE_CONT: u8 = 0x0u8
+priv const OPCODE_TEXT: u8 = 0x1u8
+priv const OPCODE_BINARY: u8 = 0x2u8
+priv const OPCODE_CLOSE: u8 = 0x8u8
+priv const OPCODE_PING: u8 = 0x9u8
+priv const OPCODE_PONG: u8 = 0xau8
+
+priv const MAX_HTTP_BODY_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const MAX_WS_MESSAGE_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const MAX_TIMED_OUT_IDS: u64 = 1024u64
+priv const POLL_TOKEN: u64 = 1u64
 
 /// Constructs an `RpcError`, cloning `class` and `message`.
 pub fn RpcError.new(class: str, message: str) -> RpcError {
@@ -81,6 +231,12 @@ priv fn sample_err(class: str, message: str) -> RpcSample {
     }
 }
 
+priv fn sample_err_text(class: str, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.str(message)
+    w.finish()
+}
+
 /// Replaces occurrences of `token` (when non-empty) with `[REDACTED]`.
 pub fn redact_token(text: str, token: str) -> str {
     if token.len() == 0u64 || !text.contains(token) {
@@ -90,67 +246,7 @@ pub fn redact_token(text: str, token: str) -> str {
     std.text.join(parts, "[REDACTED]")
 }
 
-/// Resolves the transport adapter script path (`ZERODECK_BENCH_TRANSPORT` or `bench/transport.py`).
-pub fn transport_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    match std.sys.Env.var_non_empty("ZERODECK_BENCH_TRANSPORT") {
-        .Some(path) => return path,
-        .None => {}
-    }
-    match resolve_bench_root() {
-        .Ok(root) => "${root}/bench/transport.py",
-        .Err(_) => "bench/transport.py".clone(),
-    }
-}
-
-priv fn python_bin() -> str needs { std.sys.Env } {
-    match std.sys.Env.var_non_empty("ZERODECK_PYTHON_BIN") {
-        .Some(path) => path,
-        .None => "python3",
-    }
-}
-
-// ─── Pure JSON request encoders and response parsers (unit-tested with no caps) ───────────────
-
-/// Encodes a JSONL adapter request for a loopback HTTP GET with no extra headers.
-pub fn encode_http_get_req(port: u16, path: str, timeout_ms: u64) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("op", "http_get")
-    w.field_u64("port", port.to_u64())
-    w.field_str("path", path)
-    w.field_u64("timeout_ms", timeout_ms)
-    w.end_object()
-    w.finish()
-}
-
-/// Encodes a loopback HTTP GET carrying `X-Decky-Auth` in the request headers.
-pub fn encode_http_get_auth_req(port: u16, path: str, token: str, timeout_ms: u64) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("op", "http_get")
-    w.field_u64("port", port.to_u64())
-    w.field_str("path", path)
-    w.field_u64("timeout_ms", timeout_ms)
-    w.key("headers")
-    w.begin_object()
-    w.field_str("X-Decky-Auth", token)
-    w.end_object()
-    w.end_object()
-    w.finish()
-}
-
-/// Encodes a WebSocket open request with auth token, logical session id and timeout.
-pub fn encode_open_req(port: u16, token: str, session_id: str, timeout_ms: u64) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("op", "open")
-    w.field_u64("port", port.to_u64())
-    w.field_str("token", token)
-    w.field_str("session", session_id)
-    w.field_u64("timeout_ms", timeout_ms)
-    w.end_object()
-    w.finish()
-}
+// ─── Pure wire helpers (unit-tested with no capabilities) ─────────────────────────────────────
 
 priv fn validate_args_array(args_json: str) -> Result<(), RpcError> {
     let parsed = try {
@@ -164,16 +260,16 @@ priv fn validate_args_array(args_json: str) -> Result<(), RpcError> {
     .Ok(())
 }
 
-/// Encodes a single RPC call request; rejects empty routes or `args_json` that is not a valid JSON
-/// array, and accepts only raw-embedding-safe payloads.
-pub fn encode_call_req(id: u64, route: str, args_json: str, timeout_ms: u64) -> Result<str, RpcError> {
+/// Encodes one WebSocket CALL frame payload (`{"type":0,"id":..,"route":..,"args":..}`); rejects
+/// empty routes and `args_json` that is not a JSON array.
+pub fn encode_ws_call(id: u64, route: str, args_json: str) -> Result<str, RpcError> {
     if route.len() == 0u64 {
         return .Err(RpcError.new("protocol", "route must be non-empty"))
     }
     validate_args_array(args_json)?
     let w = std.json.Writer.new()
     w.begin_object()
-    w.field_str("op", "call")
+    w.field_i64("type", WS_TYPE_CALL)
     w.field_u64("id", id)
     w.field_str("route", route)
     let ok_raw: bool = try {
@@ -185,297 +281,73 @@ pub fn encode_call_req(id: u64, route: str, args_json: str, timeout_ms: u64) -> 
     if !ok_raw {
         return .Err(RpcError.new("protocol", "args_json could not be embedded as raw JSON"))
     }
-    w.field_u64("timeout_ms", timeout_ms)
     w.end_object()
     .Ok(w.finish())
 }
 
-/// Encodes a pipeline request assigning ids `start_id..start_id+len-1`; rejects zero
-/// `max_in_flight`, empty routes or invalid args arrays.
-pub fn encode_pipeline_req(
-    start_id: u64,
-    requests: Vec<CallRequest>,
-    max_in_flight: u64,
-    timeout_ms: u64,
-) -> Result<str, RpcError> {
-    if max_in_flight == 0u64 {
-        return .Err(RpcError.new("protocol", "max_in_flight must be >= 1"))
-    }
+/// Encodes the compact ACK frame payload for `id`.
+pub fn encode_ws_ack(id: u64) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
-    w.field_str("op", "pipeline")
-    w.key("requests")
-    w.begin_array()
-    let i: u64 = 0u64
-    while i < requests.len() {
-        let req = requests[i].clone()
-        if req.route.len() == 0u64 {
-            return .Err(RpcError.new("protocol", "pipeline request route must be non-empty"))
-        }
-        validate_args_array(req.args_json)?
-        w.begin_object()
-        w.field_u64("id", start_id + i)
-        w.field_str("route", req.route)
-        let ok_raw: bool = try {
-            w.field_raw("args", req.args_json)?
-            true
-        } catch {
-            std.json.Bad { .. } => false,
-        }
-        if !ok_raw {
-            return .Err(RpcError.new("protocol", "pipeline args_json could not be embedded"))
-        }
-        w.end_object()
-        i = i + 1u64
-    }
-    w.end_array()
-    w.field_u64("max_in_flight", max_in_flight)
-    w.field_u64("timeout_ms", timeout_ms)
+    w.field_i64("type", WS_TYPE_ACK)
+    w.field_u64("id", id)
     w.end_object()
-    .Ok(w.finish())
+    w.finish()
 }
 
-priv fn parse_adapter_error_obj(obj: std.json.Value, default_msg: str) -> RpcError {
-    let class: str = match obj.get_view("error_class") {
-        .Some(v) => match v.as_str() {
-            .Some(s) => s.clone(),
-            .None => "protocol",
-        },
-        .None => "protocol",
+priv fn envelope_u64_id(obj: std.json.Value, frame: str) -> Result<u64, RpcError> {
+    let .Some(id_v) = obj.get_view("id") else {
+        return .Err(RpcError.new("protocol", "${frame} frame missing integer 'id'"))
     }
-    let msg: str = match obj.get_view("message") {
-        .Some(v) => match v.as_str() {
-            .Some(s) => s.clone(),
-            .None => default_msg.clone(),
-        },
-        .None => default_msg.clone(),
+    let .Some(got_id) = id_v.as_u64() else {
+        return .Err(RpcError.new("protocol", "${frame} frame missing integer 'id'"))
     }
-    RpcError.new(class, msg)
+    .Ok(got_id)
 }
 
-/// Parses and validates an adapter `http_get` response line; malformed JSON, missing fields,
-/// out-of-range status (outside 100..=599) or adapter errors become `RpcError`.
-pub fn parse_http_get_resp(line: str) -> Result<HttpResponse, RpcError> {
+/// Parses and validates one WebSocket envelope JSON text into a `WsEnvelope`.
+pub fn parse_ws_envelope(text: str) -> Result<WsEnvelope, RpcError> {
     let obj = try {
-        std.json.Value.parse(line)?
+        std.json.Value.parse(text)?
     } catch {
-        std.json.Bad { .. } => return .Err(RpcError.new("protocol", "invalid JSON from adapter (http_get)")),
+        std.json.Bad { .. } => return .Err(RpcError.new("protocol", "malformed JSON in WS text frame")),
     }
     if !obj.is_object() {
-        return .Err(RpcError.new("protocol", "adapter http_get response must be an object"))
+        return .Err(RpcError.new("protocol", "WS frame JSON payload must be a JSON object"))
     }
-    let .Some(ok_v) = obj.get_view("ok") else {
-        return .Err(RpcError.new("protocol", "adapter http_get response missing 'ok'"))
+    let .Some(type_v) = obj.get_view("type") else {
+        return .Err(RpcError.new("protocol", "WS frame missing integer 'type'"))
     }
-    let .Some(is_ok) = ok_v.as_bool() else {
-        return .Err(RpcError.new("protocol", "adapter http_get 'ok' must be bool"))
+    let .Some(msg_type) = type_v.as_i64() else {
+        return .Err(RpcError.new("protocol", "WS frame missing integer 'type'"))
     }
-    if !is_ok {
-        return .Err(parse_adapter_error_obj(obj, "http_get failed"))
+    let id: Option<u64> = match obj.get_view("id") {
+        .Some(v) => v.as_u64(),
+        .None => .None,
     }
-    let .Some(status_v) = obj.get_view("status") else {
-        return .Err(RpcError.new("protocol", "adapter http_get response missing 'status'"))
+    let has_result: bool = obj.get_view("result") is .Some(_)
+    let result_json: Option<str> = match obj.get_view("result") {
+        .Some(v) => .Some(v.to_owned().encode()),
+        .None => .None,
     }
-    let .Some(status_u64) = status_v.as_u64() else {
-        return .Err(RpcError.new("protocol", "adapter http_get 'status' must be integer"))
+    let has_error: bool = obj.get_view("error") is .Some(_)
+    let error_json: Option<str> = match obj.get_view("error") {
+        .Some(v) => .Some(v.to_owned().encode()),
+        .None => .None,
     }
-    if status_u64 < 100u64 || status_u64 > 599u64 {
-        return .Err(RpcError.new("protocol", "adapter http_get 'status' out of range"))
-    }
-    let .Some(body_v) = obj.get_view("body") else {
-        return .Err(RpcError.new("protocol", "adapter http_get response missing 'body'"))
-    }
-    let .Some(body) = body_v.as_str() else {
-        return .Err(RpcError.new("protocol", "adapter http_get 'body' must be string"))
-    }
-    let .Some(elapsed_v) = obj.get_view("elapsed_ns") else {
-        return .Err(RpcError.new("protocol", "adapter http_get response missing 'elapsed_ns'"))
-    }
-    let .Some(elapsed_ns) = elapsed_v.as_u64() else {
-        return .Err(RpcError.new("protocol", "adapter http_get 'elapsed_ns' must be integer"))
-    }
-    .Ok(HttpResponse {
-        status: status_u64.to_u16(),
-        body: body.clone(),
-        elapsed_ns,
+    .Ok(WsEnvelope {
+        msg_type,
+        id,
+        has_result,
+        result_json,
+        has_error,
+        error_json,
     })
 }
 
-/// Parses and validates an adapter `open` response, returning the handshake elapsed ns or `RpcError`.
-pub fn parse_open_resp(line: str) -> Result<u64, RpcError> {
-    let obj = try {
-        std.json.Value.parse(line)?
-    } catch {
-        std.json.Bad { .. } => return .Err(RpcError.new("protocol", "invalid JSON from adapter (open)")),
-    }
-    if !obj.is_object() {
-        return .Err(RpcError.new("protocol", "adapter open response must be an object"))
-    }
-    let .Some(ok_v) = obj.get_view("ok") else {
-        return .Err(RpcError.new("protocol", "adapter open response missing 'ok'"))
-    }
-    let .Some(is_ok) = ok_v.as_bool() else {
-        return .Err(RpcError.new("protocol", "adapter open 'ok' must be bool"))
-    }
-    if !is_ok {
-        return .Err(parse_adapter_error_obj(obj, "websocket open failed"))
-    }
-    let .Some(elapsed_v) = obj.get_view("elapsed_ns") else {
-        return .Err(RpcError.new("protocol", "adapter open response missing 'elapsed_ns'"))
-    }
-    let .Some(elapsed_ns) = elapsed_v.as_u64() else {
-        return .Err(RpcError.new("protocol", "adapter open 'elapsed_ns' must be integer"))
-    }
-    .Ok(elapsed_ns)
-}
-
-priv fn parse_call_sample_value(obj: std.json.Value, expected_id: u64) -> RpcSample {
-    if !obj.is_object() {
-        return sample_err("protocol", "call result must be a JSON object")
-    }
-    let .Some(id_v) = obj.get_view("id") else {
-        return sample_err("protocol", "call result missing 'id'")
-    }
-    let .Some(got_id) = id_v.as_u64() else {
-        return sample_err("protocol", "call result 'id' must be unsigned integer")
-    }
-    if got_id != expected_id {
-        return sample_err("protocol", "mismatched call id ${got_id} (expected ${expected_id})")
-    }
-    let .Some(ok_v) = obj.get_view("ok") else {
-        return sample_err("protocol", "call result missing 'ok'")
-    }
-    let .Some(is_ok) = ok_v.as_bool() else {
-        return sample_err("protocol", "call result 'ok' must be bool")
-    }
-    let elapsed_opt: Option<u64> = match obj.get_view("elapsed_ns") {
-        .Some(ev) => ev.as_u64(),
-        .None => .None,
-    }
-    if is_ok {
-        let .Some(elapsed_ns) = elapsed_opt else {
-            return sample_err("protocol", "successful call result missing 'elapsed_ns'")
-        }
-        let .Some(val_v) = obj.get_view("value") else {
-            return sample_err("protocol", "successful call result missing 'value'")
-        }
-        return RpcSample {
-            ok: true,
-            elapsed_ns: .Some(elapsed_ns),
-            error_class: .None,
-            error_json: .None,
-            value_json: .Some(val_v.to_owned().encode()),
-        }
-    }
-    let err_class: str = match obj.get_view("error_class") {
-        .Some(cv) => match cv.as_str() {
-            .Some(s) => s.clone(),
-            .None => "protocol",
-        },
-        .None => "protocol",
-    }
-    let err_json: Option<str> = match obj.get_view("error") {
-        .Some(ev) => .Some(ev.to_owned().encode()),
-        .None => match obj.get_view("message") {
-            .Some(mv) => .Some(mv.to_owned().encode()),
-            .None => .None,
-        },
-    }
-    RpcSample {
-        ok: false,
-        elapsed_ns: elapsed_opt,
-        error_class: .Some(err_class),
-        error_json: err_json,
-        value_json: .None,
-    }
-}
-
-/// Parses one adapter call response line against `expected_id`; protocol/shape/id errors are
-/// returned as failed `RpcSample` values rather than exceptions.
-pub fn parse_call_sample(line: str, expected_id: u64) -> RpcSample {
-    let obj = try {
-        std.json.Value.parse(line)?
-    } catch {
-        std.json.Bad { .. } => return sample_err("protocol", "invalid JSON from adapter (call)"),
-    }
-    parse_call_sample_value(obj, expected_id)
-}
-
-priv fn all_failed_samples(count: u64, class: str, message: str) -> Vec<RpcSample> {
-    let out: Vec<RpcSample> = []
-    let i: u64 = 0u64
-    while i < count {
-        out.push(sample_err(class, message))
-        i = i + 1u64
-    }
-    out
-}
-
-/// Result of a pipeline request: per-request samples in request order plus the adapter-measured
-/// execution window in nanoseconds.
-pub struct PipelineResult {
-    pub samples: Vec<RpcSample>
-    pub window_ns: u64
-}
-
-/// Parses and validates a pipeline response, returning exactly `expected_count` samples; any
-/// protocol or count mismatch marks all samples failed while still reporting a window if present.
-pub fn parse_pipeline_resp(line: str, start_id: u64, expected_count: u64) -> PipelineResult {
-    let obj = try {
-        std.json.Value.parse(line)?
-    } catch {
-        std.json.Bad { .. } => return PipelineResult { samples: all_failed_samples(expected_count, "protocol", "invalid JSON from adapter (pipeline)"), window_ns: 0u64 },
-    }
-    if !obj.is_object() {
-        return PipelineResult { samples: all_failed_samples(expected_count, "protocol", "adapter pipeline response must be an object"), window_ns: 0u64 }
-    }
-    let .Some(ok_v) = obj.get_view("ok") else {
-        return PipelineResult { samples: all_failed_samples(expected_count, "protocol", "adapter pipeline response missing 'ok'"), window_ns: 0u64 }
-    }
-    let .Some(is_ok) = ok_v.as_bool() else {
-        return PipelineResult { samples: all_failed_samples(expected_count, "protocol", "adapter pipeline 'ok' must be bool"), window_ns: 0u64 }
-    }
-    if !is_ok {
-        let err = parse_adapter_error_obj(obj, "pipeline failed")
-        return PipelineResult { samples: all_failed_samples(expected_count, err.class, err.message), window_ns: 0u64 }
-    }
-    let window_ns: u64 = match obj.get_view("window_ns") {
-        .Some(wv) => match wv.as_u64() {
-            .Some(v) => v,
-            .None => return PipelineResult { samples: all_failed_samples(expected_count, "protocol", "adapter pipeline 'window_ns' must be integer"), window_ns: 0u64 },
-        },
-        .None => return PipelineResult { samples: all_failed_samples(expected_count, "protocol", "adapter pipeline response missing 'window_ns'"), window_ns: 0u64 },
-    }
-    let .Some(res_v) = obj.get_view("results") else {
-        return PipelineResult { samples: all_failed_samples(expected_count, "protocol", "adapter pipeline response missing 'results'"), window_ns: 0u64 }
-    }
-    if !res_v.is_array() {
-        return PipelineResult { samples: all_failed_samples(expected_count, "protocol", "adapter pipeline 'results' must be an array"), window_ns: 0u64 }
-    }
-    let got_len: u64 = res_v.len()
-    if got_len != expected_count {
-        return PipelineResult {
-            samples: all_failed_samples(expected_count, "protocol", "adapter pipeline returned ${got_len} results (expected ${expected_count})"),
-            window_ns: 0u64,
-        }
-    }
-    let out: Vec<RpcSample> = []
-    let i: u64 = 0u64
-    while i < expected_count {
-        let .Some(item_v) = res_v.at_view(i) else {
-            out.push(sample_err("protocol", "missing pipeline result at index ${i}"))
-            i = i + 1u64
-            continue
-        }
-        out.push(parse_call_sample_value(item_v.to_owned(), start_id + i))
-        i = i + 1u64
-    }
-    PipelineResult { samples: out, window_ns }
-}
-
-/// Parses `/readyz` JSON into `(version, build_id, python_host_ready, frontend_ready)`.
-/// `frontend_ready` defaults to `false` when omitted (ZeroDeck `/readyz` omits it).
-pub fn parse_readyz_payload(body: str) -> Result<(str, str, bool, bool), RpcError> {
+/// Parses all `/readyz` fields used by the bench, including additive live plugin counters.
+/// `frontend_ready` defaults to `false`; plugin counters default to `0` when omitted.
+pub fn parse_readyz_live(body: str) -> Result<ReadyzLive, RpcError> {
     let obj = try {
         std.json.Value.parse(body)?
     } catch {
@@ -509,7 +381,37 @@ pub fn parse_readyz_payload(body: str) -> Result<(str, str, bool, bool), RpcErro
         },
         .None => false,
     }
-    .Ok((version.clone(), build_id.clone(), python_host_ready, frontend_ready))
+    let plugins_ready: u64 = match obj.get_view("plugins_ready") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    let plugins_starting: u64 = match obj.get_view("plugins_starting") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    let plugins_failed: u64 = match obj.get_view("plugins_failed") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    .Ok(ReadyzLive {
+        version: version.clone(),
+        build_id: build_id.clone(),
+        python_host_ready,
+        frontend_ready,
+        plugins_ready,
+        plugins_starting,
+        plugins_failed,
+        phases: parse_daemon_phases(obj),
+    })
+}
+
+/// Parses `/readyz` JSON into `(version, build_id, python_host_ready, frontend_ready)`.
+/// `frontend_ready` defaults to `false` when omitted (ZeroDeck `/readyz` omits it).
+pub fn parse_readyz_payload(body: str) -> Result<(str, str, bool, bool), RpcError> {
+    match parse_readyz_live(body) {
+        .Ok(live) => .Ok((live.version, live.build_id, live.python_host_ready, live.frontend_ready)),
+        .Err(err) => .Err(err),
+    }
 }
 
 /// Extracts plugin `name` strings from a `loader/get_plugins` reply value JSON.
@@ -544,10 +446,10 @@ pub fn parse_plugin_names(value_json: str) -> Result<Vec<str>, RpcError> {
     .Ok(names)
 }
 
-priv fn vec_contains_str(list: Vec<str>, needle: str) -> bool {
+priv fn slice_contains_str(items: [str], needle: str) -> bool {
     let i: u64 = 0u64
-    while i < list.len() {
-        if list[i] == needle {
+    while i < items.len() {
+        if items[i] == needle {
             return true
         }
         i = i + 1u64
@@ -562,7 +464,7 @@ pub fn check_plugin_set(actual: Vec<str>, expected: Vec<str>) -> Result<(), RpcE
     let i: u64 = 0u64
     while i < actual.len() {
         let name = actual[i].clone()
-        if vec_contains_str(seen.clone(), name) {
+        if slice_contains_str(seen.view_of(), name.clone()) {
             return .Err(RpcError.new("plugin_mismatch", "duplicate plugin '${name}' in loader/get_plugins"))
         }
         seen.push(name)
@@ -572,7 +474,7 @@ pub fn check_plugin_set(actual: Vec<str>, expected: Vec<str>) -> Result<(), RpcE
     i = 0u64
     while i < actual.len() {
         let name = actual[i].clone()
-        if !vec_contains_str(expected.clone(), name) {
+        if !slice_contains_str(expected.view_of(), name.clone()) {
             unexpected.push(name)
         }
         i = i + 1u64
@@ -581,7 +483,7 @@ pub fn check_plugin_set(actual: Vec<str>, expected: Vec<str>) -> Result<(), RpcE
     i = 0u64
     while i < expected.len() {
         let name = expected[i].clone()
-        if !vec_contains_str(actual.clone(), name) {
+        if !slice_contains_str(actual.view_of(), name.clone()) {
             missing.push(name)
         }
         i = i + 1u64
@@ -677,34 +579,1285 @@ pub fn verify_echo_reply(
     .Ok(())
 }
 
-// ─── Adapter subprocess management & JSONL I/O ────────────────────────────────────────────────
-
-priv fn spawn_adapter() -> Result<RpcSession, RpcError> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    let argv: Vec<str> = [python_bin(), transport_path()]
-    let cmd = std.sys.argv_command(argv)
-    let opts = std.sys.SpawnOptions {
-        stdin: std.sys.StdinMode.Pipe,
-        stdout: std.sys.Stream.Capture,
-        stderr: std.sys.Stream.Null,
-        own_group: false,
-        reset_sigpipe: true,
+priv fn is_valid_path(path: str) -> bool {
+    if path.len == 0u64 || path.byte(0u64) != 47u8 {
+        return false
     }
-    let child_res = try std.sys.spawn_io(cmd, opts)
-    match move child_res {
-        .Ok(child) => .Ok(RpcSession {
-            child,
-            rx_buf: std.bytes.Bytes.new(),
-            next_id: 1u64,
-            closed: false,
-        }),
-        .Err(_) => .Err(RpcError.new("io", "failed to spawn transport adapter '${transport_path()}'")),
+    let i: u64 = 0u64
+    while i < path.len {
+        let b: u8 = path.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn has_ctl(text: str) -> bool {
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn percent_component(text: str) -> str {
+    let out: str = ""
+    std.enc.push_percent(mut out, text, .Component)
+    out
+}
+
+priv fn find_double_crlf(data: [u8]) -> Option<u64> {
+    if data.len() < 4u64 {
+        return .None
+    }
+    let lim: u64 = data.len() - 3u64
+    let i: u64 = 0u64
+    while i < lim {
+        if data[i] == 13u8 && data[i + 1u64] == 10u8 && data[i + 2u64] == 13u8 && data[i + 3u64] == 10u8 {
+            return .Some(i + 4u64)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn header_value(headers: str, name: str) -> Option<str> {
+    let i: u64 = 0u64
+    let n: u64 = headers.len
+    while i < n {
+        let end: u64 = i
+        while end < n && headers.byte(end) != 10u8 {
+            end = end + 1u64
+        }
+        let line_end: u64 = if end > i && headers.byte(end - 1u64) == 13u8 { end - 1u64 } else { end }
+        let line: str = headers[i..line_end].clone()
+        let colon_opt: Option<u64> = try {
+            .Some(line.find(":")?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        match colon_opt {
+            .Some(colon) => {
+                let hname: str = line[0u64..colon].trim()
+                if std.text.eq_ignore_ascii_case(hname, name) {
+                    return .Some(line[(colon + 1u64)..line.len].trim().clone())
+                }
+            }
+            .None => {}
+        }
+        i = end + 1u64
+    }
+    .None
+}
+
+priv fn header_has_token(value: str, token: str) -> bool {
+    let parts: Vec<str> = value.split(",")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if std.text.eq_ignore_ascii_case(parts[i].trim(), token) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+// ─── Socket / poll I/O helpers ────────────────────────────────────────────────────────────────
+
+priv fn is_retryable_io(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other { code } => code == std.os.EAGAIN || code == std.os.EINTR,
+        _ => false,
     }
 }
 
-priv fn find_newline(bytes: [u8]) -> Option<u64> {
+priv fn io_error_from(err: std.sys.IoError, phase: str) -> RpcError {
+    match err.kind {
+        .TimedOut => RpcError.new("timeout", "timed out during ${phase}"),
+        _ => RpcError.new("io", "socket ${phase} failed: ${err.kind}"),
+    }
+}
+
+pub fn deadline_after_ms(timeout_ms: u64) -> u64 {
+    let now_ns: u64 = std.perf.now_ns()
+    let delta: u64 = if timeout_ms > u64.MAX / 1_000_000u64 {
+        u64.MAX
+    } else {
+        timeout_ms * 1_000_000u64
+    }
+    if delta > u64.MAX - now_ns { u64.MAX } else { now_ns + delta }
+}
+
+priv fn ms_to_timespec(ms: u64) -> Option<std.os.Timespec> {
+    if ms == 0u64 {
+        return .None
+    }
+    let sec: i64 = (ms / 1000u64).to_i64()
+    let nsec: i64 = ((ms % 1000u64) * 1_000_000u64).to_i64()
+    .Some(std.os.Timespec { sec, nsec })
+}
+
+priv fn wait_fd_ready(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    flag: std.sys.InterestFlag,
+    deadline_ns: u64,
+    phase: str,
+) -> Result<(), RpcError> needs { std.sys.Poll } {
+    let now_ns: u64 = std.perf.now_ns()
+    if now_ns >= deadline_ns {
+        return .Err(RpcError.new("timeout", "timed out during ${phase}"))
+    }
+    let rem_ns: u64 = deadline_ns - now_ns
+    let raw_fd: i32 = fd.borrow().raw_fd()
+    let mod_res = try std.sys.Poll.modify(
+        mut poller,
+        raw_fd,
+        std.sys.Token { raw: POLL_TOKEN },
+        std.sys.Interest.of(flag),
+    )
+    match mod_res {
+        .Ok(_) => {}
+        .Err(_) => return .Err(RpcError.new("io", "poll modify failed during ${phase}")),
+    }
+    let wait_res = try std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns))
+    match wait_res {
+        .Ok(n) => {
+            if n == 0u64 {
+                .Err(RpcError.new("timeout", "timed out during ${phase}"))
+            } else {
+                .Ok(())
+            }
+        }
+        .Err(err) => {
+            if is_retryable_io(err) {
+                .Ok(())
+            } else {
+                .Err(RpcError.new("io", "poll wait failed during ${phase}"))
+            }
+        }
+    }
+}
+
+priv fn fd_write_all(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    data: [u8],
+    deadline_ns: u64,
+    phase: str,
+) -> Result<(), RpcError> needs { std.sys.Net, std.sys.Poll } {
+    let off: u64 = 0u64
+    while off < data.len() {
+        let send_res = try std.sys.Net.send_vectored2(fd, data[off..data.len()], b"")
+        match send_res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Err(RpcError.new("closed", "peer closed connection during ${phase}"))
+                }
+                off = off + n
+            }
+            .Err(err) => {
+                if is_retryable_io(err) {
+                    wait_fd_ready(fd, mut poller, mut events, .Writable, deadline_ns, phase)?
+                } else {
+                    return .Err(io_error_from(err, phase))
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn fd_read_some(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    mut out: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: u64,
+    phase: str,
+) -> Result<u64, RpcError> needs { std.sys.Net, std.sys.Poll } {
+    if max_bytes == 0u64 {
+        return .Ok(0u64)
+    }
+    loop {
+        let recv_res = try std.sys.Net.recv_upto(fd, mut out, max_bytes)
+        match recv_res {
+            .Ok(n) => return .Ok(n),
+            .Err(err) => {
+                if is_retryable_io(err) {
+                    wait_fd_ready(fd, mut poller, mut events, .Readable, deadline_ns, phase)?
+                } else {
+                    return .Err(io_error_from(err, phase))
+                }
+            }
+        }
+    }
+    .Ok(0u64)
+}
+
+priv struct RawConn {
+    priv fd: Option<std.os.Fd>
+    priv poller: std.sys.Poller
+    priv events: Vec<std.sys.PollEvent>
+}
+
+priv fn raw_connect(port: u16, timeout_ms: u64) -> Result<RawConn, RpcError> needs { std.sys.Net, std.sys.Poll } {
+    if port == 0u16 {
+        return .Err(RpcError.new("protocol", "invalid port: 0"))
+    }
+    let connect_res = try std.sys.Net.connect(
+        std.sys.SocketAddr.localhost(port),
+        ms_to_timespec(timeout_ms),
+    )
+    let fd: std.os.Fd = match move connect_res {
+        .Ok(f) => f,
+        .Err(err) => return .Err(io_error_from(err, "connect")),
+    }
+    let nb_res = try std.sys.Net.set_nonblocking(fd, true)
+    match nb_res {
+        .Ok(_) => {}
+        .Err(err) => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(io_error_from(err, "connect"))
+        }
+    }
+    let poller_res = try std.sys.Poll.open()
+    let poller: std.sys.Poller = match move poller_res {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(RpcError.new("io", "failed to open poller"))
+        }
+    }
+    let raw_fd: i32 = fd.borrow().raw_fd()
+    let reg_res = try std.sys.Poll.register(
+        mut poller,
+        raw_fd,
+        std.sys.Token { raw: POLL_TOKEN },
+        std.sys.Interest.of(.Readable),
+    )
+    match reg_res {
+        .Ok(_) => {}
+        .Err(_) => {
+            let _ = try std.sys.Poll.close(mut poller)
+            std.sys.Net.close_quiet(move fd)
+            return .Err(RpcError.new("io", "failed to register socket on poller"))
+        }
+    }
+    .Ok(RawConn {
+        fd: .Some(move fd),
+        poller,
+        events: Vec.new<std.sys.PollEvent>(),
+    })
+}
+
+priv fn raw_close(move conn: RawConn) needs { std.sys.Net, std.sys.Poll } {
+    let RawConn { fd, poller, events: _ } = move conn
+    let raw_opt: Option<i32> = if fd is .Some(f) { .Some(f.borrow().raw_fd()) } else { .None }
+    let p: std.sys.Poller = poller
+    match raw_opt {
+        .Some(raw_fd) => {
+            let _ = try std.sys.Poll.deregister(mut p, raw_fd)
+        }
+        .None => {}
+    }
+    let _ = try std.sys.Poll.close(mut p)
+    match fd {
+        .Some(f) => std.sys.Net.close_quiet(move f),
+        .None => {}
+    }
+}
+
+priv fn raw_write_all(mut conn: RawConn, data: [u8], deadline_ns: u64, phase: str) -> Result<(), RpcError>
+    needs { std.sys.Net, std.sys.Poll } {
+    let .Some(fd) = conn.fd else {
+        return .Err(RpcError.new("closed", "socket is closed"))
+    }
+    fd_write_all(fd, mut conn.poller, mut conn.events, data, deadline_ns, phase)
+}
+
+priv fn raw_read_some(mut conn: RawConn, mut out: std.bytes.Bytes, max_bytes: u64, deadline_ns: u64, phase: str) -> Result<u64, RpcError>
+    needs { std.sys.Net, std.sys.Poll } {
+    let .Some(fd) = conn.fd else {
+        return .Err(RpcError.new("closed", "socket is closed"))
+    }
+    fd_read_some(fd, mut conn.poller, mut conn.events, mut out, max_bytes, deadline_ns, phase)
+}
+
+// ─── HTTP GET ────────────────────────────────────────────────────────────────────────────────
+
+/// Performs a loopback HTTP GET (no redirects, Connection: close, bounded 4 MiB body) and returns
+/// status, UTF-8 body and in-process elapsed nanoseconds.
+pub fn http_get(
+    port: u16,
+    path: str,
+    timeout_ms: u64,
+) -> Result<HttpResponse, RpcError> needs { std.sys.Net, std.sys.Poll } {
+    http_get_with_auth(port, path, .None, timeout_ms)
+}
+
+pub fn http_get_with_auth(
+    port: u16,
+    path: str,
+    auth_opt: Option<str>,
+    timeout_ms: u64,
+) -> Result<HttpResponse, RpcError> needs { std.sys.Net, std.sys.Poll } {
+    if !is_valid_path(path) {
+        return .Err(RpcError.new("protocol", "invalid http_get path"))
+    }
+    let headers: str = ""
+    match auth_opt.clone() {
+        .Some(token) => {
+            if has_ctl(token) {
+                return .Err(RpcError.new("protocol", "invalid http_get header value"))
+            }
+            headers = "X-Decky-Auth: ${token}\r\n"
+        }
+        .None => {}
+    }
+    let url = http.Url {
+        scheme: .Http,
+        host: "127.0.0.1".clone(),
+        port,
+        target: path.clone(),
+    }
+    let head = try {
+        let _ = headers
+        http.format_request_head(.Get, url, "*/*", headers.clone(), 0u64, false)?
+    } catch {
+        http.BadUrl { .. } => return .Err(RpcError.new("protocol", "invalid HTTP request target")),
+    }
+    let t0: u64 = std.perf.now_ns()
+    let deadline_ns: u64 = deadline_after_ms(timeout_ms)
+    let conn_res = raw_connect(port, timeout_ms)
+    let conn: RawConn = match conn_res {
+        .Ok(c) => c,
+        .Err(err) => return .Err(err),
+    }
+    let res: Result<HttpResponse, RpcError> = http_exchange(mut conn, head, t0, deadline_ns)
+    raw_close(move conn)
+    res
+}
+
+priv fn http_exchange(mut conn: RawConn, head: str, t0: u64, deadline_ns: u64) -> Result<HttpResponse, RpcError>
+    needs { std.sys.Net, std.sys.Poll } {
+    let head_bytes: [u8] = head
+    raw_write_all(mut conn, head_bytes, deadline_ns, "HTTP request send")?
+    let rx = std.bytes.Bytes.new()
+    let expected_total: Option<u64> = .None
+    loop {
+        if rx.len() >= MAX_HTTP_BODY_BYTES + 1_048_576u64 {
+            return .Err(RpcError.new("protocol", "HTTP response exceeds size limit"))
+        }
+        if expected_total is .Some(total) {
+            if rx.len() >= total {
+                break
+            }
+        }
+        let want: u64 = MAX_HTTP_BODY_BYTES + 1_048_576u64 - rx.len()
+        let cap: u64 = if want < 8192u64 { want } else { 8192u64 }
+        let n = raw_read_some(mut conn, mut rx, cap, deadline_ns, "HTTP response read")?
+        if n == 0u64 {
+            break
+        }
+        if expected_total is .None {
+            if find_double_crlf(rx.view_of()) is .Some(_) {
+                let parsed_head = try http.parse_reply_head(rx.view_of(), false)
+                if parsed_head is .Ok(head) {
+                    if header_value(head.headers.clone(), "Content-Length") is .Some(cl_raw) {
+                        let cl_opt: Option<u64> = try std.text.parse_u64(cl_raw.trim())
+                        if cl_opt is .Some(cl) {
+                            expected_total = .Some(head.body_start + cl)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let reply_res: Result<http.Reply, RpcError> = try {
+        .Ok(http.parse_reply(rx.view_of(), false)?)
+    } catch {
+        http.BadReply { .. } => .Err(RpcError.new("protocol", "malformed HTTP response from server")),
+        http.BodyTooLarge { .. } => .Err(RpcError.new("protocol", "HTTP response body exceeds limit")),
+    }
+    let reply = match move reply_res {
+        .Ok(r) => r,
+        .Err(err) => return .Err(err),
+    }
+    let body: str = try {
+        std.bytes.to_str(reply.body.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err(RpcError.new("protocol", "HTTP response body is not valid UTF-8")),
+    }
+    let elapsed_ns: u64 = std.perf.now_ns() - t0
+    match reply.status {
+        s if s >= 100u16 && s <= 599u16 => {}
+        _ => return .Err(RpcError.new("protocol", "HTTP response status out of range")),
+    }
+    .Ok(HttpResponse {
+        status: reply.status,
+        body,
+        elapsed_ns,
+    })
+}
+
+// ─── WebSocket client ─────────────────────────────────────────────────────────────────────────
+
+priv fn random_bytes_exact(n: u64) -> Result<Vec<u8>, RpcError> needs { std.sys.Random } {
+    let res = try std.sys.Random.bytes(n)
+    match res {
+        .Ok(v) => {
+            if v.len() != n {
+                return .Err(RpcError.new("io", "random bytes returned short buffer"))
+            }
+            .Ok(v)
+        }
+        .Err(_) => .Err(RpcError.new("io", "random bytes failed")),
+    }
+}
+
+priv fn session_close_socket(mut session: RpcSession) needs { std.sys.Net, std.sys.Poll } {
+    if session.closed {
+        return
+    }
+    let fd_opt = std.mem.replace<Option<std.os.Fd>>(mut session.fd, .None)
+    let raw_opt: Option<i32> = if fd_opt is .Some(f) { .Some(f.borrow().raw_fd()) } else { .None }
+    match raw_opt {
+        .Some(raw_fd) => {
+            let _ = try std.sys.Poll.deregister(mut session.poller, raw_fd)
+        }
+        .None => {}
+    }
+    let _ = try std.sys.Poll.close(mut session.poller)
+    match fd_opt {
+        .Some(f) => std.sys.Net.close_quiet(move f),
+        .None => {}
+    }
+    session.rx.clear()
+    session.frag_buf.clear()
+    session.frag_opcode = 0u8
+    session.closed = true
+}
+
+priv fn session_write_all(mut session: RpcSession, data: [u8], deadline_ns: u64, phase: str) -> Result<(), RpcError>
+    needs { std.sys.Net, std.sys.Poll } {
+    if session.closed {
+        return .Err(RpcError.new("closed", "websocket is not open"))
+    }
+    let .Some(fd) = session.fd else {
+        return .Err(RpcError.new("closed", "websocket is not open"))
+    }
+    match fd_write_all(fd, mut session.poller, mut session.events, data, deadline_ns, phase) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => {
+            if err.class != "timeout" {
+                session_close_socket(mut session)
+            }
+            .Err(err)
+        }
+    }
+}
+
+priv fn session_read_some(mut session: RpcSession, max_bytes: u64, deadline_ns: u64, phase: str) -> Result<u64, RpcError>
+    needs { std.sys.Net, std.sys.Poll } {
+    if session.closed {
+        return .Err(RpcError.new("closed", "websocket is not open"))
+    }
+    let .Some(fd) = session.fd else {
+        return .Err(RpcError.new("closed", "websocket is not open"))
+    }
+    let res = fd_read_some(fd, mut session.poller, mut session.events, mut session.rx, max_bytes, deadline_ns, phase)
+    match res {
+        .Ok(n) => .Ok(n),
+        .Err(err) => {
+            if err.class != "timeout" {
+                session_close_socket(mut session)
+            }
+            .Err(err)
+        }
+    }
+}
+
+priv fn session_send_frame(mut session: RpcSession, opcode: u8, payload: [u8], deadline_ns: u64) -> Result<(), RpcError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if session.closed {
+        return .Err(RpcError.new("closed", "websocket is not open"))
+    }
+    let mask_res = random_bytes_exact(4u64)
+    let mask_vec: Vec<u8> = match mask_res {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let mask: [u8; 4] = [mask_vec[0u64], mask_vec[1u64], mask_vec[2u64], mask_vec[3u64]]
+    let frame = http.ws_encode_frame(true, opcode, payload, .Some(mask))
+    session_write_all(mut session, frame.view_of(), deadline_ns, "WebSocket frame send")
+}
+
+pub fn session_send_text(mut session: RpcSession, text: str, deadline_ns: u64) -> Result<(), RpcError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let bytes: [u8] = text
+    session_send_frame(mut session, OPCODE_TEXT, bytes, deadline_ns)
+}
+
+priv fn session_send_ack(mut session: RpcSession, ws_id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if session.closed {
+        return
+    }
+    let ack = encode_ws_ack(ws_id)
+    let dl: u64 = deadline_after_ms(2000u64)
+    let _ = session_send_text(mut session, ack, dl)
+}
+
+priv fn session_send_close(mut session: RpcSession) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if session.closed {
+        return
+    }
+    let payload: [u8; 2] = [0x03u8, 0xe8u8]
+    let dl: u64 = deadline_after_ms(500u64)
+    let _ = session_send_frame(mut session, OPCODE_CLOSE, payload, dl)
+}
+
+priv fn session_record_timed_out(mut session: RpcSession, ws_id: u64) {
     let i: u64 = 0u64
-    while i < bytes.len() {
-        if bytes[i] == 10u8 {
+    while i < session.timed_out_ids.len() {
+        if session.timed_out_ids[i] == ws_id {
+            return
+        }
+        i = i + 1u64
+    }
+    if session.timed_out_ids.len() >= MAX_TIMED_OUT_IDS {
+        let _ = std.Vec.try_pop(mut session.timed_out_ids)
+    }
+    session.timed_out_ids.push(ws_id)
+}
+
+priv fn session_is_timed_out(session: RpcSession, ws_id: u64) -> bool {
+    let i: u64 = 0u64
+    while i < session.timed_out_ids.len() {
+        if session.timed_out_ids[i] == ws_id {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn session_next_ws_id(mut session: RpcSession) -> u64 {
+    let id: u64 = session.next_ws_id
+    session.next_ws_id = id + 1u64
+    id
+}
+
+pub fn session_recv_text(mut session: RpcSession, deadline_ns: u64) -> Result<str, RpcError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    loop {
+        let decoded = http.ws_decode_frame(session.rx.view_of(), MAX_WS_MESSAGE_BYTES)
+        match decoded {
+            .Frame { frame, consumed } => {
+                session.rx.consume(consumed)
+                if frame.masked {
+                    session_close_socket(mut session)
+                    return .Err(RpcError.new("protocol", "server sent masked WebSocket frame"))
+                }
+                match frame.opcode {
+                    OPCODE_PING => {
+                        let payload_bytes: [u8] = frame.payload.view_of()
+                        let _ = session_send_frame(mut session, OPCODE_PONG, payload_bytes, deadline_ns)
+                    }
+                    OPCODE_PONG => {}
+                    OPCODE_CLOSE => {
+                        session_send_close(mut session)
+                        session_close_socket(mut session)
+                        return .Err(RpcError.new("closed", "server sent WebSocket close frame"))
+                    }
+                    OPCODE_CONT => {
+                        if session.frag_opcode == 0u8 {
+                            session_close_socket(mut session)
+                            return .Err(RpcError.new("protocol", "unexpected continuation frame"))
+                        }
+                        if session.frag_buf.len() + frame.payload.len() > MAX_WS_MESSAGE_BYTES {
+                            session_close_socket(mut session)
+                            return .Err(RpcError.new("protocol", "fragmented WebSocket message exceeds 4 MiB limit"))
+                        }
+                        session.frag_buf.push_bytes(frame.payload.view_of())
+                        if frame.fin {
+                            let op: u8 = session.frag_opcode
+                            session.frag_opcode = 0u8
+                            let msg_bytes = std.mem.replace<std.bytes.Bytes>(mut session.frag_buf, std.bytes.Bytes.new())
+                            if op == OPCODE_TEXT {
+                                let text: str = try {
+                                    std.bytes.to_str(msg_bytes.view_of())?
+                                } catch {
+                                    std.Malformed { .. } => {
+                                        session_close_socket(mut session)
+                                        return .Err(RpcError.new("protocol", "invalid UTF-8 in text frame"))
+                                    }
+                                }
+                                return .Ok(text)
+                            }
+                        }
+                    }
+                    OPCODE_TEXT | OPCODE_BINARY => {
+                        if session.frag_opcode != 0u8 {
+                            session_close_socket(mut session)
+                            return .Err(RpcError.new("protocol", "new data frame received before fragmented message finished"))
+                        }
+                        if frame.fin {
+                            if frame.opcode == OPCODE_TEXT {
+                                let text: str = try {
+                                    std.bytes.to_str(frame.payload.view_of())?
+                                } catch {
+                                    std.Malformed { .. } => {
+                                        session_close_socket(mut session)
+                                        return .Err(RpcError.new("protocol", "invalid UTF-8 in text frame"))
+                                    }
+                                }
+                                return .Ok(text)
+                            }
+                        } else {
+                            if frame.payload.len() > MAX_WS_MESSAGE_BYTES {
+                                session_close_socket(mut session)
+                                return .Err(RpcError.new("protocol", "fragmented WebSocket message exceeds 4 MiB limit"))
+                            }
+                            session.frag_opcode = frame.opcode
+                            session.frag_buf.clear()
+                            session.frag_buf.push_bytes(frame.payload.view_of())
+                        }
+                    }
+                    _ => {
+                        session_close_socket(mut session)
+                        return .Err(RpcError.new("protocol", "unknown WebSocket opcode"))
+                    }
+                }
+            }
+            .Incomplete => {
+                if session.rx.len() >= MAX_WS_MESSAGE_BYTES + 14u64 {
+                    session_close_socket(mut session)
+                    return .Err(RpcError.new("protocol", "WebSocket receive buffer exceeded 4 MiB limit"))
+                }
+                let n = session_read_some(mut session, 16384u64, deadline_ns, "WebSocket frame read")?
+                if n == 0u64 {
+                    session_close_socket(mut session)
+                    return .Err(RpcError.new("closed", "WebSocket connection closed by peer"))
+                }
+            }
+            .TooLarge { .. } => {
+                session_close_socket(mut session)
+                return .Err(RpcError.new("protocol", "WebSocket frame exceeds 4 MiB limit"))
+            }
+            .Malformed => {
+                session_close_socket(mut session)
+                return .Err(RpcError.new("protocol", "malformed WebSocket frame from server"))
+            }
+        }
+    }
+    .Err(RpcError.new("closed", "WebSocket session ended"))
+}
+
+/// Opens a loopback WebSocket connection to an arbitrary path (used by `browser-smoke` for CDP
+/// and by `session_open` for ZeroDeck's authenticated `/ws` route).
+pub fn session_open_path(
+    port: u16,
+    path: str,
+    token: str,
+    timeout_ms: u64,
+) -> Result<RpcSession, RpcError> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if path.len() == 0u64 || !path.starts_with("/") || has_ctl(path) {
+        return .Err(RpcError.new("protocol", "invalid WebSocket path parameter"))
+    }
+    let nonce_res = random_bytes_exact(16u64)
+    let nonce_vec: Vec<u8> = match nonce_res {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let nonce: [u8; 16] = [0u8; 16]
+    let ni: u64 = 0u64
+    while ni < 16u64 {
+        nonce[ni] = nonce_vec[ni]
+        ni = ni + 1u64
+    }
+    let key_arr: [u8; 24] = [0u8; 24]
+    let _ = std.enc.base64_encode_into(nonce, std.enc.Base64.Standard, mut key_arr)
+    let key: str = try {
+        std.bytes.to_str(key_arr)?
+    } catch {
+        std.Malformed { .. } => return .Err(RpcError.new("protocol", "failed to encode WebSocket key")),
+    }
+    let expected_accept: str = http.websocket_accept_key(key.clone())
+    if expected_accept.len() == 0u64 {
+        return .Err(RpcError.new("protocol", "failed to derive WebSocket accept key"))
+    }
+    let req: str = "GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    let t0: u64 = std.perf.now_ns()
+    let deadline_ns: u64 = deadline_after_ms(timeout_ms)
+    let conn_res = raw_connect(port, timeout_ms)
+    let conn: RawConn = match conn_res {
+        .Ok(c) => c,
+        .Err(err) => return .Err(err),
+    }
+    let req_bytes: [u8] = req
+    match raw_write_all(mut conn, req_bytes, deadline_ns, "WebSocket handshake send") {
+        .Ok(_) => {}
+        .Err(err) => {
+            raw_close(move conn)
+            return .Err(err)
+        }
+    }
+    let rx = std.bytes.Bytes.new()
+    let head_end: u64 = 0u64
+    let head_ready: bool = false
+    while !head_ready {
+        match find_double_crlf(rx.view_of()) {
+            .Some(end) => {
+                head_end = end
+                head_ready = true
+                break
+            }
+            .None => {}
+        }
+        if rx.len() >= 65536u64 {
+            raw_close(move conn)
+            return .Err(RpcError.new("protocol", "HTTP response headers exceed limit"))
+        }
+        let n: u64 = match raw_read_some(mut conn, mut rx, 4096u64, deadline_ns, "WebSocket handshake read") {
+            .Ok(v) => v,
+            .Err(err) => {
+                raw_close(move conn)
+                return .Err(err)
+            }
+        }
+        if n == 0u64 {
+            raw_close(move conn)
+            return .Err(RpcError.new("closed", "connection closed before WebSocket handshake completed"))
+        }
+    }
+    let parsed_head = try http.parse_reply_head(rx.view_of(), false)
+    let head = match move parsed_head {
+        .Ok(h) => h,
+        .Err(_) => {
+            raw_close(move conn)
+            return .Err(RpcError.new("protocol", "malformed HTTP response head"))
+        }
+    }
+    if head.status != 101u16 {
+        raw_close(move conn)
+        return .Err(RpcError.new("protocol", "WebSocket upgrade rejected with HTTP ${head.status}"))
+    }
+    let upgrade_ok: bool = match header_value(head.headers.clone(), "Upgrade") {
+        .Some(v) => std.text.eq_ignore_ascii_case(v.trim(), "websocket"),
+        .None => false,
+    }
+    let connection_ok: bool = match header_value(head.headers.clone(), "Connection") {
+        .Some(v) => header_has_token(v, "upgrade"),
+        .None => false,
+    }
+    let accept_ok: bool = match header_value(head.headers.clone(), "Sec-WebSocket-Accept") {
+        .Some(v) => v.trim() == expected_accept,
+        .None => false,
+    }
+    if !upgrade_ok {
+        raw_close(move conn)
+        return .Err(RpcError.new("protocol", "missing or invalid Upgrade: websocket header"))
+    }
+    if !connection_ok {
+        raw_close(move conn)
+        return .Err(RpcError.new("protocol", "missing or invalid Connection: Upgrade header"))
+    }
+    if !accept_ok {
+        raw_close(move conn)
+        return .Err(RpcError.new("protocol", "Sec-WebSocket-Accept verification failed"))
+    }
+    let leftover = std.bytes.Bytes.new()
+    let body_start: u64 = head.body_start
+    if body_start < rx.len() {
+        leftover.push_bytes(rx.view_range(body_start, rx.len()))
+    }
+    let RawConn { fd, poller, events } = move conn
+    let session = RpcSession {
+        fd,
+        poller,
+        events,
+        rx: leftover,
+        frag_opcode: 0u8,
+        frag_buf: std.bytes.Bytes.new(),
+        next_ws_id: 1u64,
+        token: token.clone(),
+        timed_out_ids: [],
+        closed: false,
+    }
+    let _ = head_end
+    let _ = t0
+    .Ok(session)
+}
+
+pub fn session_open(
+    port: u16,
+    token: str,
+    session_id: str,
+    timeout_ms: u64,
+) -> Result<RpcSession, RpcError> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if token.len() == 0u64 || has_ctl(token) {
+        return .Err(RpcError.new("protocol", "invalid auth token parameter"))
+    }
+    if has_ctl(session_id) {
+        return .Err(RpcError.new("protocol", "invalid session parameter"))
+    }
+    let path: str = "/ws?auth=${percent_component(token)}"
+    if session_id.len() > 0u64 {
+        path = "${path}&session=${percent_component(session_id)}"
+    }
+    session_open_path(port, path, token, timeout_ms)
+}
+
+// ─── Public RPC API ───────────────────────────────────────────────────────────────────────────
+
+/// Fetches `/auth/token` over loopback, then opens a WebSocket session on `port`; returns a live
+/// `RpcSession` or a redacted `RpcError`.
+pub fn open_session(
+    port: u16,
+    session_id: str,
+    timeout_ms: u64,
+) -> Result<RpcSession, RpcError> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let token_res = http_get_with_auth(port, "/auth/token", .None, timeout_ms)
+    let token: str = match token_res {
+        .Ok(resp) => {
+            if resp.status != 200u16 {
+                return .Err(RpcError.new("http", "GET /auth/token returned HTTP ${resp.status}"))
+            }
+            let t = resp.body.trim().clone()
+            if t.len() == 0u64 {
+                return .Err(RpcError.new("protocol", "GET /auth/token returned empty token"))
+            }
+            t
+        }
+        .Err(err) => return .Err(err),
+    }
+    match session_open(port, token.clone(), session_id, timeout_ms) {
+        .Ok(session) => .Ok(move session),
+        .Err(err) => .Err(RpcError.new(err.class, redact_token(err.message, token))),
+    }
+}
+
+/// Sends one RPC CALL on `session` and returns its sample; transport/protocol failures become
+/// failed samples rather than raising. Socket RTT is measured around the CALL send and matching
+/// REPLY/ERROR/DISCARD receive.
+pub fn call(
+    mut session: RpcSession,
+    route: str,
+    args_json: str,
+    timeout_ms: u64,
+) -> RpcSample needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let ws_id: u64 = session_next_ws_id(mut session)
+    let req_text: str = match encode_ws_call(ws_id, route, args_json) {
+        .Ok(r) => r,
+        .Err(err) => return sample_err(err.class, err.message),
+    }
+    let t0: u64 = std.perf.now_ns()
+    let deadline_ns: u64 = deadline_after_ms(timeout_ms)
+    match session_send_text(mut session, req_text, deadline_ns) {
+        .Ok(_) => {}
+        .Err(err) => return sample_err(err.class, redact_token(err.message, session.token.clone())),
+    }
+    loop {
+        let text: str = match session_recv_text(mut session, deadline_ns) {
+            .Ok(t) => t,
+            .Err(err) => {
+                if err.class == "timeout" {
+                    session_record_timed_out(mut session, ws_id)
+                }
+                return sample_err(err.class, redact_token(err.message, session.token.clone()))
+            }
+        }
+        let envelope: WsEnvelope = match parse_ws_envelope(text) {
+            .Ok(e) => e,
+            .Err(err) => return sample_err(err.class, redact_token(err.message, session.token.clone())),
+        }
+        if envelope.msg_type == WS_TYPE_EVENT || envelope.msg_type == WS_TYPE_FULL_SYNC {
+            continue
+        }
+        if envelope.msg_type == WS_TYPE_DISCARD {
+            let .Some(rx_id) = envelope.id else {
+                continue
+            }
+            if rx_id != ws_id {
+                if session_is_timed_out(session, rx_id) {
+                    session_send_ack(mut session, rx_id)
+                }
+                continue
+            }
+            let elapsed_ns: u64 = std.perf.now_ns() - t0
+            session_send_ack(mut session, ws_id)
+            let msg: str = sample_err_text("discard", "call ${ws_id} discarded by server")
+            return RpcSample {
+                ok: false,
+                elapsed_ns: .Some(elapsed_ns),
+                error_class: .Some("discard".clone()),
+                error_json: .Some(msg),
+                value_json: .None,
+            }
+        }
+        if envelope.msg_type == WS_TYPE_REPLY {
+            let .Some(rx_id) = envelope.id else {
+                return sample_err("protocol", "REPLY frame missing integer 'id'")
+            }
+            if rx_id != ws_id {
+                if session_is_timed_out(session, rx_id) {
+                    session_send_ack(mut session, rx_id)
+                    continue
+                }
+                return sample_err("protocol", "unexpected reply id ${rx_id} (expected ${ws_id})")
+            }
+            if !envelope.has_result {
+                return sample_err("protocol", "REPLY frame missing 'result' field")
+            }
+            let elapsed_ns: u64 = std.perf.now_ns() - t0
+            session_send_ack(mut session, ws_id)
+            return RpcSample {
+                ok: true,
+                elapsed_ns: .Some(elapsed_ns),
+                error_class: .None,
+                error_json: .None,
+                value_json: envelope.result_json,
+            }
+        }
+        if envelope.msg_type == WS_TYPE_ERROR {
+            let .Some(rx_id) = envelope.id else {
+                return sample_err("protocol", "ERROR frame missing integer 'id'")
+            }
+            if rx_id != ws_id {
+                if session_is_timed_out(session, rx_id) {
+                    session_send_ack(mut session, rx_id)
+                    continue
+                }
+                return sample_err("protocol", "unexpected error id ${rx_id} (expected ${ws_id})")
+            }
+            if !envelope.has_error {
+                return sample_err("protocol", "ERROR frame missing 'error' field")
+            }
+            let elapsed_ns: u64 = std.perf.now_ns() - t0
+            session_send_ack(mut session, ws_id)
+            return RpcSample {
+                ok: false,
+                elapsed_ns: .Some(elapsed_ns),
+                error_class: .Some("error_frame".clone()),
+                error_json: envelope.error_json,
+                value_json: .None,
+            }
+        }
+        return sample_err("protocol", "unexpected WS message type: ${envelope.msg_type}")
+    }
+    sample_err("closed", "WebSocket session ended")
+}
+
+@derive(Copy)
+priv struct InFlight {
+    priv ws_id: u64
+    priv req_idx: u64
+    priv send_ns: u64
+    priv deadline_ns: u64
+}
+
+priv fn in_flight_remove_at(mut items: Vec<InFlight>, idx: u64) {
+    let last_idx: u64 = items.len() - 1u64
+    if idx != last_idx {
+        items[idx] = items[last_idx]
+    }
+    let _ = std.Vec.try_pop(mut items)
+}
+
+/// Sends `requests` over `session` with bounded `max_in_flight`; replies may arrive out of order.
+/// Returns one sample per request in input order plus the measured execution window in ns.
+/// Timeouts, DISCARD frames, duplicate/unexpected ids and stream errors are recorded per request.
+pub fn pipeline(
+    mut session: RpcSession,
+    requests: Vec<CallRequest>,
+    max_in_flight: u64,
+    timeout_ms: u64,
+) -> PipelineResult needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let count: u64 = requests.len()
+    if count == 0u64 {
+        return PipelineResult { samples: [], window_ns: 0u64 }
+    }
+    let results: Vec<RpcSample> = []
+    let ri: u64 = 0u64
+    while ri < count {
+        results.push(sample_err("closed", "pipeline call was not answered"))
+        ri = ri + 1u64
+    }
+    if max_in_flight == 0u64 {
+        let failed: Vec<RpcSample> = []
+        let fi: u64 = 0u64
+        while fi < count {
+            failed.push(sample_err("protocol", "max_in_flight must be >= 1"))
+            fi = fi + 1u64
+        }
+        return PipelineResult { samples: failed, window_ns: 0u64 }
+    }
+    if session.closed {
+        let closed: Vec<RpcSample> = []
+        let ci: u64 = 0u64
+        while ci < count {
+            closed.push(sample_err("closed", "websocket is not open"))
+            ci = ci + 1u64
+        }
+        return PipelineResult { samples: closed, window_ns: 0u64 }
+    }
+
+    let in_flight: Vec<InFlight> = []
+    let next_to_send: u64 = 0u64
+    let window_start_ns: Option<u64> = .None
+    let window_end_ns: Option<u64> = .None
+    let broken: bool = false
+
+    while (next_to_send < count || in_flight.len() > 0u64) && !broken {
+        // Expire in-flight requests whose deadline passed.
+        let now_ns: u64 = std.perf.now_ns()
+        let keep: Vec<InFlight> = []
+        let ei: u64 = 0u64
+        while ei < in_flight.len() {
+            let entry: InFlight = in_flight[ei]
+            if now_ns >= entry.deadline_ns {
+                session_record_timed_out(mut session, entry.ws_id)
+                results[entry.req_idx] = sample_err("timeout", "operation timed out")
+                window_end_ns = .Some(now_ns)
+            } else {
+                keep.push(entry)
+            }
+            ei = ei + 1u64
+        }
+        in_flight = keep
+
+        // Dispatch up to max_in_flight new requests.
+        while in_flight.len() < max_in_flight && next_to_send < count {
+            let req: CallRequest = requests[next_to_send].clone()
+            let ws_id: u64 = session_next_ws_id(mut session)
+            let req_text: str = match encode_ws_call(ws_id, req.route.clone(), req.args_json.clone()) {
+                .Ok(r) => r,
+                .Err(err) => {
+                    results[next_to_send] = sample_err(err.class, err.message)
+                    window_end_ns = .Some(std.perf.now_ns())
+                    next_to_send = next_to_send + 1u64
+                    continue
+                }
+            }
+            let send_ns: u64 = std.perf.now_ns()
+            if window_start_ns is .None {
+                window_start_ns = .Some(send_ns)
+            }
+            let deadline_ns: u64 = send_ns + timeout_ms * 1_000_000u64
+            let send_res = session_send_text(mut session, req_text, deadline_ns)
+            match send_res {
+                .Ok(_) => {}
+                .Err(err) => {
+                    let msg = redact_token(err.message, session.token.clone())
+                    if err.class == "timeout" {
+                        results[next_to_send] = sample_err("timeout", "timed out sending CALL frame")
+                        window_end_ns = .Some(std.perf.now_ns())
+                        next_to_send = next_to_send + 1u64
+                        continue
+                    }
+                    fail_pipeline_remaining(mut results, in_flight.view_of(), next_to_send, count, "closed", msg)
+                    window_end_ns = .Some(std.perf.now_ns())
+                    broken = true
+                    break
+                }
+            }
+            in_flight.push(InFlight {
+                ws_id,
+                req_idx: next_to_send,
+                send_ns,
+                deadline_ns,
+            })
+            next_to_send = next_to_send + 1u64
+        }
+        if broken || in_flight.len() == 0u64 {
+            continue
+        }
+
+        let earliest_deadline: u64 = in_flight[0u64].deadline_ns
+        let di: u64 = 1u64
+        while di < in_flight.len() {
+            if in_flight[di].deadline_ns < earliest_deadline {
+                earliest_deadline = in_flight[di].deadline_ns
+            }
+            di = di + 1u64
+        }
+        let recv_res = session_recv_text(mut session, earliest_deadline)
+        let text: str = match recv_res {
+            .Ok(t) => t,
+            .Err(err) => {
+                if err.class == "timeout" {
+                    continue
+                }
+                let msg = redact_token(err.message, session.token.clone())
+                if err.class == "closed" {
+                    fail_pipeline_remaining(mut results, in_flight.view_of(), next_to_send, count, "closed", msg.clone())
+                    window_end_ns = .Some(std.perf.now_ns())
+                    broken = true
+                    break
+                }
+                fail_pipeline_remaining(mut results, in_flight.view_of(), next_to_send, count, "protocol", msg.clone())
+                window_end_ns = .Some(std.perf.now_ns())
+                broken = true
+                break
+            }
+        }
+        let recv_ns: u64 = std.perf.now_ns()
+        let envelope: WsEnvelope = match parse_ws_envelope(text) {
+            .Ok(e) => e,
+            .Err(err) => {
+                let msg = redact_token(err.message, session.token.clone())
+                fail_pipeline_remaining(mut results, in_flight.view_of(), next_to_send, count, "protocol", msg)
+                window_end_ns = .Some(recv_ns)
+                broken = true
+                break
+            }
+        }
+        if envelope.msg_type == WS_TYPE_EVENT || envelope.msg_type == WS_TYPE_FULL_SYNC {
+            continue
+        }
+        if envelope.msg_type == WS_TYPE_DISCARD {
+            let .Some(rx_id) = envelope.id else {
+                continue
+            }
+            let idx_opt: Option<u64> = in_flight_index(in_flight.view_of(), rx_id)
+            match idx_opt {
+                .None => {
+                    if session_is_timed_out(session, rx_id) {
+                        session_send_ack(mut session, rx_id)
+                    }
+                }
+                .Some(idx) => {
+                    let entry: InFlight = in_flight[idx]
+                    in_flight_remove_at(mut in_flight, idx)
+                    session_send_ack(mut session, rx_id)
+                    results[entry.req_idx] = RpcSample {
+                        ok: false,
+                        elapsed_ns: .Some(recv_ns - entry.send_ns),
+                        error_class: .Some("discard".clone()),
+                        error_json: .Some(sample_err_text("discard", "call ${rx_id} discarded by server")),
+                        value_json: .None,
+                    }
+                    window_end_ns = .Some(recv_ns)
+                }
+            }
+            continue
+        }
+        if envelope.msg_type == WS_TYPE_REPLY {
+            let .Some(rx_id) = envelope.id else {
+                let msg = "REPLY frame missing integer 'id'".clone()
+                fail_pipeline_remaining(mut results, in_flight.view_of(), next_to_send, count, "protocol", msg)
+                window_end_ns = .Some(recv_ns)
+                broken = true
+                break
+            }
+            let idx_opt: Option<u64> = in_flight_index(in_flight.view_of(), rx_id)
+            match idx_opt {
+                .None => {
+                    if session_is_timed_out(session, rx_id) {
+                        session_send_ack(mut session, rx_id)
+                    } else {
+                        let msg = "unexpected reply id ${rx_id}".clone()
+                        fail_pipeline_remaining(mut results, in_flight.view_of(), next_to_send, count, "protocol", msg)
+                        window_end_ns = .Some(recv_ns)
+                        broken = true
+                        break
+                    }
+                }
+                .Some(idx) => {
+                    if !envelope.has_result {
+                        let msg = "REPLY frame missing 'result' field".clone()
+                        fail_pipeline_remaining(mut results, in_flight.view_of(), next_to_send, count, "protocol", msg)
+                        window_end_ns = .Some(recv_ns)
+                        broken = true
+                        break
+                    }
+                    let entry: InFlight = in_flight[idx]
+                    in_flight_remove_at(mut in_flight, idx)
+                    session_send_ack(mut session, rx_id)
+                    results[entry.req_idx] = RpcSample {
+                        ok: true,
+                        elapsed_ns: .Some(recv_ns - entry.send_ns),
+                        error_class: .None,
+                        error_json: .None,
+                        value_json: envelope.result_json,
+                    }
+                    window_end_ns = .Some(recv_ns)
+                }
+            }
+            continue
+        }
+        if envelope.msg_type == WS_TYPE_ERROR {
+            let .Some(rx_id) = envelope.id else {
+                let msg = "ERROR frame missing integer 'id'".clone()
+                fail_pipeline_remaining(mut results, in_flight.view_of(), next_to_send, count, "protocol", msg)
+                window_end_ns = .Some(recv_ns)
+                broken = true
+                break
+            }
+            let idx_opt: Option<u64> = in_flight_index(in_flight.view_of(), rx_id)
+            match idx_opt {
+                .None => {
+                    if session_is_timed_out(session, rx_id) {
+                        session_send_ack(mut session, rx_id)
+                    } else {
+                        let msg = "unexpected error id ${rx_id}".clone()
+                        fail_pipeline_remaining(mut results, in_flight.view_of(), next_to_send, count, "protocol", msg)
+                        window_end_ns = .Some(recv_ns)
+                        broken = true
+                        break
+                    }
+                }
+                .Some(idx) => {
+                    if !envelope.has_error {
+                        let msg = "ERROR frame missing 'error' field".clone()
+                        fail_pipeline_remaining(mut results, in_flight.view_of(), next_to_send, count, "protocol", msg)
+                        window_end_ns = .Some(recv_ns)
+                        broken = true
+                        break
+                    }
+                    let entry: InFlight = in_flight[idx]
+                    in_flight_remove_at(mut in_flight, idx)
+                    session_send_ack(mut session, rx_id)
+                    results[entry.req_idx] = RpcSample {
+                        ok: false,
+                        elapsed_ns: .Some(recv_ns - entry.send_ns),
+                        error_class: .Some("error_frame".clone()),
+                        error_json: envelope.error_json,
+                        value_json: .None,
+                    }
+                    window_end_ns = .Some(recv_ns)
+                }
+            }
+            continue
+        }
+        let msg = "unexpected WS message type: ${envelope.msg_type}".clone()
+        fail_pipeline_remaining(mut results, in_flight.view_of(), next_to_send, count, "protocol", msg)
+        window_end_ns = .Some(recv_ns)
+        broken = true
+    }
+
+    let window_ns: u64 = match (window_start_ns, window_end_ns) {
+        (.Some(s), .Some(e)) => if e >= s { e - s } else { 0u64 },
+        _ => 0u64,
+    }
+    PipelineResult { samples: results, window_ns }
+}
+
+priv fn in_flight_index(items: [InFlight], ws_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].ws_id == ws_id {
             return .Some(i)
         }
         i = i + 1u64
@@ -712,260 +1865,83 @@ priv fn find_newline(bytes: [u8]) -> Option<u64> {
     .None
 }
 
-priv fn send_line(mut session: RpcSession, line: str) -> Result<(), RpcError> {
-    let b = std.bytes.Bytes.new()
-    b.push_str(line)
-    b.push_str("\n")
-    let ok_write: bool = try {
-        session.child.write_all(b.view_of())?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
+priv fn fail_pipeline_remaining(
+    mut results: Vec<RpcSample>,
+    in_flight: [InFlight],
+    next_to_send: u64,
+    count: u64,
+    class: str,
+    message: str,
+) {
+    let i: u64 = 0u64
+    while i < in_flight.len() {
+        let idx: u64 = in_flight[i].req_idx
+        if idx < count {
+            results[idx] = sample_err(class, message)
+        }
+        i = i + 1u64
     }
-    if !ok_write {
-        session.closed = true
-        return .Err(RpcError.new("closed", "failed to write request to transport adapter"))
+    let j: u64 = next_to_send
+    while j < count {
+        results[j] = sample_err(class, message)
+        j = j + 1u64
     }
-    .Ok(())
 }
 
-priv fn recv_line(mut session: RpcSession, timeout_ms: u64) -> Result<str, RpcError> {
-    let deadline_ns: u64 = std.perf.now_ns() + timeout_ms * 1000000u64
-    while true {
-        match find_newline(session.rx_buf.view_of()) {
-            .Some(nl) => {
-                let all = session.rx_buf.view_of()
-                let line_bytes = std.bytes.Bytes.new()
-                line_bytes.push_bytes(all[0u64..nl])
-                let rest = std.bytes.Bytes.new()
-                if nl + 1u64 < all.len() {
-                    rest.push_bytes(all[(nl + 1u64)..all.len()])
-                }
-                session.rx_buf = rest
-                let line_str: str = try {
-                    line_bytes.to_str()?
-                } catch {
-                    std.Malformed { .. } => {
-                        return .Err(RpcError.new("protocol", "transport adapter emitted invalid UTF-8"))
-                    }
-                }
-                return .Ok(line_str)
-            }
+/// Consumes the session, sends a best-effort WebSocket close frame and closes the socket/poller.
+pub fn close_session(move session: RpcSession) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let s = session
+    if !s.closed {
+        session_send_close(mut s)
+    }
+    if s.closed {
+        let RpcSession {
+            fd,
+            poller: _,
+            events: _,
+            rx: _,
+            frag_opcode: _,
+            frag_buf: _,
+            next_ws_id: _,
+            token: _,
+            timed_out_ids: _,
+            closed: _,
+        } = move s
+        match fd {
+            .Some(f) => std.sys.Net.close_quiet(move f),
             .None => {}
         }
-        let now_ns: u64 = std.perf.now_ns()
-        if now_ns >= deadline_ns {
-            return .Err(RpcError.new("timeout", "timed out waiting for response from transport adapter"))
-        }
-        let rem_ns: u64 = deadline_ns - now_ns
-        let tmp = std.bytes.Bytes.new()
-        let read_res: Result<u64, std.sys.IoError> = try {
-            .Ok(session.child.read_stdout_within(mut tmp, rem_ns)?)
-        } catch {
-            err => .Err(err),
-        }
-        match read_res {
-            .Ok(n) => {
-                if n == 0u64 {
-                    if std.perf.now_ns() >= deadline_ns {
-                        return .Err(RpcError.new("timeout", "timed out waiting for response from transport adapter"))
-                    }
-                    session.closed = true
-                    return .Err(RpcError.new("closed", "transport adapter closed stdout unexpectedly"))
-                }
-                session.rx_buf.push_bytes(tmp.view_of())
-            }
-            .Err(_) => {
-                if std.perf.now_ns() >= deadline_ns {
-                    return .Err(RpcError.new("timeout", "timed out waiting for response from transport adapter"))
-                }
-                session.closed = true
-                return .Err(RpcError.new("closed", "error reading stdout from transport adapter"))
-            }
-        }
-    }
-    .Err(RpcError.new("closed", "transport adapter stream ended"))
-}
-
-priv fn adapter_roundtrip(
-    mut session: RpcSession,
-    req_line: str,
-    timeout_ms: u64,
-    secret_to_redact: str,
-) -> Result<str, RpcError> {
-    if session.closed {
-        return .Err(RpcError.new("closed", "rpc session is closed"))
-    }
-    match send_line(mut session, req_line) {
-        .Ok(_) => {}
-        .Err(err) => return .Err(RpcError.new(err.class, redact_token(err.message, secret_to_redact))),
-    }
-    match recv_line(mut session, timeout_ms) {
-        .Ok(line) => .Ok(line),
-        .Err(err) => .Err(RpcError.new(err.class, redact_token(err.message, secret_to_redact))),
-    }
-}
-
-priv fn sleep_via_idle_pipe(mut session: RpcSession, delay_ms: u64) {
-    if session.closed || delay_ms == 0u64 {
         return
     }
-    let tmp = std.bytes.Bytes.new()
-    let _ = try session.child.read_stdout_within(mut tmp, delay_ms * 1000000u64)
+    let RpcSession {
+        fd,
+        poller,
+        events: _,
+        rx: _,
+        frag_opcode: _,
+        frag_buf: _,
+        next_ws_id: _,
+        token: _,
+        timed_out_ids: _,
+        closed: _,
+    } = move s
+    close_fd_and_poller(move fd, move poller)
 }
 
-priv fn session_http_get(
-    mut session: RpcSession,
-    port: u16,
-    path: str,
-    auth_opt: Option<str>,
-    timeout_ms: u64,
-) -> Result<HttpResponse, RpcError> {
-    let secret: str = match auth_opt.clone() {
-        .Some(t) => t,
-        .None => "",
-    }
-    let req: str = match auth_opt {
-        .Some(t) => encode_http_get_auth_req(port, path, t, timeout_ms),
-        .None => encode_http_get_req(port, path, timeout_ms),
-    }
-    let line = adapter_roundtrip(mut session, req, timeout_ms + 2000u64, secret)?
-    match parse_http_get_resp(line) {
-        .Ok(resp) => .Ok(resp),
-        .Err(err) => .Err(RpcError.new(err.class, redact_token(err.message, secret))),
-    }
-}
-
-// ─── Public RPC API ───────────────────────────────────────────────────────────────────────────
-
-/// Performs a one-shot loopback HTTP GET through a freshly spawned adapter and closes it before
-/// returning; errors include the classified `RpcError` with tokens redacted.
-pub fn http_get(
-    port: u16,
-    path: str,
-    timeout_ms: u64,
-) -> Result<HttpResponse, RpcError> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
-    let session = spawn_adapter()?
-    let res = session_http_get(mut session, port, path, .None, timeout_ms)
-    close_session(move session)
-    res
-}
-
-/// Fetches `/auth/token` over loopback, then opens a WebSocket session on `port`; returns a live
-/// `RpcSession` or a redacted `RpcError` after closing the adapter on failure.
-pub fn open_session(
-    port: u16,
-    session_id: str,
-    timeout_ms: u64,
-) -> Result<RpcSession, RpcError> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
-    let session = spawn_adapter()?
-    let token_res = session_http_get(mut session, port, "/auth/token", .None, timeout_ms)
-    let token: str = match token_res {
-        .Ok(resp) => {
-            if resp.status != 200u16 {
-                close_session(move session)
-                return .Err(RpcError.new("http", "GET /auth/token returned HTTP ${resp.status}"))
-            }
-            let t = resp.body.trim().clone()
-            if t.len() == 0u64 {
-                close_session(move session)
-                return .Err(RpcError.new("protocol", "GET /auth/token returned empty token"))
-            }
-            t
+priv fn close_fd_and_poller(move fd: Option<std.os.Fd>, move poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let p: std.sys.Poller = poller
+    match fd {
+        .Some(f) => {
+            let raw_fd: i32 = f.borrow().raw_fd()
+            let _ = try std.sys.Poll.deregister(mut p, raw_fd)
+            let _ = try std.sys.Poll.close(mut p)
+            std.sys.Net.close_quiet(move f)
         }
-        .Err(err) => {
-            close_session(move session)
-            return .Err(err)
-        }
-    }
-    let open_req = encode_open_req(port, token, session_id, timeout_ms)
-    let line_res = adapter_roundtrip(mut session, open_req, timeout_ms + 2000u64, token)
-    let line = match line_res {
-        .Ok(l) => l,
-        .Err(err) => {
-            close_session(move session)
-            return .Err(err)
-        }
-    }
-    match parse_open_resp(line) {
-        .Ok(_) => .Ok(move session),
-        .Err(err) => {
-            let safe_msg = redact_token(err.message, token)
-            close_session(move session)
-            .Err(RpcError.new(err.class, safe_msg))
+        .None => {
+            let _ = try std.sys.Poll.close(mut p)
         }
     }
 }
-
-/// Sends one RPC call on `session` using a fresh request id; returns a failed `RpcSample` on
-/// encoding/transport/protocol errors instead of raising.
-pub fn call(
-    mut session: RpcSession,
-    route: str,
-    args_json: str,
-    timeout_ms: u64,
-) -> RpcSample {
-    let id: u64 = session.next_id
-    session.next_id = id + 1u64
-    let req = match encode_call_req(id, route, args_json, timeout_ms) {
-        .Ok(r) => r,
-        .Err(err) => return sample_err(err.class, err.message),
-    }
-    match adapter_roundtrip(mut session, req, timeout_ms + 2000u64, "") {
-        .Ok(line) => parse_call_sample(line, id),
-        .Err(err) => sample_err(err.class, err.message),
-    }
-}
-
-/// Sends `requests` over `session` with bounded `max_in_flight`; an empty request list returns an
-/// empty success, while encode/transport failures produce all-failed samples. Wait budget scales
-/// with `timeout_ms * request count`.
-pub fn pipeline(
-    mut session: RpcSession,
-    requests: Vec<CallRequest>,
-    max_in_flight: u64,
-    timeout_ms: u64,
-) -> PipelineResult {
-    let count: u64 = requests.len()
-    if count == 0u64 {
-        return PipelineResult { samples: [], window_ns: 0u64 }
-    }
-    let start_id: u64 = session.next_id
-    session.next_id = start_id + count
-    let req = match encode_pipeline_req(start_id, requests, max_in_flight, timeout_ms) {
-        .Ok(r) => r,
-        .Err(err) => return PipelineResult { samples: all_failed_samples(count, err.class, err.message), window_ns: 0u64 },
-    }
-    let wait_budget_ms: u64 = timeout_ms * count + 2000u64
-    match adapter_roundtrip(mut session, req, wait_budget_ms, "") {
-        .Ok(line) => parse_pipeline_resp(line, start_id, count),
-        .Err(err) => PipelineResult { samples: all_failed_samples(count, err.class, err.message), window_ns: 0u64 },
-    }
-}
-
-/// Consumes the session, sends a `quit` JSONL op when still open, closes stdin, waits up to 1 s
-/// for clean exit and aborts the adapter child otherwise.
-pub fn close_session(move session: RpcSession) needs { std.sys.Process } {
-    let child = session.child
-    let closed = session.closed
-    if !closed {
-        let quit_bytes = std.bytes.of_str("{\"op\":\"quit\"}\n")
-        let _ = try child.write_all(quit_bytes.view_of())
-        child.close_stdin()
-        let waited: bool = match (try child.wait_within(1000000000u64)) {
-            .Ok(.Some(_)) => true,
-            _ => false,
-        }
-        if waited {
-            let _ = try child.close()
-        } else {
-            child.abort()
-        }
-    } else {
-        child.abort()
-    }
-}
-
 
 /// Returns a per-step timeout capped by both `max_ms` and the remaining `deadline_ns`
 /// (monotonic clock). Never returns 0, so steps fail fast rather than hang indefinitely.
@@ -983,26 +1959,26 @@ pub fn probe_step_timeout(deadline_ns: u64, max_ms: u64) -> u64 {
 /// Runs the full readiness handshake within `timeout_ms`: poll `/healthz`, fetch `/auth/token`,
 /// verify authenticated `/readyz`, open a WebSocket, verify `utilities/ping` returns `"pong"`,
 /// check the plugin set and echo-verify each expected plugin; returns `ReadyInfo` or a redacted
-/// `RpcError` and always closes the adapter.
+/// `RpcError` and always closes the session.
 pub fn ready_probe(
     port: u16,
     expected_plugins: Vec<str>,
     timeout_ms: u64,
-) -> Result<ReadyInfo, RpcError> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+) -> Result<ReadyInfo, RpcError> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
     let start_ns: u64 = std.perf.now_ns()
-    let deadline_ns: u64 = start_ns + timeout_ms * 1000000u64
-    let session = spawn_adapter()?
+    let deadline_ns: u64 = start_ns + timeout_ms * 1_000_000u64
+    let phases: PhaseTimings = phase_timings_new()
 
-    // 1. Poll /healthz until HTTP 200 (1-2 ms early, 10 ms after 500 ms).
+    // 1. Poll /healthz until HTTP 200 (2 ms early, 10 ms after 500 ms).
     let healthy: bool = false
     while std.perf.now_ns() < deadline_ns {
-        let rem_ms: u64 = (deadline_ns - std.perf.now_ns()) / 1000000u64
+        let rem_ms: u64 = (deadline_ns - std.perf.now_ns()) / 1_000_000u64
         let req_timeout: u64 = if rem_ms < 250u64 {
             if rem_ms == 0u64 { 1u64 } else { rem_ms }
         } else {
             250u64
         }
-        match session_http_get(mut session, port, "/healthz", .None, req_timeout) {
+        match http_get_with_auth(port, "/healthz", .None, req_timeout) {
             .Ok(resp) => {
                 if resp.status == 200u16 {
                     healthy = true
@@ -1016,128 +1992,126 @@ pub fn ready_probe(
         }
         let elapsed_ms: u64 = (std.perf.now_ns() - start_ns) / 1000000u64
         let delay_ms: u64 = if elapsed_ms < 500u64 { 2u64 } else { 10u64 }
-        sleep_via_idle_pipe(mut session, delay_ms)
+        std.sys.Clock.sleep(std.time.millis(delay_ms.to_i64()))
     }
     if !healthy {
-        close_session(move session)
         return .Err(RpcError.new("timeout", "GET /healthz did not return 200 within ${timeout_ms} ms"))
     }
+    phases.healthz_ns = std.perf.now_ns() - start_ns
 
     // 2. Fetch /auth/token (bounded by the remaining probe deadline).
+    let auth_start_ns: u64 = std.perf.now_ns()
     let step2_ms: u64 = probe_step_timeout(deadline_ns, timeout_ms)
-    let token_res = session_http_get(mut session, port, "/auth/token", .None, step2_ms)
+    let token_res = http_get_with_auth(port, "/auth/token", .None, step2_ms)
     let token: str = match token_res {
         .Ok(resp) => {
             if resp.status != 200u16 {
-                close_session(move session)
                 return .Err(RpcError.new("http", "GET /auth/token returned HTTP ${resp.status}"))
             }
             let t = resp.body.trim().clone()
             if t.len() == 0u64 {
-                close_session(move session)
                 return .Err(RpcError.new("protocol", "GET /auth/token returned empty token"))
             }
             t
         }
-        .Err(err) => {
-            close_session(move session)
-            return .Err(err)
-        }
+        .Err(err) => return .Err(err),
     }
+    phases.auth_ns = std.perf.now_ns() - auth_start_ns
 
-    // 3. Fetch authenticated /readyz.
-    let step3_ms: u64 = probe_step_timeout(deadline_ns, timeout_ms)
-    let readyz_res = session_http_get(mut session, port, "/readyz", .Some(token.clone()), step3_ms)
-    let (version, build_id, python_host_ready, frontend_ready) = match readyz_res {
-        .Ok(resp) => {
-            if resp.status != 200u16 {
-                close_session(move session)
-                return .Err(RpcError.new("http", "GET /readyz returned HTTP ${resp.status}"))
-            }
-            match parse_readyz_payload(resp.body) {
-                .Ok(info) => info,
-                .Err(err) => {
-                    close_session(move session)
-                    return .Err(err)
+    // 3. Poll authenticated /readyz until the Python host probe and plugin workers settle.
+    let readyz_start_ns: u64 = std.perf.now_ns()
+    let expected_count: u64 = expected_plugins.len()
+    let live: Option<ReadyzLive> = .None
+    while std.perf.now_ns() < deadline_ns {
+        let step3_ms: u64 = probe_step_timeout(deadline_ns, timeout_ms)
+        let readyz_res = http_get_with_auth(port, "/readyz", .Some(token.clone()), step3_ms)
+        match readyz_res {
+            .Ok(resp) => {
+                if resp.status != 200u16 {
+                    return .Err(RpcError.new("http", "GET /readyz returned HTTP ${resp.status}"))
+                }
+                match parse_readyz_live(resp.body) {
+                    .Ok(info) => {
+                        if info.python_host_ready && info.plugins_starting == 0u64 && info.plugins_ready >= expected_count {
+                            live = .Some(info)
+                            break
+                        }
+                        if info.plugins_failed > 0u64 && expected_count > 0u64 && info.plugins_ready < expected_count {
+                            return .Err(RpcError.new("not_ready", "target /readyz reported plugins_failed=${info.plugins_failed}"))
+                        }
+                    }
+                    .Err(err) => return .Err(err),
                 }
             }
+            .Err(err) => return .Err(err),
         }
-        .Err(err) => {
-            close_session(move session)
-            return .Err(err)
+        if std.perf.now_ns() >= deadline_ns {
+            break
         }
+        let elapsed_ms: u64 = (std.perf.now_ns() - start_ns) / 1000000u64
+        let delay_ms: u64 = if elapsed_ms < 500u64 { 2u64 } else { 10u64 }
+        std.sys.Clock.sleep(std.time.millis(delay_ms.to_i64()))
     }
+    let .Some(live_info) = live else {
+        return .Err(RpcError.new("timeout", "target /readyz did not become ready within ${timeout_ms} ms"))
+    }
+    phases.readyz_ns = std.perf.now_ns() - readyz_start_ns
+    phases.daemon = live_info.phases
+    let version: str = live_info.version.clone()
+    let build_id: str = live_info.build_id.clone()
+    let python_host_ready: bool = live_info.python_host_ready
+    let frontend_ready: bool = live_info.frontend_ready
     if !python_host_ready {
-        close_session(move session)
         return .Err(RpcError.new("not_ready", "target /readyz reported python_host_ready=false"))
     }
 
     // 4. Open WS session.
+    let open_start_ns: u64 = std.perf.now_ns()
     let step4_ms: u64 = probe_step_timeout(deadline_ns, timeout_ms)
-    let open_req = encode_open_req(port, token.clone(), "bench-ready-probe", step4_ms)
-    let open_wait_ms: u64 = probe_step_timeout(deadline_ns, step4_ms + 2000u64)
-    let open_line_res = adapter_roundtrip(mut session, open_req, open_wait_ms, token.clone())
-    match open_line_res {
-        .Ok(line) => match parse_open_resp(line) {
-            .Ok(_) => {}
-            .Err(err) => {
-                let msg = redact_token(err.message, token)
-                close_session(move session)
-                return .Err(RpcError.new(err.class, msg))
-            }
-        },
-        .Err(err) => {
-            close_session(move session)
-            return .Err(err)
-        }
+    let session_res = session_open(port, token.clone(), "bench-ready-probe", step4_ms)
+    let session: RpcSession = match session_res {
+        .Ok(s) => s,
+        .Err(err) => return .Err(RpcError.new(err.class, redact_token(err.message, token))),
     }
+    phases.ws_open_ns = std.perf.now_ns() - open_start_ns
 
     // 5. Verify utilities/ping -> "pong".
+    let ping_start_ns: u64 = std.perf.now_ns()
     let step5_ms: u64 = probe_step_timeout(deadline_ns, timeout_ms)
     let ping_sample = call(mut session, "utilities/ping", "[]", step5_ms)
     if !ping_sample.ok {
-        close_session(move session)
-        let cls = match ping_sample.error_class { .Some(c) => c, .None => "error" }
-        let msg = match ping_sample.error_json { .Some(j) => j, .None => "ping failed" }
-        return .Err(RpcError.new(cls, "utilities/ping failed: ${msg}"))
+        let cls = match ping_sample.error_class { .Some(c) => c, .None => "error".clone() }
+        let msg = match ping_sample.error_json { .Some(j) => j, .None => "ping failed".clone() }
+        return ready_fail(move session, token.clone(), RpcError.new(cls, "utilities/ping failed: ${msg}"))
     }
-    match is_pong_reply(ping_sample) {
-        .Ok(_) => {}
-        .Err(err) => {
-            close_session(move session)
-            return .Err(err)
-        }
+    if is_pong_sample(ping_sample) is .Err(err) {
+        return ready_fail(move session, token.clone(), err)
     }
+    phases.ping_ns = std.perf.now_ns() - ping_start_ns
 
     // 6. Verify loader/get_plugins (args: []) matches expected_plugins set.
+    let plugins_start_ns: u64 = std.perf.now_ns()
     let step6_ms: u64 = probe_step_timeout(deadline_ns, timeout_ms)
     let plugins_sample = call(mut session, "loader/get_plugins", "[]", step6_ms)
     if !plugins_sample.ok {
-        close_session(move session)
-        let cls = match plugins_sample.error_class { .Some(c) => c, .None => "error" }
-        let msg = match plugins_sample.error_json { .Some(j) => j, .None => "get_plugins failed" }
-        return .Err(RpcError.new(cls, "loader/get_plugins failed: ${msg}"))
+        let cls = match plugins_sample.error_class { .Some(c) => c, .None => "error".clone() }
+        let msg = match plugins_sample.error_json { .Some(j) => j, .None => "get_plugins failed".clone() }
+        return ready_fail(move session, token.clone(), RpcError.new(cls, "loader/get_plugins failed: ${msg}"))
     }
     let .Some(plugins_val_json) = plugins_sample.value_json else {
-        close_session(move session)
-        return .Err(RpcError.new("protocol", "loader/get_plugins missing value"))
+        return ready_fail(move session, token.clone(), RpcError.new("protocol", "loader/get_plugins missing value"))
     }
     let actual_plugins = match parse_plugin_names(plugins_val_json) {
         .Ok(list) => list,
-        .Err(err) => {
-            close_session(move session)
-            return .Err(err)
-        }
+        .Err(err) => return ready_fail(move session, token.clone(), err),
     }
-    match check_plugin_set(actual_plugins.clone(), expected_plugins.clone()) {
-        .Ok(_) => {}
-        .Err(err) => {
-            close_session(move session)
-            return .Err(err)
-        }
+    if check_plugin_set(actual_plugins.clone(), expected_plugins.clone()) is .Err(err) {
+        return ready_fail(move session, token.clone(), err)
     }
+    phases.plugins_ns = std.perf.now_ns() - plugins_start_ns
 
     // 7. Echo-verify every expected plugin with a deterministic 64-byte JSON payload.
+    let echo_start_ns: u64 = std.perf.now_ns()
     let i: u64 = 0u64
     while i < expected_plugins.len() {
         let plugin_name = expected_plugins[i].clone()
@@ -1145,14 +2119,13 @@ pub fn ready_probe(
         let args_json = make_echo_call_args(plugin_name.clone(), payload_json.clone())
         let step7_ms: u64 = probe_step_timeout(deadline_ns, timeout_ms)
         let echo_sample = call(mut session, "loader/call_plugin_method", args_json, step7_ms)
-        match verify_echo_reply(plugin_name, payload_json, echo_sample) {
-            .Ok(_) => {}
-            .Err(err) => {
-                close_session(move session)
-                return .Err(err)
-            }
+        if verify_echo_reply(plugin_name, payload_json, echo_sample) is .Err(err) {
+            return ready_fail(move session, token.clone(), err)
         }
         i = i + 1u64
+    }
+    if expected_plugins.len() > 0u64 {
+        phases.echo_ns = std.perf.now_ns() - echo_start_ns
     }
 
     close_session(move session)
@@ -1162,5 +2135,33 @@ pub fn ready_probe(
         python_host_ready,
         frontend_ready,
         plugins: actual_plugins,
+        phases,
     })
+}
+
+priv fn ready_fail(move session: RpcSession, token: str, err: RpcError) -> Result<ReadyInfo, RpcError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    close_session(move session)
+    .Err(RpcError.new(err.class, redact_token(err.message, token)))
+}
+
+priv fn is_pong_sample(sample: RpcSample) -> Result<(), RpcError> {
+    let .Some(val_json) = sample.value_json else {
+        return .Err(RpcError.new("protocol", "utilities/ping reply missing value"))
+    }
+    let parsed = try {
+        std.json.Value.parse(val_json)?
+    } catch {
+        std.json.Bad { .. } => return .Err(RpcError.new("protocol", "utilities/ping reply is not valid JSON")),
+    }
+    match parsed.as_str() {
+        .Some(s) => {
+            if s == "pong" {
+                .Ok(())
+            } else {
+                .Err(RpcError.new("protocol", "utilities/ping returned '${s}' instead of 'pong'"))
+            }
+        }
+        .None => .Err(RpcError.new("protocol", "utilities/ping reply must be string 'pong'")),
+    }
 }

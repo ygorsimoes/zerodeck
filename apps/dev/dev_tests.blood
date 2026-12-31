@@ -1,0 +1,417 @@
+/// Unit and integration tests for `apps/dev` (`zerodeck-dev`).
+namespace dev
+
+// ---------------------------------------------------------------------------
+// Argument parsing and subcommand validation (ported from dev-options.sh)
+// ---------------------------------------------------------------------------
+
+test "help parses with global options and usage anchors" {
+    let text = usage_text()
+    assert text.contains("Global options")
+    assert text.contains("--native")
+    assert text.contains("--no-color")
+    assert text.contains("sha256")
+    assert text.contains("http-get")
+    match parse_args(["--help"], "/repo", .None, .None) {
+        .Ok(o) => assert o.subcmd is .Help,
+        .Err(_) => assert false,
+    }
+}
+
+test "global flags accepted before and after subcommand" {
+    match parse_args(["--home", "/tmp/h", "--root", "/repo", "clean", "--yes"], "/default", .None, .None) {
+        .Ok(o) => {
+            assert o.subcmd is .Clean
+            assert o.home_set
+            assert o.home_dir == "/tmp/h"
+            assert o.root == "/repo"
+            assert o.yes
+        }
+        .Err(_) => assert false,
+    }
+    match parse_args(["--native", "--home", "/tmp/d", "doctor", "--port", "1338"], "/repo", .None, .None) {
+        .Ok(o) => {
+            assert o.subcmd is .Doctor
+            assert o.mode is .Native
+            assert o.port == 1338u16
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "incompatible flags rejected with exact diagnostics" {
+    let cases: [([str], str); 13] = [
+        (["doctor", "--no-frontend"], "--no-frontend is only valid for run or setup"),
+        (["clean", "--no-demo-plugin", "--yes"], "--no-demo-plugin is only valid for run or setup"),
+        (["logs", "--no-cef-check"], "--no-cef-check is only valid for run or setup"),
+        (["doctor", "--force-rebuild"], "--force-rebuild/--rebuild is only valid for run or setup"),
+        (["logs", "--port", "1338"], "--port is only valid for run, setup or doctor"),
+        (["--port", "1338", "check"], "--port is only valid for run, setup or doctor"),
+        (["check", "--build-only"], "--build-only is only valid for run"),
+        (["doctor", "--yes"], "--yes is only valid for clean"),
+        (["doctor", "-f"], "-f/--follow is only valid for logs"),
+        (["logs", "--native"], "--docker/--native is only valid for run, setup, check or doctor"),
+        (["nope"], "unknown subcommand: nope"),
+        (["--native", "doctor", "extra"], "unexpected argument"),
+        (["--docker", "--native", "doctor"], "cannot be used with '--native'"),
+    ]
+    for (argv, needle) in cases {
+        match parse_args(argv, "/repo", .None, .None) {
+            .Ok(_) => std.test.fail_msg("expected usage error containing '${needle}'"),
+            .Err(e) => assert e.message.contains(needle),
+        }
+    }
+}
+
+test "port parser enforces 1..=65535 and rejects leading zeros" {
+    assert parse_port_str("1") is .Some(1u16)
+    assert parse_port_str("1337") is .Some(1337u16)
+    assert parse_port_str("65535") is .Some(65535u16)
+    assert parse_port_str("0") is .None
+    assert parse_port_str("01337") is .None
+    assert parse_port_str("65536") is .None
+    assert parse_port_str("abc") is .None
+    assert parse_port_str("") is .None
+}
+
+test "utility subcommands sha256 and http-get parse arguments" {
+    match parse_args(["sha256", "/tmp/file.bin"], "/repo", .None, .None) {
+        .Ok(o) => {
+            assert o.subcmd is .Sha256
+            assert o.extra_args.len() == 1u64
+            assert o.extra_args[0u64] == "/tmp/file.bin"
+        }
+        .Err(_) => assert false,
+    }
+    match parse_args(["http-get", "--status", "--header", "X-Decky-Auth: tok", "http://127.0.0.1:1337/readyz"], "/repo", .None, .None) {
+        .Ok(o) => {
+            assert o.subcmd is .HttpGet
+            assert o.status_only
+            assert o.headers.len() == 1u64
+            assert o.extra_args[0u64] == "http://127.0.0.1:1337/readyz"
+        }
+        .Err(_) => assert false,
+    }
+    assert parse_args(["sha256"], "/repo", .None, .None) is .Err(_)
+    assert parse_args(["doctor", "--status"], "/repo", .None, .None) is .Err(_)
+}
+
+// ---------------------------------------------------------------------------
+// Terminal color, width, wrapping and summary (ported from dev-terminal.py)
+// ---------------------------------------------------------------------------
+
+test "terminal color policy respects NO_COLOR, CI, TERM=dumb and force" {
+    let off_pipe = compute_term_style(.Auto, false, false, false, "xterm", "truecolor", 80u64)
+    assert !off_pipe.color_enabled
+    assert off_pipe.width == 0u64
+
+    let on_tty = compute_term_style(.Auto, true, false, false, "xterm-256color", "truecolor", 100u64)
+    assert on_tty.color_enabled
+    assert on_tty.width == 100u64
+    assert on_tty.brand.contains("255;90;31")
+
+    assert !compute_term_style(.Auto, true, true, false, "xterm", "truecolor", 80u64).color_enabled
+    assert !compute_term_style(.Auto, true, false, true, "xterm", "truecolor", 80u64).color_enabled
+    assert !compute_term_style(.Auto, true, false, false, "dumb", "truecolor", 80u64).color_enabled
+    assert !compute_term_style(.Never, true, false, false, "xterm", "truecolor", 80u64).color_enabled
+    assert compute_term_style(.Force, false, true, true, "dumb", "", 80u64).color_enabled
+}
+
+test "visible_len ignores ANSI SGR and counts UTF-8 glyphs once" {
+    assert visible_len("plain") == 5u64
+    assert visible_len("\x1b[32m[ok]\x1b[0m") == 4u64
+    assert visible_len("a \u{00b7} b") == 5u64
+}
+
+test "wrap_lines keeps copyable commands intact across narrow widths" {
+    let lines = wrap_lines("Run ./scripts/dev bootstrap --docker to fix this", "  ", "  ", 32u64)
+    let joined = std.text.join(lines, "\n")
+    assert joined.contains("./scripts/dev bootstrap --docker")
+}
+
+test "duration and summary formatting" {
+    assert format_duration_ms(0u64) == "0.0s"
+    assert format_duration_ms(1450u64) == "1.5s"
+    assert format_duration_ms(65000u64) == "1m 5s"
+    let stats = BuildStats {
+        cached_count: 2u64,
+        built_count: 1u64,
+        build_time_ms: 3200u64,
+        frontend_state: "built",
+        frontend_time_ms: 4100u64,
+        download_time_ms: 0u64,
+        image_time_ms: 0u64,
+    }
+    let summary = format_build_summary(stats)
+    assert summary.contains("2 cached, 1 built")
+    assert summary.contains("build 3.2s")
+    assert summary.contains("frontend built (4.1s)")
+    assert format_doctor_summary(3u64, 1u64, 0u64) == "doctor: 3 ok \u{00b7} 1 warn \u{00b7} 0 fail"
+}
+
+// ---------------------------------------------------------------------------
+// Paths, pins, cache identity, clean safety and dev.env
+// ---------------------------------------------------------------------------
+
+test "normalize_lexical_path and unsafe clean guard" {
+    assert normalize_lexical_path("/a/b/../c/./d/") == "/a/c/d"
+    assert normalize_lexical_path("/") == "/"
+    assert normalize_lexical_path("/../..") == "/"
+    assert !is_safe_clean_target("/", "/repo", .Some("/home/dev"))
+    assert !is_safe_clean_target("/tmp", "/repo", .Some("/home/dev"))
+    assert !is_safe_clean_target("/home", "/repo", .Some("/home/dev"))
+    assert !is_safe_clean_target("/root", "/repo", .Some("/home/dev"))
+    assert !is_safe_clean_target("/repo", "/repo", .Some("/home/dev"))
+    assert !is_safe_clean_target("/home/dev", "/repo", .Some("/home/dev"))
+    assert !is_safe_clean_target("/a", "/a/b/repo", .Some("/home/dev"))
+    assert is_safe_clean_target("/repo/.dev-home", "/repo", .Some("/home/dev"))
+    assert is_safe_clean_target("/tmp/zd-dev-home-123", "/repo", .Some("/home/dev"))
+}
+
+test "pin parsing, shell quoting and cache tuple" {
+    assert parse_env_value("BLOOD_VERSION=0.0.28\nOTHER=x\n", "BLOOD_VERSION") is .Some("0.0.28")
+    assert parse_pnpm_package_manager("{\"packageManager\": \"pnpm@12.29.0\"}") is .Some("12.29.0")
+    assert is_sha256_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    assert !is_sha256_hex("012345")
+    assert shell_quote("/simple/path") == "/simple/path"
+    assert shell_quote("/path with 'quote'/x") == "'/path with '\\''quote'\\''/x'"
+    assert frontend_manifest_path("/a/b/frontend-dist/") == "/a/b/frontend-dist.inputs"
+    assert workspace_state_id("/workspace/zerodeck").len == 12u64
+    assert workspace_state_id("/workspace/zerodeck") == workspace_state_id("/workspace/zerodeck")
+    assert workspace_state_id("/workspace/a") != workspace_state_id("/workspace/b")
+    match resolve_cache_tuple(.Some("/custom/blood"), .Some("/xdg"), .Some("/home/u")) {
+        .Some((cache, parent, lock)) => {
+            assert cache == "/custom/blood"
+            assert parent == "/custom"
+            assert lock == "/custom/zerodeck-dev.lock"
+        }
+        .None => assert false,
+    }
+    assert resolve_cache_tuple(.None, .None, .None) is .None
+}
+
+test "render_dev_env emits expected exports and no dead ZERODECK_DEV_PORT" {
+    let text = render_dev_env("/repo", "/tmp/home", "/usr/bin/python3", 1338u16, "/tmp/home/frontend-dist")
+    assert text.contains("export ZERODECK_DEV_HOME=/tmp/home")
+    assert text.contains("export ZERODECK_READY_URL=http://127.0.0.1:1338")
+    assert text.contains("export ZERODECK_PYTHON_BIN=/usr/bin/python3")
+    assert text.contains("export ZERODECK_FRONTEND_DIR=/tmp/home/frontend-dist")
+    assert !text.contains("ZERODECK_DEV_PORT")
+}
+
+// ---------------------------------------------------------------------------
+// Runtime classification and doctor next-step decision table
+// ---------------------------------------------------------------------------
+
+test "version_token_from_line and clang/node parsers" {
+    assert version_token_from_line("blood 0.0.28 (#de7e0ab5, store)") == "0.0.28"
+    assert version_token_from_line("0.0.28") == "0.0.28"
+    assert parse_clang_major("Ubuntu clang version 21.1.8 (1ubuntu1)") is .Some(21u64)
+    assert parse_clang_major("no version") is .None
+    assert node_version_ok("v26.15.1")
+    assert !node_version_ok("v22.0.0")
+}
+
+test "classify_docker_output distinguishes daemon down and permission denied" {
+    let (st1, _) = classify_docker_output(0i32, "")
+    assert st1 is .Ok
+    let (st2, _) = classify_docker_output(1i32, "permission denied while trying to connect to the Docker daemon socket")
+    assert st2 is .PermissionDenied
+    let (st3, _) = classify_docker_output(1i32, "Cannot connect to the Docker daemon at unix:///var/run/docker.sock")
+    assert st3 is .DaemonDown
+}
+
+test "decide_runtime covers native, docker and auto precedence" {
+    let empty_probe = RuntimeProbe {
+        blood_state: .Missing,
+        blood_bin: "",
+        blood_version: "",
+        user_blood_ok: false,
+        docker_state: .Missing,
+        docker_detail: "docker CLI not found on PATH",
+        docker_cli: false,
+    }
+    let auto_fail = decide_runtime(.Auto, "0.0.28", empty_probe.clone(), "dev")
+    assert !auto_fail.ok
+    assert auto_fail.reason.contains("Blood 0.0.28")
+    assert auto_fail.reason.contains("Docker")
+
+    let mismatch_probe = empty_probe.clone()
+    mismatch_probe.blood_state = .Mismatch
+    mismatch_probe.blood_version = "0.0.24"
+    let native_fail = decide_runtime(.Native, "0.0.28", mismatch_probe, "dev")
+    assert !native_fail.ok
+    assert native_fail.reason.contains("0.0.24")
+    assert native_fail.reason.contains("0.0.28")
+
+    let user_probe = empty_probe.clone()
+    user_probe.user_blood_ok = true
+    let native_user = decide_runtime(.Native, "0.0.28", user_probe, "dev")
+    assert native_user.ok
+    assert native_user.activate_user_blood
+}
+
+test "choose_doctor_next_step prioritizes git dubious, python, and cache" {
+    let base = DoctorFacts {
+        root: "/repo",
+        home_dir: "/repo/.dev-home",
+        home_set: false,
+        port: 1337u16,
+        blood_version: "0.0.28",
+        runtime_selected: "native",
+        runtime_missing: false,
+        docker_cli: true,
+        docker_ok: true,
+        docker_state: .Ok,
+        python_fail: false,
+        git_dubious: true,
+        git_missing: false,
+        cache_fail: true,
+        cache_fail_path: "/home/dev/.cache/blood",
+        cache_under_home: true,
+        native_toolchain_missing: false,
+        runtime_libs_missing: false,
+        xz_missing: false,
+        host_frontend_missing: false,
+        devhome_unwritable: false,
+        devhome_exists: false,
+        devhome_setup_needed: true,
+        port_busy: false,
+        images_missing: false,
+        cef_missing: false,
+    }
+    let s1 = choose_doctor_next_step(base.clone())
+    assert s1.cmd.contains("safe.directory")
+    let f2 = base.clone()
+    f2.git_dubious = false
+    f2.python_fail = true
+    assert choose_doctor_next_step(f2).text.contains("Python >= 3.10")
+    let f3 = base
+    f3.git_dubious = false
+    assert choose_doctor_next_step(f3).cmd.contains("chown")
+}
+
+// ---------------------------------------------------------------------------
+// Loopback HTTP parser and filesystem integration tests
+// ---------------------------------------------------------------------------
+
+test "parse_loopback_url and parse_http_response" {
+    match parse_loopback_url("http://127.0.0.1:1337/readyz") {
+        .Ok(u) => {
+            assert u.host == "127.0.0.1"
+            assert u.port == 1337u16
+            assert u.path == "/readyz"
+        }
+        .Err(_) => assert false,
+    }
+    assert parse_loopback_url("http://example.com:80/") is .Err(_)
+    assert parse_loopback_url("https://127.0.0.1:1337/") is .Err(_)
+    match parse_http_response("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok") {
+        .Ok(r) => {
+            assert r.status == 200u16
+            assert r.body == "ok"
+        }
+        .Err(_) => assert false,
+    }
+    assert parse_http_response("not http") is .Err(_)
+}
+
+test "sha256_file_hex matches RFC vector and stage_frontend_sources excludes outputs" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-dev-cli-test")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        let sample = std.path.join(root.clone(), "abc.txt")
+        std.sys.Fs.write(sample.clone(), std.bytes.of_str("abc"))?
+        match sha256_file_hex(sample) {
+            .Ok(hex) => assert hex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            .Err(e) => std.test.fail_msg("sha256_file_hex failed: ${e}"),
+        }
+        let fe_src = std.path.join(root.clone(), "frontend")
+        std.sys.Fs.make_dir_all(std.path.join(fe_src.clone(), "src"))?
+        std.sys.Fs.make_dir_all(std.path.join(fe_src.clone(), "node_modules/pkg"))?
+        std.sys.Fs.make_dir_all(std.path.join(fe_src.clone(), "dist"))?
+        std.sys.Fs.write(std.path.join(root.clone(), "package.json"), std.bytes.of_str("{\"packageManager\":\"pnpm@12.29.0\"}"))?
+        std.sys.Fs.write(std.path.join(fe_src.clone(), "src/index.ts"), std.bytes.of_str("export const x = 1;"))?
+        std.sys.Fs.write(std.path.join(fe_src.clone(), "node_modules/pkg/index.js"), std.bytes.of_str("skip"))?
+        std.sys.Fs.write(std.path.join(fe_src.clone(), "dist/bundle.js"), std.bytes.of_str("skip"))?
+        let stage = std.path.join(root.clone(), "stage")
+        match stage_frontend_sources(root, stage.clone()) {
+            .Ok(()) => {
+                assert is_file(std.path.join(stage.clone(), "package.json"))
+                assert is_file(std.path.join(stage.clone(), "frontend/src/index.ts"))
+                assert !is_file(std.path.join(stage.clone(), "frontend/node_modules/pkg/index.js"))
+                assert !is_file(std.path.join(stage, "frontend/dist/bundle.js"))
+            }
+            .Err(e) => std.test.fail_msg("stage_frontend_sources failed: ${e}"),
+        }
+    }
+}
+
+test "probe_runtime_for_mode skips docker in native mode" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let pins = ToolchainPins {
+            blood_version: "0.0.28",
+            blood_sha256_amd64: "",
+            blood_sha256_arm64: "",
+            blood_image: "zerodeck-blood-dev:0.0.28",
+            pnpm_version: "12.29.0",
+            pnpm_sha256: "",
+            node_version: "26.15.1",
+            node_sha256_amd64: "",
+            node_sha256_arm64: "",
+            frontend_image: "zerodeck-frontend-build:26",
+        }
+        let paths = DevPaths {
+            root: "/nonexistent/root",
+            repo_writable: false,
+            home_dir: "/nonexistent/home",
+            home_set: true,
+            data_root: "/nonexistent/data",
+            user_blood_bin: "/nonexistent/data/bin/blood",
+            user_blood_store: "/nonexistent/data/std-store",
+            user_node_dir: "/nonexistent/data/node",
+            user_pnpm_prefix: "/nonexistent/data/pnpm",
+            cache_host: "/nonexistent/cache",
+            cache_parent: "/nonexistent",
+            lock_path: "/nonexistent/zerodeck-dev.lock",
+        }
+        let probe = probe_runtime_for_mode(.Native, pins, paths)
+        assert !probe.docker_cli
+        assert probe.docker_state is .Missing
+        assert probe.docker_detail == "skipped in --native mode"
+    }
+}
+
+test "header_present_in searches provided directories without reprobing" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-dev-hdr-test")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let inc_a = std.path.join(td.path().clone(), "inc-a")
+        let inc_b = std.path.join(td.path().clone(), "inc-b")
+        std.sys.Fs.make_dir_all(std.path.join(inc_b.clone(), "openssl"))?
+        std.sys.Fs.write(std.path.join(inc_b.clone(), "openssl/ssl.h"), std.bytes.of_str("/* ok */"))?
+        let dirs: Vec<str> = [inc_a, inc_b]
+        assert header_present_in(dirs.view_of(), "openssl/ssl.h")
+        assert !header_present_in(dirs.view_of(), "sodium.h")
+    }
+}
+
+test "format_gib_one_decimal and disk_space_low match doctor threshold" {
+    assert format_gib_one_decimal(100u64) == "0.0"
+    assert format_gib_one_decimal(1048576u64) == "1.0"
+    assert format_gib_one_decimal(6291456u64) == "6.0"
+    assert disk_space_low(100u64)
+    assert disk_space_low(6291455u64)
+    assert !disk_space_low(6291456u64)
+}
+
+test "collect_worker_failures preserves 1-based line numbers and enforces limit" {
+    assert collect_worker_failures("", 5u64).len() == 0u64
+    assert collect_worker_failures("info: started\ninfo: ready\n", 5u64).len() == 0u64
+    let sample = "info: boot\nzerodeckd worker failed plugin=CI Echo error=boom\ninfo: listening\nworker failed plugin=Two\nworker failed plugin=Three\n"
+    let hits = collect_worker_failures(sample, 2u64)
+    assert hits.len() == 2u64
+    assert hits[0u64] == "2:zerodeckd worker failed plugin=CI Echo error=boom"
+    assert hits[1u64] == "4:worker failed plugin=Two"
+}

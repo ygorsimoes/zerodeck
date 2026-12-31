@@ -45,30 +45,10 @@ priv fn vl_prepare_dirs(root: str) needs { std.sys.Fs, std.sys.Process } fails {
 }
 
 priv fn vl_config(root: str) -> DaemonConfig needs { std.sys.Fs } {
-    let is_root = vl_is_root()
-    let host_uid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
-    let host_gid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
-    DaemonConfig {
-        host: "127.0.0.1",
-        port: 0u16,
-        unprivileged_path: root.clone(),
-        privileged_path: root.clone(),
-        user_home: root.clone(),
-        plugins_dir: "${root}/plugins",
-        settings_dir: "${root}/settings",
-        runtime_dir: "${root}/data",
-        log_dir: "${root}/logs",
-        python_bin: resolve_python_bin(.None),
-        python_host_dir: resolve_python_host_dir(.None),
-        version: "0.1.7",
-        build_id: "validation-w3-lifecycle",
-        invocation_id: "validation-w3-lifecycle",
-        safe_mode: false,
-        check_config: false,
-        healthcheck: false,
-        host_uid,
-        host_gid,
-    }
+    let cfg = test_daemon_config(root, 0u16, "validation-w3-lifecycle", "validation-w3-lifecycle");
+    cfg.cef_debugger_base_url = "http://127.0.0.1:8080";
+    cfg.cef_frontend_base_url = "";
+    cfg
 }
 
 priv fn vl_coord_for(cfg: DaemonConfig) -> CallCoordinator needs { std.sys.Fs, storage.SafeFs } {
@@ -158,7 +138,7 @@ priv fn vl_fake_worker(
         },
         pid: 0i32,
         generation: "gen-${name}-fake",
-        state: if dead { "stopped" } else { "running" },
+        state: if dead { plugins.PluginState.Stopped } else { plugins.PluginState.Running },
         sock: move sock,
         out_fd: move out_fd,
         err_fd: move err_fd,
@@ -187,8 +167,8 @@ priv fn vl_make_zip(
     let script = "import sys, zipfile\nout=sys.argv[1]\nsrc=sys.argv[2]\nwith zipfile.ZipFile(out,'w') as z:\n    for n in ['plugin.json','package.json','main.py']:\n        z.write(src+'/'+n, n)\n"
     let argv = Vec.with_capacity<str>(5u64)
     argv.push(python_bin.clone())
-    argv.push("-c".clone())
-    argv.push(script.clone())
+    argv.push("-c")
+    argv.push(script)
     argv.push(dest.clone())
     argv.push(src.clone())
     let cmd = std.sys.argv_command(argv)
@@ -208,7 +188,7 @@ priv fn vl_make_zip(
 
 priv fn vl_sha256(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let bytes = std.sys.Fs.read(path)?
-    archives.sha256_hex(bytes.view_of())
+    hash.sha256_hex(bytes.view_of())
 }
 
 priv fn vl_has_parked_tree(plugins_dir: str) -> bool needs { std.sys.Fs } {
@@ -241,7 +221,7 @@ priv fn vl_has_journal(plugins_dir: str) -> bool needs { std.sys.Fs } {
 
 // W3-2.4 — a catalog replacement in the same directory must replace the running worker.
 test "W3-2.4 reconciliation restarts worker when catalog revision changes in same directory" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestNativeHosts } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-val-w3-24")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -262,11 +242,11 @@ test "W3-2.4 reconciliation restarts worker when catalog revision changes in sam
             name: "ValidationRevision",
             dir: plugin_dir.clone(),
             entrypoint: "${plugin_dir}/main.py",
-            version: .Some("2.0.0".clone()),
+            version: .Some("2.0.0"),
             api_version: 1i64,
             passive: false,
             root_flag: false,
-            directory: "ValidationRevision".clone(),
+            directory: "ValidationRevision",
             revision: .Some(new_sha.clone()),
         })
         coord.plugin_mutation_dirty = true
@@ -279,8 +259,8 @@ test "W3-2.4 reconciliation restarts worker when catalog revision changes in sam
             "ValidationRevision",
             "ValidationRevision",
             plugin_dir.clone(),
-            .Some("1.0.0".clone()),
-            .Some(old_sha.clone()),
+            .Some("1.0.0"),
+            .Some(old_sha),
             move sock,
             false,
         )?
@@ -289,13 +269,13 @@ test "W3-2.4 reconciliation restarts worker when catalog revision changes in sam
         reconcile_plugin_workers(mut coord, mut workers, cfg.clone())
 
         if workers.len_linear() != 1u64 {
-            let reason = plugin_failure_reason(coord.clone(), "ValidationRevision".clone()) ?? "<none>".clone()
+            let reason = plugin_failure_reason(coord.clone(), "ValidationRevision") ?? "<none>"
             std.test.fail_msg("reconciled revision update left ${workers.len_linear()} workers (failure=${reason}); expected one new worker")
             return
         }
         let got_rev = match workers.items[0u64].info.revision.clone() {
             .Some(r) => r,
-            .None => "".clone(),
+            .None => "",
         }
         if got_rev != new_sha {
             std.test.fail_msg("worker kept stale revision `${got_rev}` after catalog changed to `${new_sha}` in the same directory")
@@ -307,7 +287,7 @@ test "W3-2.4 reconciliation restarts worker when catalog revision changes in sam
 
 // W3-2.5 — install must wait for backend readiness before confirming, and roll back on failure.
 test "W3-2.5 failed upgrade backend startup rolls back to previous plugin tree" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestNativeHosts } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-val-w3-25")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -338,10 +318,10 @@ test "W3-2.5 failed upgrade backend startup rolls back to previous plugin tree" 
         let first = install_plugin_managed(mut coord, InstallRequest {
             url_or_path: v1_zip.clone(),
             is_remote: false,
-            expected_name: .Some("ValidationInstall".clone()),
-            expected_version: .Some("1.0.0".clone()),
+            expected_name: .Some("ValidationInstall"),
+            expected_version: .Some("1.0.0"),
             sha256: .Some(v1_sha.clone()),
-            install_type: "local".clone(),
+            install_type: "local",
             user_confirmed: true,
             directory_hint: .None,
         })
@@ -356,10 +336,10 @@ test "W3-2.5 failed upgrade backend startup rolls back to previous plugin tree" 
         let upgrade = install_plugin_managed(mut coord, InstallRequest {
             url_or_path: v2_zip.clone(),
             is_remote: false,
-            expected_name: .Some("ValidationInstall".clone()),
-            expected_version: .Some("2.0.0".clone()),
+            expected_name: .Some("ValidationInstall"),
+            expected_version: .Some("2.0.0"),
             sha256: .Some(v2_sha.clone()),
-            install_type: "local".clone(),
+            install_type: "local",
             user_confirmed: true,
             directory_hint: .None,
         })
@@ -371,12 +351,12 @@ test "W3-2.5 failed upgrade backend startup rolls back to previous plugin tree" 
             .Err(_) => {}
         }
 
-        let installed_version = match find_known_plugin(coord.clone(), "ValidationInstall".clone()) {
+        let installed_version = match find_known_plugin(coord.clone(), "ValidationInstall") {
             .Some(p) => match p.version {
                 .Some(v) => v,
-                .None => "".clone(),
+                .None => "",
             },
-            .None => "".clone(),
+            .None => "",
         }
         if installed_version != "1.0.0" {
             std.test.fail_msg("failed upgrade left catalog version `${installed_version}` instead of restored 1.0.0")
@@ -390,11 +370,7 @@ test "W3-2.5 failed upgrade backend startup rolls back to previous plugin tree" 
             std.test.fail_msg("failed upgrade left an install journal behind")
             return
         }
-        let package_text: str = try {
-            std.sys.Fs.read_text("${cfg.plugins_dir}/ValidationInstall/package.json")?.clone()
-        } catch {
-            _ => "".clone(),
-        }
+        let package_text: str = std.sys.Fs.read_text("${cfg.plugins_dir}/ValidationInstall/package.json") ?? ""
         if !package_text.contains("1.0.0") {
             std.test.fail_msg("failed upgrade did not restore the previous installed tree: package.json=${package_text}")
             return
@@ -404,7 +380,7 @@ test "W3-2.5 failed upgrade backend startup rolls back to previous plugin tree" 
 
 // W3-2.6 — an in-flight plugin call with no response must expire and release execution resources.
 test "W3-2.6 in-flight plugin call times out and releases pending execution resources after 60s" {
-    provide { std.sys.Host, processes.SpawnHost, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+    provide { std.sys.Host, processes.SpawnHost, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls, tls.Disabled } {
         let t0: u64 = 1_000_000_000_000u64
         let deadline_ns: u64 = 60_000_000_000u64
         let coord = CallCoordinator.with_limits(256u64, 300_000_000_000u64, 1u64, 16u64, 1u64)
@@ -418,9 +394,9 @@ test "W3-2.6 in-flight plugin call times out and releases pending execution reso
         let fake = vl_fake_worker(
             "HangPlug",
             "hang",
-            plugin_dir.clone(),
-            .Some("1.0.0".clone()),
-            .Some("rev-hang".clone()),
+            plugin_dir,
+            .Some("1.0.0"),
+            .Some("rev-hang"),
             move sock,
             false,
         )?
@@ -433,8 +409,8 @@ test "W3-2.6 in-flight plugin call times out and releases pending execution reso
             replay.WS_CODE_CALL,
             ParsedCall {
                 id: 1u64,
-                route: "loader/call_plugin_method".clone(),
-                args_json: "[\"HangPlug\",\"hang\"]".clone(),
+                route: "loader/call_plugin_method",
+                args_json: "[\"HangPlug\",\"hang\"]",
             },
             "[]",
             "[]",
@@ -448,7 +424,7 @@ test "W3-2.6 in-flight plugin call times out and releases pending execution reso
                 return
             }
         }
-        assert workers.items[0u64].enqueue_call(ipc_id, "hang".clone(), "[]".clone())
+        assert workers.items[0u64].enqueue_call(ipc_id, "hang", "[]")
         assert coord.pending.len() == 1u64
         assert coord.cache.in_flight_count() == 1u64
         assert coord.cache.conn_executing == 1u64
@@ -461,8 +437,8 @@ test "W3-2.6 in-flight plugin call times out and releases pending execution reso
             replay.WS_CODE_CALL,
             ParsedCall {
                 id: 2u64,
-                route: "loader/call_plugin_method".clone(),
-                args_json: "[\"HangPlug\",\"hang2\"]".clone(),
+                route: "loader/call_plugin_method",
+                args_json: "[\"HangPlug\",\"hang2\"]",
             },
             "[]",
             "[]",
@@ -490,7 +466,7 @@ test "W3-2.6 in-flight plugin call times out and releases pending execution reso
             9u64,
             scope.clone(),
             replay.WS_CODE_CALL,
-            ParsedCall { id: 99u64, route: "utilities/ping".clone(), args_json: "[]".clone() },
+            ParsedCall { id: 99u64, route: "utilities/ping", args_json: "[]" },
             "[]",
             "[]",
             .None,
@@ -506,12 +482,12 @@ test "W3-2.6 in-flight plugin call times out and releases pending execution reso
 
 // W3-2.9 — unexpected worker death must trigger reconciliation even without catalog mutation.
 test "W3-2.9 dead worker triggers automatic reconciliation without catalog mutation" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestNativeHosts } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-val-w3-29a")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
         let cfg = vl_config(root.clone())
-        cfg.python_bin = "/bin/false".clone()
+        cfg.python_bin = "/bin/false"
         vl_prepare_dirs(root.clone())?
         let coord = vl_coord_for(cfg.clone())
         coord.python_host_ready = true
@@ -520,12 +496,12 @@ test "W3-2.9 dead worker triggers automatic reconciliation without catalog mutat
             name: "RecoveryPlug",
             dir: "${cfg.plugins_dir}/RecoveryPlug".clone(),
             entrypoint: "${cfg.plugins_dir}/RecoveryPlug/main.py".clone(),
-            version: .Some("1.0.0".clone()),
+            version: .Some("1.0.0"),
             api_version: 1i64,
             passive: false,
             root_flag: false,
-            directory: "RecoveryPlug".clone(),
-            revision: .Some("rev-recovery".clone()),
+            directory: "RecoveryPlug",
+            revision: .Some("rev-recovery"),
         })
 
         let (sock, peer) = std.sys.Unix.pair_nonblocking()?
@@ -536,8 +512,8 @@ test "W3-2.9 dead worker triggers automatic reconciliation without catalog mutat
             "RecoveryPlug",
             "RecoveryPlug",
             "${cfg.plugins_dir}/RecoveryPlug".clone(),
-            .Some("1.0.0".clone()),
-            .Some("rev-recovery".clone()),
+            .Some("1.0.0"),
+            .Some("rev-recovery"),
             move sock,
             true,
         )?
@@ -545,7 +521,7 @@ test "W3-2.9 dead worker triggers automatic reconciliation without catalog mutat
 
         reconcile_plugin_workers(mut coord, mut workers, cfg.clone())
 
-        if coord.plugin_generation == 0u64 && plugin_failure_reason(coord.clone(), "RecoveryPlug".clone()) is .None {
+        if coord.plugin_generation == 0u64 && plugin_failure_reason(coord.clone(), "RecoveryPlug") is .None {
             std.test.fail_msg("reconciliation returned early for a dead worker with no catalog mutation: generation=0 failure=<none> workers=${workers.len_linear()}")
             return
         }
@@ -558,12 +534,12 @@ test "W3-2.9 dead worker triggers automatic reconciliation without catalog mutat
 
 // W3-2.9 — repeated crashes must back off and trip a crash-loop breaker instead of respawning forever.
 test "W3-2.9 repeated worker crashes trip backoff or crash-loop circuit breaker" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestNativeHostsDisabled } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-val-w3-29b")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
         let cfg = vl_config(root.clone())
-        cfg.python_bin = "/bin/false".clone()
+        cfg.python_bin = "/bin/false"
         vl_prepare_dirs(root.clone())?
         let coord = vl_coord_for(cfg.clone())
         coord.python_host_ready = true
@@ -571,12 +547,12 @@ test "W3-2.9 repeated worker crashes trip backoff or crash-loop circuit breaker"
             name: "CrashLoopPlug",
             dir: "${cfg.plugins_dir}/CrashLoopPlug".clone(),
             entrypoint: "${cfg.plugins_dir}/CrashLoopPlug/main.py".clone(),
-            version: .Some("1.0.0".clone()),
+            version: .Some("1.0.0"),
             api_version: 1i64,
             passive: false,
             root_flag: false,
-            directory: "CrashLoopPlug".clone(),
-            revision: .Some("rev-crash".clone()),
+            directory: "CrashLoopPlug",
+            revision: .Some("rev-crash"),
         })
 
         let ws_loop = gateway_http.WsLoop.open(ws_session.Config.default(), gateway_http.DEFAULT_WS_READ_BYTES)?
@@ -592,8 +568,8 @@ test "W3-2.9 repeated worker crashes trip backoff or crash-loop circuit breaker"
                 "CrashLoopPlug",
                 "CrashLoopPlug",
                 "${cfg.plugins_dir}/CrashLoopPlug".clone(),
-                .Some("1.0.0".clone()),
-                .Some("rev-crash".clone()),
+                .Some("1.0.0"),
+                .Some("rev-crash"),
                 move sock,
                 false,
             )?
@@ -604,7 +580,7 @@ test "W3-2.9 repeated worker crashes trip backoff or crash-loop circuit breaker"
             // Force reconciliation every iteration to model a crash immediately followed by a
             // lifecycle turn; the breaker/backoff must still stop runaway spawn attempts.
             coord.plugin_mutation_dirty = true
-            reconcile_plugin_workers(mut coord, mut workers, cfg.clone())
+            reconcile_plugin_workers(mut coord, mut workers, cfg)
             i = i + 1u64
         }
 

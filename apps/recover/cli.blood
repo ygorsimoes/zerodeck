@@ -11,18 +11,18 @@
 namespace recover
 
 /// Default root-owned update root used when `--root` is absent.
-pub const DEFAULT_ROOT: str = "/home/.zerodeck"
+priv const DEFAULT_ROOT: str = "/home/.zerodeck"
 
 /// Exit status for successful recovery or help/version output.
-pub const EXIT_OK: i32 = 0i32
+priv const EXIT_OK: i32 = 0i32
 /// Exit status for runtime or recovery failures.
-pub const EXIT_ERROR: i32 = 1i32
+priv const EXIT_ERROR: i32 = 1i32
 /// Exit status for CLI usage errors.
-pub const EXIT_USAGE: i32 = 2i32
+priv const EXIT_USAGE: i32 = 2i32
 
 /// Invocation form: standalone operator recovery or the boot-triggered service path.
 @derive(Copy, Eq)
-pub enum CliMode {
+priv enum CliMode {
     Standalone,
     RecoverBoot,
 }
@@ -37,7 +37,7 @@ pub struct RunOptions {
 
 /// Top-level parse result: a recovery run or an informational exit.
 @derive(Eq)
-pub enum CliCommand {
+priv enum CliCommand {
     Run { opts: RunOptions },
     Help,
     Version,
@@ -45,18 +45,18 @@ pub enum CliCommand {
 
 /// Usage error carrying its message and the exit status to report.
 @derive(Eq)
-pub struct CliError {
+priv struct CliError {
     pub message: str,
     pub exit_code: i32,
 }
 
 /// Returns the CLI help text documenting both standalone and `recover-boot` forms.
-pub fn help_text() -> str {
+priv fn help_text() -> str {
     "Restore an interrupted ZeroDeck transaction\n\nUsage: zerodeck-recover [recover-boot] [OPTIONS]\n\nOptions:\n      --root <ROOT>  Root-owned update root [default: /home/.zerodeck]\n      --check        Print the plan without restoring files\n  -h, --help         Print help\n  -V, --version      Print version"
 }
 
 /// Returns the `zerodeck-recover <version>` string from the generated version constant.
-pub fn version_text() -> str {
+priv fn version_text() -> str {
     "zerodeck-recover ${DECLARED_VERSION}"
 }
 
@@ -64,75 +64,78 @@ priv fn usage_err(msg: str) -> CliError {
     CliError { message: msg.clone(), exit_code: EXIT_USAGE }
 }
 
-/// Parses CLI arguments (excluding argv[0]).
-pub fn parse_cli(args: [str]) -> Result<CliCommand, CliError> {
-    let mode: CliMode = .Standalone
-    let mode_set: bool = false
-    let root: str = DEFAULT_ROOT
-    let root_set: bool = false
-    let check: bool = false
-    let after_double_dash: bool = false
+priv fn recover_spec() -> cli.Spec {
+    let s = cli.root("zerodeck-recover", "Restore an interrupted ZeroDeck transaction")
+    s = cli.with_version(move s, version_text())
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "root", .Maybe, cli.Attrs {
+        role: .Option { long: "root", value_name: "ROOT", default: .Some(DEFAULT_ROOT) },
+        help: "Root-owned update root",
+    })
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "check", .Flag, cli.Attrs {
+        role: .Flag { long: "check" },
+        help: "Print the plan without restoring files",
+    })
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "mode", .Maybe, cli.Attrs {
+        role: .Positional { value_name: "MODE" },
+        help: "Optional recover-boot mode",
+    })
+    s
+}
 
+priv fn map_parse_error(err: cli.ParseError) -> CliError {
+    match err {
+        .UnknownFlag { flag, .. } => CliError { message: "unexpected argument '${flag}' found", exit_code: EXIT_USAGE },
+        .UnexpectedArgument { token, .. } => CliError { message: "unexpected argument '${token}' found", exit_code: EXIT_USAGE },
+        .UnexpectedValue { flag, value, .. } => CliError { message: "unexpected argument '${flag}=${value}' found", exit_code: EXIT_USAGE },
+        .MissingValue { flag, .. } => CliError { message: "a value is required for '${flag}' but none was supplied", exit_code: EXIT_USAGE },
+        .Duplicate { flag, .. } => CliError { message: "the argument '${flag}' cannot be used multiple times", exit_code: EXIT_USAGE },
+        .InvalidValue { flag, raw, .. } => CliError { message: "invalid value '${raw}' for '${flag}'", exit_code: EXIT_USAGE },
+        .MissingRequired { .. } => CliError { message: "a required argument was not provided", exit_code: EXIT_USAGE },
+        .MissingSubcommand { .. } => CliError { message: "unexpected argument '' found", exit_code: EXIT_USAGE },
+        .Conflict { first_flag, second_flag, .. } => CliError { message: "the argument '${first_flag}' cannot be used with '${second_flag}'", exit_code: EXIT_USAGE },
+        .MissingDependency { flag, .. } => CliError { message: "the argument '${flag}' requires another argument", exit_code: EXIT_USAGE },
+        .UnknownSubcommand { name, .. } => CliError { message: "unexpected argument '${name}' found", exit_code: EXIT_USAGE },
+        .Custom { message, .. } => CliError { message: message.clone(), exit_code: EXIT_USAGE },
+    }
+}
+
+/// Parses CLI arguments (excluding argv[0]).
+priv fn parse_cli(args: [str]) -> Result<CliCommand, CliError> {
+    let owned = Vec.with_capacity(args.len())
     let i: u64 = 0u64
     while i < args.len() {
-        let arg: str = args[i]
-        if !after_double_dash && arg == "--" {
-            after_double_dash = true
-            i = i + 1u64
-            continue
-        }
-        if !after_double_dash && (arg == "-h" || arg == "--help") {
-            return .Ok(.Help)
-        }
-        if !after_double_dash && (arg == "-V" || arg == "--version") {
-            return .Ok(.Version)
-        }
-        if !after_double_dash && arg == "--check" {
-            check = true
-            i = i + 1u64
-            continue
-        }
-        if !after_double_dash && arg == "--root" {
-            if root_set {
-                return .Err(usage_err("the argument '--root <ROOT>' cannot be used multiple times"))
-            }
-            if i + 1u64 >= args.len() {
-                return .Err(usage_err("a value is required for '--root <ROOT>' but none was supplied"))
-            }
-            let val: str = args[i + 1u64]
-            if val.is_empty() {
-                return .Err(usage_err("a non-empty value is required for '--root <ROOT>'"))
-            }
-            root = val.clone()
-            root_set = true
-            i = i + 2u64
-            continue
-        }
-        if !after_double_dash && arg.starts_with("--root=") {
-            if root_set {
-                return .Err(usage_err("the argument '--root <ROOT>' cannot be used multiple times"))
-            }
-            let val: str = arg[7u64..arg.len()].clone()
-            if val.is_empty() {
-                return .Err(usage_err("a non-empty value is required for '--root <ROOT>'"))
-            }
-            root = val
-            root_set = true
-            i = i + 1u64
-            continue
-        }
-        if !after_double_dash && arg.starts_with("-") {
-            return .Err(usage_err("unexpected argument '${arg}' found"))
-        }
-        if !mode_set && arg == "recover-boot" {
-            mode = .RecoverBoot
-            mode_set = true
-            i = i + 1u64
-            continue
-        }
-        return .Err(usage_err("unexpected argument '${arg}' found"))
+        owned.push(args[i].clone())
+        i = i + 1u64
     }
-
+    let spec = recover_spec()
+    let m: cli.Matches = match (try cli.matches(spec, owned)) {
+        .Ok(matched) => matched,
+        .Err(outcome) => match outcome.kind {
+            .Help { .. } => return .Ok(.Help),
+            .Version => return .Ok(.Version),
+            .Completion { .. } => return .Err(usage_err("shell completions are not supported")),
+            .Error { err } => return .Err(map_parse_error(err)),
+        },
+    }
+    let mode: CliMode = .Standalone
+    let mode_values = cli.texts(m, cli.ROOT_CMD, "mode")
+    if mode_values.len() > 0u64 {
+        if mode_values[0u64] != "recover-boot" {
+            return .Err(usage_err("unexpected argument '${mode_values[0u64]}' found"))
+        }
+        mode = .RecoverBoot
+    }
+    let root_values = cli.texts(m, cli.ROOT_CMD, "root")
+    let root: str = if root_values.len() > 0u64 {
+        let value = root_values[0u64]
+        if value.is_empty() {
+            return .Err(usage_err("a non-empty value is required for '--root <ROOT>'"))
+        }
+        value.clone()
+    } else {
+        DEFAULT_ROOT
+    }
+    let check = cli.count_hits(m, cli.ROOT_CMD, "check") > 0u64
     .Ok(.Run {
         opts: RunOptions { mode, root, check },
     })

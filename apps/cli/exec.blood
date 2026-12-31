@@ -35,14 +35,14 @@ pub struct TargetEnv {
 
 /// Which external program a delegated command invokes.
 @derive(Copy, Eq)
-pub enum TargetRole {
+priv enum TargetRole {
     Controller,
     Installer,
     Systemd,
 }
 
 /// Program name reported for a delegated target role.
-pub fn TargetRole.as_str(role: TargetRole) -> str {
+priv fn TargetRole.as_str(role: TargetRole) -> str {
     match role {
         .Controller => "zerodeckctl",
         .Installer => "zerodeck-install",
@@ -52,7 +52,7 @@ pub fn TargetRole.as_str(role: TargetRole) -> str {
 
 /// The pure selection result for a parsed command.
 @derive(Eq)
-pub enum ResolvedTarget {
+priv enum ResolvedTarget {
     /// Spawn a fixed-argv process (`Invocation`) and propagate its exit status.
     External {
         invocation: Invocation,
@@ -93,14 +93,14 @@ priv fn failure(message: str) -> ExecOutcome {
 }
 
 /// True when `--quiet` suppresses child stdout for `cmd` without hiding JSON output.
-pub fn quiet_suppresses(cmd: Command) -> bool {
+priv fn quiet_suppresses(cmd: Command) -> bool {
     let flags: GlobalFlags = cmd.flags()
     flags.quiet && !flags.json && !keeps_stdout(cmd)
 }
 
 /// Derives the pinned installer path as `controller.parent()/zerodeck-install`, falling back to
 /// `<root>/bin/zerodeck-install` when the controller has no parent directory.
-pub fn repair_installer_path(flags: GlobalFlags) -> str {
+priv fn repair_installer_path(flags: GlobalFlags) -> str {
     let parent_res: Result<str, NotFound> = try std.path.parent(flags.controller)
     match parent_res {
         .Ok(parent) => std.path.join(parent, "zerodeck-install"),
@@ -186,7 +186,7 @@ priv fn trim_url_slashes(raw: str) -> str {
 ///
 /// Global flags are resolved during parsing, `--root` is appended last for controller commands
 /// (repair passes it early among the installer flags), and no argument is ever shell-interpolated.
-pub fn resolve_target(cmd: Command, paths: TargetPaths, env: TargetEnv) -> ResolvedTarget {
+priv fn resolve_target(cmd: Command, paths: TargetPaths, env: TargetEnv) -> ResolvedTarget {
     let flags: GlobalFlags = cmd.flags()
     match cmd {
         .Help { .. } | .Version { .. } => .InProcess,
@@ -343,16 +343,16 @@ priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn dev_env_marker_present(flags: GlobalFlags) -> bool needs { std.sys.Fs } {
-    if file_exists(std.path.join(flags.root.clone(), "dev.env".clone())) {
+    if file_exists(std.path.join(flags.root.clone(), "dev.env")) {
         return true
     }
     match (try std.path.parent(flags.root.clone())) {
         .Ok(parent) => {
-            if file_exists(std.path.join(parent.clone(), "dev.env".clone())) {
+            if file_exists(std.path.join(parent.clone(), "dev.env")) {
                 return true
             }
             match (try std.path.parent(parent)) {
-                .Ok(grandparent) => if file_exists(std.path.join(grandparent, "dev.env".clone())) {
+                .Ok(grandparent) => if file_exists(std.path.join(grandparent, "dev.env")) {
                     return true
                 },
                 .Err(_) => {}
@@ -362,11 +362,11 @@ priv fn dev_env_marker_present(flags: GlobalFlags) -> bool needs { std.sys.Fs } 
     }
     match (try std.path.parent(flags.controller.clone())) {
         .Ok(parent) => {
-            if file_exists(std.path.join(parent.clone(), "dev.env".clone())) {
+            if file_exists(std.path.join(parent.clone(), "dev.env")) {
                 return true
             }
             match (try std.path.parent(parent)) {
-                .Ok(grandparent) => file_exists(std.path.join(grandparent, "dev.env".clone())),
+                .Ok(grandparent) => file_exists(std.path.join(grandparent, "dev.env")),
                 .Err(_) => false,
             }
         }
@@ -393,12 +393,12 @@ priv fn dev_home_active(cmd: Command, env: TargetEnv) -> bool needs { std.sys.Fs
 }
 
 /// Translates a dynamic-loader failure from a delegated child into an actionable `next:` hint.
-pub fn translate_loader_failure(stderr: str, exit_code: u8) -> str {
+priv fn translate_loader_failure(stderr: str, exit_code: u8) -> str {
     if exit_code != 127u8 || !std.text.contains(stderr.clone(), "error while loading shared libraries") {
         return stderr.clone()
     }
     let marker: str = "error while loading shared libraries: "
-    let mut_lib: str = "the required shared library".clone()
+    let mut_lib: str = "the required shared library"
     let found: Result<u64, std.NotFound> = try {
         .Ok(std.text.find(stderr.clone(), marker.clone())?)
     } catch {
@@ -409,7 +409,7 @@ pub fn translate_loader_failure(stderr: str, exit_code: u8) -> str {
             let start: u64 = pos + marker.len
             let rest: str = stderr[start..stderr.len].clone()
             let colon: Result<u64, std.NotFound> = try {
-                .Ok(std.text.find(rest.clone(), ":".clone())?)
+                .Ok(std.text.find(rest.clone(), ":")?)
             } catch {
                 err => .Err(err)
             }
@@ -424,7 +424,7 @@ pub fn translate_loader_failure(stderr: str, exit_code: u8) -> str {
         }
         .Err(_) => {}
     }
-    let base: str = if std.text.ends_with(stderr.clone(), "\n".clone()) { stderr } else { "${stderr}\n" }
+    let base: str = if std.text.ends_with(stderr.clone(), "\n") { stderr } else { "${stderr}\n" }
     "${base}  next: ${mut_lib} is missing; run ./scripts/dev doctor or use Docker (see docs/guides/quickstart.md#prerequisites)\n"
 }
 
@@ -539,7 +539,7 @@ priv fn run_streamed_command(
             exit_code: 1u8,
             stdout: "",
             stderr: "",
-            error_message: .Some("daemon restart failed".clone()),
+            error_message: .Some("daemon restart failed"),
         }
     }
     ExecOutcome {
@@ -696,7 +696,7 @@ priv fn read_latest_install_report(logs_dir: str) -> ExecOutcome needs { std.sys
 }
 
 /// Emits the honest first-run bootstrap guidance without claiming the shell bootstrap ran.
-pub fn execute_bootstrap(cmd: Command) -> ExecOutcome {
+priv fn execute_bootstrap(cmd: Command) -> ExecOutcome {
     let flags: GlobalFlags = cmd.flags()
     let extra: str = match cmd {
         .Bootstrap { docker, native, port, .. } => {
@@ -709,16 +709,16 @@ pub fn execute_bootstrap(cmd: Command) -> ExecOutcome {
             }
             match (try b.to_str()) {
                 .Ok(s) => s,
-                .Err(_) => "".clone(),
+                .Err(_) => "",
             }
         }
-        _ => "".clone(),
+        _ => "",
     }
     let _ = flags
     ExecOutcome {
         exit_code: 1u8,
-        stdout: "".clone(),
-        stderr: "".clone(),
+        stdout: "",
+        stderr: "",
         error_message: .Some("bootstrap prepares a developer checkout before the CLI binary is built\n  next: run ./scripts/dev bootstrap${extra} (or ./scripts/dev) from the checkout"),
     }
 }
@@ -729,7 +729,7 @@ pub fn execute_bootstrap(cmd: Command) -> ExecOutcome {
 /// `exit_code`. A spawn/setup failure becomes `error_message` with exit code `1`. A child's
 /// nonzero status is propagated verbatim for controller and installer targets (including 75);
 /// a failed daemon restart reports exit code `1` with `daemon restart failed`.
-pub fn execute_command(cmd: Command, paths: TargetPaths, env: TargetEnv) -> ExecOutcome
+priv fn execute_command(cmd: Command, paths: TargetPaths, env: TargetEnv) -> ExecOutcome
     needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let stream_output: bool = match cmd {
         .Logs { follow, .. } => follow,
@@ -788,14 +788,14 @@ pub fn execute_command(cmd: Command, paths: TargetPaths, env: TargetEnv) -> Exec
                 ExecOutcome {
                     exit_code: 0u8,
                     stdout: url_json(base),
-                    stderr: "".clone(),
+                    stderr: "",
                     error_message: .None,
                 }
             } else {
                 ExecOutcome {
                     exit_code: 0u8,
                     stdout: "url:        ${base}\nhealth:     ${base}/healthz\nready:      ${base}/readyz\nauth_token: ${base}/auth/token\nauth_header: X-Decky-Auth\n".clone(),
-                    stderr: "".clone(),
+                    stderr: "",
                     error_message: .None,
                 }
             }
@@ -821,7 +821,7 @@ pub fn execute_command(cmd: Command, paths: TargetPaths, env: TargetEnv) -> Exec
 }
 
 /// Environment-derived path defaults used by `main` and tests.
-pub fn load_target_paths() -> TargetPaths needs { std.sys.Env } {
+priv fn load_target_paths() -> TargetPaths needs { std.sys.Env } {
     let config_dir: str = std.sys.Env.var("ZERODECK_CONFIG_DIR") ?? DEFAULT_CONFIG_DIR
     let logs_dir: str = resolve_logs_dir()
     TargetPaths {
@@ -868,7 +868,7 @@ priv fn read_update_env_value(config_dir: str, name: str) -> Option<str> needs {
 }
 
 /// Environment-derived runtime values used by `main` and injected in tests.
-pub fn load_target_env(paths: TargetPaths) -> TargetEnv
+priv fn load_target_env(paths: TargetPaths) -> TargetEnv
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let euid: u32 = match std.os.current_euid() {
         .Some(uid) => uid,
@@ -904,7 +904,7 @@ priv fn resolve_ready_url() -> str needs { std.sys.Env } {
             let parsed: Result<u64, str> = try {
                 .Ok(std.num.parse_u64(raw.clone())?)
             } catch {
-                _ => .Err("invalid".clone())
+                _ => .Err("invalid")
             }
             match parsed {
                 .Ok(n) => if n >= 1u64 && n <= 65535u64 {

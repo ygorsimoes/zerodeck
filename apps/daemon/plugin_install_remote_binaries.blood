@@ -1,0 +1,267 @@
+/// Asynchronous remote-binary download and verification phase for plugin install jobs.
+namespace daemon
+
+priv fn step_install_job_remote_binaries(
+    mut job: PluginInstallJob,
+    mut coord: CallCoordinator,
+    now_ns: u64,
+) -> Result<InstallJobDriver, (str, str)> needs {
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Process,
+    processes.SpawnHost,
+    storage.SafeFs,
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+} {
+    let .Some(staged_plugin) = job.staged_plugin.clone() else {
+        return .Err(("BackendError", "missing staged plugin"))
+    };
+    let specs = staged_plugin.remote_binary.clone()
+    if job.remote_bin_index >= specs.len() {
+        job.phase = INSTALL_JOB_ACTIVATE
+        return .Ok(.Continue)
+    }
+    let spec = specs[job.remote_bin_index].clone()
+    let spec_name = spec.name.clone()
+    match plugins.validate_single_filename(spec_name.clone()) {
+        .Ok(()) => {}
+        .Err(_) => return .Err(("ValueError", "invalid remote_binary filename `${spec_name}`".clone())),
+    }
+    let bin_dir = "${job.staged_dir}/bin"
+    match lstat_optional(bin_dir.clone()) {
+        .Ok(.Some(st)) => {
+            if !(st.kind is .Dir) {
+                return .Err(("BackendError", "plugin bin path exists and is not a directory"))
+            }
+        }
+        .Ok(.None) => {}
+        .Err(err) => return .Err(("BackendError", "cannot inspect plugin bin path: ${storage.io_error_detail(err)}")),
+    }
+    match storage.create_dir_mode(bin_dir.clone(), 0o755u32) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(("BackendError", "cannot create plugin bin directory: ${storage.platform_error_message(err)}")),
+    }
+    let max_bytes = contracts.limits.PLUGIN_MAX_REMOTE_BINARY_BYTES
+    if job.remote_bin_stage == 0u8 {
+        let expected: Option<str> = match spec.sha256hash.clone() {
+            .Some(raw) => {
+                let trimmed = std.text.lower(raw.trim().clone())
+                if trimmed.len() > 0u64 { .Some(trimmed) } else { .None }
+            }
+            .None => .None,
+        }
+        if expected is .None && !job.allow_unverified {
+            return .Err(("MissingSha256Error", "remote_binary `${spec_name}` requires a SHA-256 digest".clone()))
+        }
+        job.remote_bin_expected = expected
+        let fetch_cfg = match coord.fetch_config_override.clone() {
+            .Some(c) => c,
+            .None => gateway_fetch.FetchConfig.default(),
+        }
+        match gateway_fetch.start_upstream_open(
+            fetch_cfg,
+            .Get,
+            spec.url.clone(),
+            Vec.new<network_policy.HeaderPair>(),
+            Vec.new<u8>(),
+        ) {
+            .Ok(open) => {
+                put_job_upstream_open(mut job, move open)
+                job.remote_bin_stage = 1u8
+                .Ok(.Continue)
+            }
+            .Err(err) => {
+                let msg = gateway_fetch.fetch_error_message(err)
+                let status = gateway_fetch.fetch_error_status(err)
+                if status == 403u16 || status == 400u16 {
+                    return .Err(("HttpPolicyError", msg))
+                }
+                return .Err(("BackendError", msg))
+            }
+        }
+    } else if job.remote_bin_stage == 1u8 {
+        let open_opt = std.mem.replace<Option<gateway_fetch.UpstreamOpen>>(mut job.upstream_open, .None)
+        let .Some(open) = open_opt else {
+            return .Err(("BackendError", "missing remote_binary upstream open job"))
+        };
+        match open.step(now_ns) {
+            .Pending => {
+                put_job_upstream_open(mut job, move open)
+                .Ok(.Continue)
+            }
+            .Ready => match open.finish() {
+                .Ok(stream) => {
+                    if stream.status != 200u16 {
+                        let status = stream.status
+                        stream.close()
+                        return .Err(("BackendError", "remote_binary `${spec_name}` download returned HTTP ${status}".clone()))
+                    }
+                    let temp = "${bin_dir}/.download-${spec_name}"
+                    let dest_fd = match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp.clone()), .CreateNew, 0o600u32)) {
+                        .Ok(f) => move f,
+                        .Err(err) => {
+                            stream.close()
+                            return .Err(("BackendError", "cannot write remote_binary `${spec_name}`: ${storage.io_error_detail(err)}"))
+                        }
+                    }
+                    let _ = try std.sys.set_file_mode(dest_fd, 0o600u32)
+                    job.remote_bin_temp = temp
+                    put_job_download_fd(mut job, move dest_fd)
+                    put_job_upstream(mut job, move stream)
+                    job.copied_bytes = 0u64
+                    job.hasher = hash.Sha256.new()
+                    job.remote_bin_stage = 2u8
+                    .Ok(.Continue)
+                }
+                .Err(err) => {
+                    let msg = gateway_fetch.fetch_error_message(err)
+                    let status = gateway_fetch.fetch_error_status(err)
+                    if status == 403u16 || status == 400u16 {
+                        return .Err(("HttpPolicyError", msg))
+                    }
+                    return .Err(("BackendError", msg))
+                }
+            },
+            .Failed => match open.finish() {
+                .Err(err) => {
+                    let msg = gateway_fetch.fetch_error_message(err)
+                    let status = gateway_fetch.fetch_error_status(err)
+                    if status == 403u16 || status == 400u16 {
+                        return .Err(("HttpPolicyError", msg))
+                    }
+                    return .Err(("BackendError", msg))
+                }
+                .Ok(stream) => {
+                    stream.close()
+                    return .Err(("BackendError", "remote_binary upstream open failed"))
+                }
+            },
+        }
+    } else if job.remote_bin_stage == 2u8 {
+        let stream_opt = std.mem.replace<Option<gateway_fetch.UpstreamStream>>(mut job.upstream, .None)
+        let .Some(stream) = stream_opt else {
+            return .Err(("BackendError", "missing remote_binary upstream stream"))
+        };
+        let budget = 0u64
+        loop {
+            let read_res: Result<gateway_fetch.StreamRead, gateway_fetch.FetchError> = try {
+                .Ok(stream.try_read_chunk(now_ns)?)
+            } catch {
+                err => .Err(err),
+            }
+            match read_res {
+                .Ok(.Pending) => {
+                    put_job_upstream(mut job, move stream)
+                    return .Ok(.Continue)
+                }
+                .Ok(.Eof) => {
+                    stream.close()
+                    let dfd_opt = std.mem.replace<Option<std.os.Fd>>(mut job.download_fd, .None)
+                    let .Some(dfd) = dfd_opt else {
+                        return .Err(("BackendError", "missing remote_binary download descriptor"))
+                    }
+                    if (try std.sys.set_file_mode(dfd, 0o755u32)) is .Err(_) {
+                        std.sys.Fs.close_quiet(move dfd)
+                        return .Err(("BackendError", "cannot write remote_binary `${spec_name}`".clone()))
+                    }
+                    match (try std.sys.Fs.sync(dfd, .Stable)) {
+                        .Ok(()) => {}
+                        .Err(err) => {
+                            std.sys.Fs.close_quiet(move dfd)
+                            return .Err(("BackendError", "cannot write remote_binary `${spec_name}`: ${storage.io_error_detail(err)}"))
+                        }
+                    }
+                    std.sys.Fs.close_quiet(move dfd)
+                    job.remote_bin_actual = job.hasher.hex()
+                    job.remote_bin_stage = 3u8
+                    return .Ok(.Continue)
+                }
+                .Ok(.Chunk { bytes }) => {
+                    let clen = bytes.len()
+                    if clen > max_bytes || job.copied_bytes > max_bytes - clen {
+                        stream.close()
+                        return .Err(("BackendError", "remote_binary `${spec_name}` exceeded maximum allowed size of ${max_bytes} bytes".clone()))
+                    }
+                    let dfd_opt = std.mem.replace<Option<std.os.Fd>>(mut job.download_fd, .None)
+                    let .Some(dfd) = dfd_opt else {
+                        stream.close()
+                        return .Err(("BackendError", "missing remote_binary download descriptor"))
+                    }
+                    let wr = write_full_at(dfd, job.copied_bytes, bytes.view_of())
+                    put_job_download_fd(mut job, move dfd)
+                    match wr {
+                        .Ok(()) => {}
+                        .Err(_) => {
+                            stream.close()
+                            return .Err(("BackendError", "cannot write remote_binary `${spec_name}`".clone()))
+                        }
+                    }
+                    job.hasher = job.hasher.update(bytes.view_of())
+                    job.copied_bytes = job.copied_bytes + clen
+                    if budget + clen >= INSTALL_DOWNLOAD_BUDGET_BYTES {
+                        put_job_upstream(mut job, move stream)
+                        return .Ok(.Continue)
+                    }
+                    budget = budget + clen
+                }
+                .Err(err) => {
+                    stream.close()
+                    let msg = gateway_fetch.fetch_error_message(err.clone())
+                    let status = gateway_fetch.fetch_error_status(err)
+                    if status == 403u16 || status == 400u16 {
+                        return .Err(("HttpPolicyError", msg))
+                    }
+                    return .Err(("BackendError", msg))
+                }
+            }
+        }
+        .Ok(.Continue)
+    } else {
+        if job.remote_bin_expected is .Some(expected) {
+            if expected != job.remote_bin_actual {
+                return .Err(("Sha256MismatchError", "remote_binary `${spec_name}` SHA-256 mismatch: expected `${expected}`, got `${job.remote_bin_actual}`".clone()))
+            }
+        }
+        let target = "${bin_dir}/${spec_name}"
+        match lstat_optional(target.clone()) {
+            .Ok(.Some(st)) => {
+                if st.kind is .Symlink || st.kind is .Dir || !(st.kind is .File) {
+                    return .Err(("ValueError", "remote_binary target `${spec_name}` is not a regular file".clone()))
+                }
+            }
+            .Ok(.None) => {}
+            .Err(err) => return .Err(("BackendError", "cannot inspect remote_binary target `${spec_name}`: ${storage.io_error_detail(err)}")),
+        }
+        match (try std.sys.Fs.rename_os(std.path.OsPath.from_str(job.remote_bin_temp.clone()), std.path.OsPath.from_str(target.clone()))) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(("BackendError", "cannot write remote_binary `${spec_name}`: ${storage.io_error_detail(err)}")),
+        }
+        let st = match lstat_optional(target.clone()) {
+            .Ok(.Some(s)) => s,
+            .Ok(.None) => return .Err(("BackendError", "remote_binary `${spec_name}` disappeared after write".clone())),
+            .Err(err) => return .Err(("BackendError", "cannot inspect remote_binary target `${spec_name}`: ${storage.io_error_detail(err)}")),
+        }
+        if st.kind is .Symlink || !(st.kind is .File) || (st.mode.to_u32() & 0o777u32) != 0o755u32 {
+            return .Err(("BackendError", "remote_binary `${spec_name}` was not installed as an executable regular file".clone()))
+        }
+        let jail = match storage.SafePath.new(bin_dir.clone()) {
+            .Ok(j) => j,
+            .Err(err) => return .Err(("BackendError", "cannot open plugin bin directory: ${storage.platform_error_message(err)}")),
+        }
+        match jail.resolve(spec_name.clone()) {
+            .Ok(_) => {}
+            .Err(_) => return .Err(("ValueError", "remote_binary `${spec_name}` escapes the plugin bin directory".clone())),
+        }
+        job.remote_bin_temp = ""
+        job.remote_bin_index = job.remote_bin_index + 1u64
+        job.remote_bin_stage = 0u8
+        job.remote_bin_expected = .None
+        job.remote_bin_actual = ""
+        .Ok(.Continue)
+    }
+}

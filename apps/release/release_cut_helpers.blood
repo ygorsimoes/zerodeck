@@ -1,0 +1,322 @@
+/// Release-cut helpers for dispatch, candidate lookup, notes/changelog composition, file guards, and git auth.
+namespace release
+
+priv fn dispatch_publish(
+    cfg: ApiConfig,
+    tag: str,
+    release_id: u64,
+    channel: str,
+    operation: str,
+) -> Result<std.json.Value, str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("ref")
+    w.str(tag.clone())
+    w.key("inputs")
+    w.begin_object()
+    w.key("tag")
+    w.str(tag.clone())
+    w.key("release_id")
+    w.str("${release_id}".clone())
+    w.key("channel")
+    w.str(channel.clone())
+    w.key("operation")
+    w.str(operation.clone())
+    w.end_object()
+    w.key("return_run_details")
+    w.bool(true)
+    w.end_object()
+    let payload: str = w.finish()
+    let endpoint: str = "repos/${cfg.repo}/actions/workflows/release-pipeline.yml/dispatches"
+    let body: Vec<u8> = api_json(cfg, .Post, endpoint, .Some(payload))?
+    if body.len() == 0u64 {
+        return .Ok(std.json.Value.Null)
+    }
+    match ops_parse_json_bytes(body.view_of(), "dispatch response") {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Ok(std.json.Value.Null),
+    }
+}
+
+priv fn find_draft(cfg: ApiConfig, tag: Option<str>, channel: str) -> Result<Option<GithubRelease>, str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let releases: Vec<GithubRelease> = list_releases(cfg)?
+    let drafts: Vec<GithubRelease> = []
+    for release in releases {
+        if !tag_is_release(release.tag_name.clone()) || !release.draft {
+            continue
+        }
+        if release.prerelease != (channel == "beta") {
+            continue
+        }
+        match tag {
+            .Some(t) => if release.tag_name != t { continue },
+            .None => {}
+        }
+        drafts.push(release.clone())
+    }
+    if drafts.len() == 0u64 {
+        return .Ok(.None)
+    }
+    if drafts.len() > 1u64 {
+        let names: Vec<str> = []
+        for d in drafts.view_of() {
+            names.push(d.tag_name.clone())
+        }
+        let names_joined: str = std.text.join(names, ", ")
+        return .Err("more than one active draft candidate: ${names_joined}")
+    }
+    .Ok(.Some(drafts[0u64].clone()))
+}
+
+priv fn find_published(cfg: ApiConfig, tag: Option<str>, channel: str) -> Result<GithubRelease, str>
+    needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let releases: Vec<GithubRelease> = list_releases(cfg)?
+    let matching: Vec<GithubRelease> = []
+    for release in releases {
+        if !tag_is_release(release.tag_name.clone()) || release.draft || !release.immutable {
+            continue
+        }
+        if release.prerelease != (channel == "beta") {
+            continue
+        }
+        match tag {
+            .Some(t) => if release.tag_name != t { continue },
+            .None => {}
+        }
+        matching.push(release.clone())
+    }
+    if matching.len() == 0u64 {
+        return .Err("no published release candidate")
+    }
+    let best: GithubRelease = matching[0u64].clone()
+    let best_semver: Option<SemVer> = match ReleaseTag.parse(best.tag_name.clone()) {
+        .Ok(p) => .Some(p.version.clone()),
+        .Err(_) => .None,
+    }
+    let best_mut: GithubRelease = best
+    let best_sv_mut: Option<SemVer> = best_semver
+    let i: u64 = 1u64
+    while i < matching.len() {
+        match ReleaseTag.parse(matching[i].tag_name.clone()) {
+            .Ok(p) => {
+                let candidate: SemVer = p.version.clone()
+                let better: bool = match best_sv_mut {
+                    .Some(current) => semver_cmp(candidate.clone(), current) > 0i32,
+                    .None => true,
+                }
+                if better {
+                    best_sv_mut = .Some(candidate)
+                    best_mut = matching[i].clone()
+                }
+            }
+            .Err(_) => {}
+        }
+        i += 1u64
+    }
+    .Ok(best_mut)
+}
+
+priv fn today_utc() -> str needs { std.sys.Clock } {
+    let ns: i64 = std.time.wall_ns()
+    if ns <= 0i64 {
+        return "1970-01-01"
+    }
+    let secs: i64 = ns / 1_000_000_000i64
+    let days: i64 = secs / 86_400i64
+    let z: i64 = days + 719_468i64
+    let era: i64 = if z >= 0i64 { z } else { z - 146_096i64 } / 146_097i64
+    let doe: i64 = z - era * 146_097i64
+    let yoe: i64 = (doe - doe / 1_460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m: i64 = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let y2: i64 = if m <= 2i64 { y + 1i64 } else { y }
+    let ys: str = pad_number(y2, 4u64)
+    let ms: str = pad_number(m, 2u64)
+    let ds: str = pad_number(d, 2u64)
+    "${ys}-${ms}-${ds}".clone()
+}
+
+priv fn pad_number(value: i64, width: u64) -> str {
+    let raw: str = "${value}".clone()
+    let out: str = raw
+    while out.len < width {
+        out = "0${out}"
+    }
+    out
+}
+
+priv fn normalize_markdown(value: str) -> str {
+    let lines: Vec<str> = ops_lines(value)
+    let cleaned: Vec<str> = []
+    for line in lines {
+        let trimmed: str = ops_trim_end_ws(line)
+        if trimmed.len == 0u64 && cleaned.len() > 0u64 && cleaned[cleaned.len() - 1u64].len == 0u64 {
+            continue
+        }
+        cleaned.push(trimmed)
+    }
+    while cleaned.len() > 0u64 && cleaned[cleaned.len() - 1u64].len == 0u64 {
+        let _ = cleaned.pop() ?? ""
+    }
+    let joined: str = std.text.join(cleaned, "\n")
+    "${joined}\n".clone()
+}
+
+priv fn compose_body(
+    channel: str,
+    repo: str,
+    version: str,
+    tag: str,
+    source: str,
+    previous_tag: Option<str>,
+    changes: str,
+    highlights: str,
+) -> str needs { std.sys.Clock } {
+    let prev: str = match previous_tag.clone() { .Some(t) => t, .None => source.clone() }
+    let compare: str = "https://github.com/${repo}/compare/${prev}...${tag}".clone()
+    let date: str = today_utc()
+    let header: str = ""
+    if channel == "stable" {
+        header = "# ZeroDeck ${tag}\n\n`Stable` · ${date} · [Changelog](https://github.com/${repo}/blob/${tag}/CHANGELOG.md) · [Compare](${compare})\n"
+    } else {
+        let base: str = version
+        let dash: u64 = match ops_find_char(base.clone(), 45u8) { .Some(p) => p, .None => base.len }
+        let base_short: str = base[0u64..dash].clone()
+        let prev_label: str = match previous_tag { .Some(t) => t, .None => "none" }
+        header = "# ZeroDeck ${tag}\n\n`Pre-release` · Beta · base ${base_short} · previous ${prev_label} · [Compare](${compare})\n"
+    }
+    let warning: str = if channel == "stable" {
+        ""
+    } else {
+        "> This is a Beta. It is not a Stable release, never moves the Stable channel, and is not recommended for daily use.\n"
+    }
+    let update: str = if channel == "stable" {
+        "## Update\n\n```bash\nzerodeck update --check\nzerodeck upgrade\n```\n\n`zerodeck update --check` reports the signed candidate without changing anything; `zerodeck upgrade` checks, downloads, verifies and activates it. Stable follows the signed `stable` channel; rollback stays offline.\n"
+    } else {
+        "## Opt in\n\n```bash\nzerodeck switch beta\nzerodeck update --check\nzerodeck upgrade\n```\n\n`zerodeck switch beta` opts into the prerelease channel; `zerodeck update --check` reports the candidate and `zerodeck upgrade` activates it.\n"
+    }
+    let parts: Vec<str> = []
+    parts.push(header)
+    if warning.len > 0u64 {
+        parts.push(warning)
+    }
+    if highlights.len > 0u64 {
+        parts.push("## Highlights\n\n${highlights}\n")
+    }
+    if changes.len > 0u64 {
+        parts.push("${changes}\n")
+    }
+    parts.push(update)
+    parts.push("## Assets\n\n<!-- zerodeck-assets -->\n")
+    let profile: str = if channel == "stable" { "full" } else { "pr" }
+    parts.push("## Verification\n\n- Immutable GitHub Release with build provenance attestations.\n- Packaged-archive lifecycle tests on the exact draft bytes.\n- Qualification profile: `${profile}`.\n")
+    normalize_markdown(std.text.join(parts, "\n"))
+}
+
+priv fn prepend_changelog(base: str, entry: str) -> str {
+    let lines: Vec<str> = ops_lines(base)
+    let header: str = if lines.len() > 0u64 && lines[0u64].starts_with("# Changelog") {
+        lines[0u64].clone()
+    } else {
+        "# Changelog"
+    }
+    let rest_lines: Vec<str> = []
+    if lines.len() > 1u64 {
+        let i: u64 = 1u64
+        while i < lines.len() {
+            rest_lines.push(lines[i].clone())
+            i += 1u64
+        }
+    }
+    let rest: str = std.text.join(rest_lines, "\n")
+    let rest_clean: str = ops_trim_trailing_newlines(ops_trim_start_newlines(rest))
+    "${header}\n\n${entry}\n\n${rest_clean}\n".clone()
+}
+
+priv fn changelog_top(text: str) -> Option<str> {
+    for line in ops_lines(text) {
+        let rest: str = match ops_strip_prefix(line.clone(), "## [") {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let close: u64 = match ops_find_char(rest.clone(), 93u8) {
+            .Some(p) => p,
+            .None => continue,
+        }
+        let version: str = rest[0u64..close].clone()
+        if !is_stable_release_version(version.clone()) {
+            continue
+        }
+        return .Some(version)
+    }
+    .None
+}
+
+priv fn read_highlights(root: str, source: str, version: str) -> str needs { std.sys.Process } {
+    let dash: u64 = match ops_find_char(version.clone(), 45u8) { .Some(p) => p, .None => version.len }
+    let base: str = version[0u64..dash].clone()
+    let candidates: Vec<str> = [
+        "docs/releases/${version}.md".clone(),
+        "docs/releases/${base}.md".clone(),
+    ]
+    for path in candidates {
+        match git_show(root, source, path) {
+            .Ok(text) => return text.trim().clone(),
+            .Err(_) => {}
+        }
+    }
+    ""
+}
+
+priv fn allowed_release_file(name: str, channel: str) -> bool {
+    let fixed: [str; 11] = [
+        "Cargo.toml", "Cargo.lock", "fuzz/Cargo.lock",
+        "Dockerfile", "frontend/package.json",
+        "hosts/python/pyproject.toml", "VERSION",
+        "packages/contracts/version.blood", "apps/recover/version.blood",
+        "CHANGELOG.md", "package.blood",
+    ]
+    for item in fixed {
+        if name == item {
+            if name == "CHANGELOG.md" {
+                return channel == "stable"
+            }
+            return true
+        }
+    }
+    if name.ends_with("/package.blood") {
+        return true
+    }
+    false
+}
+
+priv fn push_git_auth(mut args: Vec<str>, remote: str) -> Vec<str> needs { std.sys.Env } {
+    if remote.starts_with("https://github.com/") {
+        let token: Option<str> = match std.sys.Env.var("GH_TOKEN") {
+            .Some(v) => if v.len > 0u64 { .Some(v) } else { .None },
+            .None => match std.sys.Env.var("GITHUB_TOKEN") {
+                .Some(v) => if v.len > 0u64 { .Some(v) } else { .None },
+                .None => .None,
+            },
+        }
+        match token {
+            .Some(tok) => {
+                let text: str = "x-access-token:${tok}"
+                let bytes: [u8] = text
+                let encoded: str = std.enc.base64_str(bytes, .Standard)
+                args.push("-c")
+                args.push("http.extraheader=AUTHORIZATION: basic ${encoded}")
+            }
+            .None => {}
+        }
+    }
+    args.clone()
+}

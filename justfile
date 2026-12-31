@@ -66,19 +66,19 @@ default:
 
 # Show the pinned Blood toolchain version, digests, commit and image tag
 [group('dev')]
-blood-pin:
-    python3 tools/blood-pin.py show
+blood-pin *args: _blood-build-release
+    {{ blood }} ./.blood/bin/zerodeck-release pin show {{ args }}
 
 # Verify every Blood toolchain pin consumer matches tools/blood/toolchain.env
 [group('ci')]
-blood-pin-check:
-    python3 tools/blood-pin.py check
+blood-pin-check: _blood-build-release
+    {{ blood }} ./.blood/bin/zerodeck-release pin check
 
 # Upgrade the pinned Blood toolchain (rewrites the pin, workspace.blood and prose allowlist)
 [group('dev')]
 [positional-arguments]
-blood-upgrade version *args:
-    python3 tools/blood-pin.py upgrade "{{ version }}" {{ args }}
+blood-upgrade version *args: _blood-build-release
+    {{ blood }} ./.blood/bin/zerodeck-release pin upgrade "{{ version }}" {{ args }}
 
 # Build the pinned dev and Blood images and install workspace dependencies (run once per toolchain change)
 [group('dev')]
@@ -170,7 +170,7 @@ check-blood:
     just _blood-build
     just _release-security-check
 
-# Protocol DTO bindings: regenerate 44 TS files and compare byte-for-byte with the committed goldens
+# Protocol DTO bindings: regenerate all TS files (contracts/dto/*.json + index.ts) and compare byte-for-byte with the committed goldens
 [group('ci')]
 check-protocol:
     just _dto-check
@@ -251,12 +251,12 @@ py-test-on version:
 py-matrix:
     for v in {{ python_versions }}; do just py-test-on "$v"; done
 
-# Release tooling: install/uninstall entrypoints, git-cliff baseline and Blood apps/release tests
+# Release tooling: install/uninstall entrypoints and Blood apps/release tests
 [group('ci')]
 check-release:
     {{ dev }} just _release-scripts
 
-# Release entrypoint, local-install, git-cliff baseline and archive-doc self-test checks
+# Release entrypoint, local-install and archive-doc self-test checks
 [group('ci')]
 check-release-scripts:
     {{ dev }} just _release-script-checks
@@ -280,6 +280,11 @@ check-release-versions:
 [group('release')]
 sync-release-locks:
     just _sync-release-locks
+
+# Render a native conventional-commit changelog section (pass `-- --release-notes` for the notes body)
+[group('release')]
+changelog from to *args:
+    just _changelog "{{ from }}" "{{ to }}" {{ args }}
 
 # Run the Blood release tool (`zerodeck-release --help` lists commands) in the pinned Blood dev image
 [group('release')]
@@ -367,10 +372,9 @@ _qualify-release dist tag profile source_sha source_ref release_id run_id run_at
         --scenarios-file "{{ scenarios_file }}" \
         --output "{{ dist }}/release-qualification.json"
 
-# Lint the infrastructure: version pins, tool unit tests, sysroot sync, compose, workflows (actionlint, zizmor), Dockerfile (hadolint)
+# Lint the infrastructure: version pins, sysroot sync, compose, workflows (actionlint, zizmor), Dockerfile (hadolint)
 [group('ci')]
-lint-infra: _toolchain-sync _tools-tests
-    bash tools/check-sysroot-sync.sh
+lint-infra: _toolchain-sync _check-sysroot-sync
     docker compose config --quiet
     # actionlint 1.7.12 does not recognize GitHub's concurrency queue key (rhysd/actionlint#746).
     docker run --rm -v "$PWD:/repo:ro" -w /repo {{ actionlint_image }} -color \
@@ -453,7 +457,7 @@ logs:
     docker compose logs -f zerodeckd
 # Start the runtime image, wait until healthy, probe /healthz and stop it
 [group('release')]
-smoke *flags="--build":
+smoke *flags="--build": _blood-build-dev
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p .dev-homebrew
@@ -462,9 +466,28 @@ smoke *flags="--build":
         docker compose logs zerodeckd
         exit 1
     fi
-    curl -fsS --retry 5 --retry-connrefused --retry-delay 1 \
-        "http://127.0.0.1:${ZERODECK_PORT:-1337}/healthz"
-    echo
+    body=""
+    ok=0
+    for _ in 1 2 3 4 5; do
+        if [[ "{{ native }}" == "true" ]]; then
+            if body="$(./.blood/bin/zerodeck-dev http-get "http://127.0.0.1:${ZERODECK_PORT:-1337}/healthz")"; then
+                ok=1
+                break
+            fi
+        else
+            network="container:$(docker compose ps -q zerodeckd)"
+            if body="$(docker run --rm --network "${network}" \
+                --mount "type=bind,source=${PWD}/.blood/bin/zerodeck-dev,target=/zerodeck-dev,readonly" \
+                --entrypoint /zerodeck-dev "{{ blood_image }}" \
+                http-get "http://127.0.0.1:1337/healthz")"; then
+                ok=1
+                break
+            fi
+        fi
+        sleep 1
+    done
+    [[ "${ok}" -eq 1 ]] || { echo "smoke: /healthz probe failed" >&2; exit 1; }
+    printf '%s\n' "${body}"
     echo "smoke: zerodeckd is healthy"
 
 # Package manual/managed archives and SHA256SUMS into dist/ from a runtime image (host-native)
@@ -472,12 +495,12 @@ smoke *flags="--build":
 dist tag image="zerodeck:runtime":
     just _dist all "{{ tag }}" "{{ image }}"
 
-# Measure release startup, idle RSS/CPU and binary size against the documented budgets
+# Compatibility alias: run the smoke benchmark (startup, idle PSS, RPC) on ZeroDeck
 [group('release')]
 perf:
     just _perf
 
-# Measure one Python worker under repeated RPCs (latency, RSS, descriptors)
+# Compatibility alias: run the smoke RPC workload (ping, echo, pipeline) on ZeroDeck
 [group('release')]
 perf-workload:
     just _perf-workload
@@ -498,9 +521,29 @@ bench-smoke:
 dist-managed tag image="zerodeck:runtime":
     just _dist managed "{{ tag }}" "{{ image }}"
 
+# Capture a comparable baseline (commit, binary digest, host, startup/idle/rpc) under bench/results/baseline-<label>
+[group('release')]
+bench-baseline profile="quick" label="":
+    just _bench-baseline "{{ profile }}" "{{ label }}"
+
+# Profile a Blood entry with `blood profile` (non-gating; default: bench.main -- --version)
+[group('release')]
+bench-profile entry="bench.main" *args:
+    {{ blood }} blood profile --release --alloc "{{ entry }}" {{ if args == "" { "-- --version" } else { args } }}
+
+# Save a `blood bench` microbenchmark baseline (non-gating; default name: baseline)
+[group('release')]
+bench-save name="baseline" *args:
+    {{ blood }} blood bench --save "{{ name }}" {{ args }} bench/benchmarks.blood
+
+# Compare `blood bench` microbenchmarks against a saved baseline (non-gating)
+[group('release')]
+bench-compare baseline="baseline" *args:
+    {{ blood }} blood bench --compare "{{ baseline }}" {{ args }} bench/benchmarks.blood
+
 # Smoke the packaged runtime image and validate the release archives built from that same image
 [group('release')]
-check-runtime tag image="zerodeck:runtime":
+check-runtime tag image="zerodeck:runtime": _blood-build-policy _blood-build-bench
     just _check-runtime "{{ tag }}" "{{ image }}"
 
 # Export the browser test harness built with the runtime image's pinned frontend dependencies
@@ -596,22 +639,20 @@ _dist mode tag image: _blood-build-release
 
 [private]
 _perf:
-    mkdir -p .blood/bin
-    {{ blood }} blood build --release daemon.main -o .blood/bin/zerodeckd
-    bash deploy/perf/measure.sh .blood/bin/zerodeckd
+    just _bench "smoke" "zerodeck" "all"
 
 [private]
 _bench-build:
     {{ blood }} blood pkg fetch
     {{ blood }} mkdir -p .blood/bin
-    {{ blood }} blood build --release bench.main -o .blood/bin/zerodeck-bench
-    {{ blood }} blood build --release daemon.main -o .blood/bin/zerodeckd
+    {{ blood }} blood build --release --opt z bench.main -o .blood/bin/zerodeck-bench
+    {{ blood }} blood build --release --opt z daemon.main -o .blood/bin/zerodeckd
 
 [private]
-_bench profile targets scenario: _bench-build
+_bench profile targets scenario out="bench/results": _bench-build
     #!/usr/bin/env bash
     set -euo pipefail
-    out="bench/results"
+    out="{{ out }}"
     mkdir -p "${out}"
     if [[ "{{ native }}" == "true" ]]; then
         if [[ "$(id -u)" -eq 0 ]]; then
@@ -621,7 +662,7 @@ _bench profile targets scenario: _bench-build
         exec ./bench/run.sh run --profile "{{ profile }}" --targets "{{ targets }}" --scenario "{{ scenario }}" --output "${out}"
     fi
     env_args=()
-    for name in ZERODECK_BENCH_DAEMON ZERODECK_BENCH_TRANSPORT ZERODECK_BENCH_CGROUP ZERODECK_PYTHON_HOST ZERODECK_BENCH_ROOT; do
+    for name in ZERODECK_BENCH_DAEMON ZERODECK_BENCH_CGROUP ZERODECK_BENCH_IDLE_PLUGINS ZERODECK_BENCH_COMMIT ZERODECK_PYTHON_HOST ZERODECK_BENCH_ROOT; do
         if [[ -n "${!name:-}" ]]; then
             env_args+=(-e "${name}=${!name}")
         fi
@@ -648,9 +689,45 @@ _bench profile targets scenario: _bench-build
 
 [private]
 _perf-workload:
+    just _bench "smoke" "zerodeck" "rpc"
+
+[private]
+_bench-baseline profile label: _bench-build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    lbl="{{ label }}"
+    lbl="${lbl:-${ZERODECK_BENCH_LABEL:-$(sed -n 's/^BLOOD_VERSION=//p' tools/blood/toolchain.env | head -n1)}}"
+    if [[ -z "${lbl}" ]]; then
+        lbl="baseline"
+    fi
+    out="bench/results/baseline-${lbl}"
+    mkdir -p "${out}"
+    if [[ -z "${ZERODECK_BENCH_COMMIT:-}" ]]; then
+        ZERODECK_BENCH_COMMIT="$(git rev-parse HEAD 2>/dev/null || true)"
+    fi
+    export ZERODECK_BENCH_COMMIT
+    export ZERODECK_BENCH_IDLE_PLUGINS="${ZERODECK_BENCH_IDLE_PLUGINS:-1}"
+    just _bench "{{ profile }}" "zerodeck" "all" "${out}"
+    sizes="${out}/binary-sizes.txt"
+    : > "${sizes}"
     mkdir -p .blood/bin
-    {{ blood }} blood build --release daemon.main -o .blood/bin/zerodeckd
-    python3 deploy/perf/workload.py .blood/bin/zerodeckd
+    {{ blood }} blood build --release --opt z "dev.main" -o ".blood/bin/zerodeck-dev" >/dev/null
+    for pair in \
+        "daemon.main:zerodeckd" \
+        "controller.main:zerodeckctl" \
+        "release.main:zerodeck-release" \
+        "installer.main:zerodeck-install" \
+        "cli.main:zerodeck" \
+        "recover.main:zerodeck-recover" \
+        "signer.main:zerodeck-signer"; do
+        entry="${pair%%:*}"
+        name="${pair##*:}"
+        {{ blood }} blood build --release --opt z "${entry}" -o ".blood/bin/${name}" >/dev/null
+        bytes="$(wc -c < ".blood/bin/${name}" | tr -d ' ')"
+        digest="$(".blood/bin/zerodeck-dev" sha256 ".blood/bin/${name}")"
+        printf '%s\t%s\t%s\n' "${name}" "${bytes}" "${digest}" >> "${sizes}"
+    done
+    cat "${sizes}"
 
 [private]
 _test-release-package archive:
@@ -678,9 +755,11 @@ _check-runtime tag image:
         docker run --rm --user 0 --volume "${work}:/bootstrap" --entrypoint rm \
             "{{ image }}" -rf "$1" >/dev/null 2>&1 || true
     }
+    extract_layer=""
     cleanup() {
         local status=$?
         set +e
+        [[ -n "${extract_layer}" ]] && docker rm -f "${extract_layer}" >/dev/null 2>&1
         docker compose logs --no-color zerodeckd >"${work}/daemon.log" 2>&1
         if [[ "${status}" -ne 0 ]]; then
             echo "error: the packaged runtime check failed; container log follows" >&2
@@ -718,13 +797,17 @@ _check-runtime tag image:
     stop_daemon() {
         docker compose down --timeout 5 >/dev/null
     }
-    # Run the pinned Node from the same Dockerfile line the build uses, in the daemon's network
-    # namespace, so the smoke talks to the real loopback service without a host Node install.
+    # Run the compiled Blood smoke binary in the daemon's network namespace (no extra Node container).
     smoke() {
-        local network="container:$(docker compose ps -q zerodeckd)"
-        docker run --rm --network "${network}" \
-            --mount "type=bind,source=${PWD}/deploy/update/tests,target=/smoke,readonly" \
-            --entrypoint node "${node_image}" /smoke/runtime-smoke.mjs "${base}" "${expected}" "$1"
+        if [[ "{{ native }}" == "true" ]]; then
+            ./.blood/bin/zerodeck-bench runtime-smoke "${base}" "${expected}" "$1"
+        else
+            local network="container:$(docker compose ps -q zerodeckd)"
+            docker run --rm --network "${network}" \
+                --mount "type=bind,source=${PWD}/.blood/bin/zerodeck-bench,target=/zerodeck-bench,readonly" \
+                --entrypoint /zerodeck-bench "{{ blood_image }}" \
+                runtime-smoke "${base}" "${expected}" "$1"
+        fi
     }
     # The runtime container is read-only, so a derived image carries the test harness into the
     # daemon. The published `{{ image }}` and the release archives never contain it.
@@ -743,10 +826,8 @@ _check-runtime tag image:
     }
     # A missing Chrome fails the required gate instead of skipping.
     browser_gate() {
-        ZERODECK_BROWSER_REQUIRED=1 node deploy/update/tests/browser-smoke.mjs "${base}"
+        ZERODECK_BROWSER_REQUIRED=1 ./.blood/bin/zerodeck-bench browser-smoke "${base}"
     }
-    node_image="$(awk '/^FROM node:/ { print $2; exit }' Dockerfile)"
-    [[ -n "${node_image}" ]] || { echo "error: no pinned Node image in the Dockerfile" >&2; exit 1; }
     mkdir -p "${ZERODECK_RUNTIME_HOME}/plugins"
     prepare_browser
 
@@ -774,10 +855,18 @@ _check-runtime tag image:
 
     # Verify the ELF symbol-version ABI floor of the packaged binaries against the runtime base.
     # (`Dockerfile` also runs this gate on all 7 binaries inside `blood-builder`.)
-    mkdir -p "${work}/symbol-bins"
-    docker run --rm --entrypoint bash "{{ image }}" -c \
-        'tar -C / -cf - usr/local/bin/zerodeckd usr/local/bin/zerodeck usr/local/lib/zerodeck/bin/zerodeckctl usr/local/lib/zerodeck/bin/zerodeck-install usr/local/lib/zerodeck/bin/zerodeck-recover' \
-        | tar -C "${work}/symbol-bins" -xf -
+    mkdir -p "${work}/symbol-bins/usr/local/bin" "${work}/symbol-bins/usr/local/lib/zerodeck/bin"
+    extract_layer="$(docker create "{{ image }}")"
+    for bin_rel in \
+        usr/local/bin/zerodeckd \
+        usr/local/bin/zerodeck \
+        usr/local/lib/zerodeck/bin/zerodeckctl \
+        usr/local/lib/zerodeck/bin/zerodeck-install \
+        usr/local/lib/zerodeck/bin/zerodeck-recover; do
+        docker cp "${extract_layer}:/${bin_rel}" "${work}/symbol-bins/${bin_rel}"
+    done
+    docker rm "${extract_layer}" >/dev/null
+    extract_layer=""
     if [[ "{{ native }}" == "true" ]]; then
         just _check-symbol-floor \
             "${work}/symbol-bins/usr/local/bin/zerodeckd" \
@@ -787,9 +876,10 @@ _check-runtime tag image:
             "${work}/symbol-bins/usr/local/lib/zerodeck/bin/zerodeck-recover"
     else
         docker run --rm \
-            -v "${PWD}/tools/check-symbol-floor.sh:/check-symbol-floor.sh:ro" \
+            -v "${PWD}/.blood/bin/zerodeck-policy:/zerodeck-policy:ro" \
             -v "${work}/symbol-bins:/symbol-bins:ro" \
-            --entrypoint /check-symbol-floor.sh "{{ blood_image }}" \
+            --entrypoint /zerodeck-policy "{{ blood_image }}" \
+            symbol-floor \
             /symbol-bins/usr/local/bin/zerodeckd \
             /symbol-bins/usr/local/bin/zerodeck \
             /symbol-bins/usr/local/lib/zerodeck/bin/zerodeckctl \
@@ -831,13 +921,18 @@ _blood-lint: _policy-check
     {{ blood }} blood check
 
 [private]
-_blood-test:
+_blood-build-policy:
     {{ blood }} blood pkg fetch
-    {{ blood }} python3 tools/test-harness.py --engine native
+    {{ blood }} mkdir -p .blood/bin
+    {{ blood }} blood build policy.main -o .blood/bin/zerodeck-policy
+
+[private]
+_blood-test: _blood-build-policy
+    {{ blood }} ./.blood/bin/zerodeck-policy test-gate --engine native
     # `blood test --engine vm` across the whole workspace refuses the 277 host-effect tests and
     # 4 tests that hit Blood's 64 MiB VM byte cap (exit 2). `BLOOD_TEST_VM=1` runs the VM
     # lane for pure tests while keeping host-effect/native-only tests executed instead of refused.
-    {{ blood }} env BLOOD_TEST_VM=1 python3 tools/test-harness.py
+    {{ blood }} env BLOOD_TEST_VM=1 ./.blood/bin/zerodeck-policy test-gate
 
 [private]
 _blood-build-release:
@@ -846,10 +941,16 @@ _blood-build-release:
     {{ blood }} blood build release.main -o .blood/bin/zerodeck-release
 
 [private]
-_blood-build-signer:
+_blood-build-bench:
     {{ blood }} blood pkg fetch
     {{ blood }} mkdir -p .blood/bin
-    {{ blood }} blood build signer.main -o .blood/bin/zerodeck-signer
+    {{ blood }} blood build --release --opt z bench.main -o .blood/bin/zerodeck-bench
+
+[private]
+_blood-build-dev:
+    {{ blood }} blood pkg fetch
+    {{ blood }} mkdir -p .blood/bin
+    {{ blood }} blood build dev.main -o .blood/bin/zerodeck-dev
 
 [private]
 _blood-build:
@@ -870,7 +971,7 @@ _dto-check:
     {{ blood }} rm -rf .blood/dto-gen-out
     {{ blood }} blood build dto_gen.main -o .blood/bin/zerodeck-dto-gen
     {{ blood }} ./.blood/bin/zerodeck-dto-gen
-    {{ blood }} bash -lc 'set -euo pipefail; golden="$(find frontend/src/protocol/generated -maxdepth 1 -type f -name "*.ts" | wc -l | tr -d " ")"; generated="$(find .blood/dto-gen-out -maxdepth 1 -type f -name "*.ts" | wc -l | tr -d " ")"; test "${golden}" = 44; test "${generated}" = 44; diff -ru frontend/src/protocol/generated .blood/dto-gen-out'
+    {{ blood }} bash -lc 'set -euo pipefail; expected="$(( $(find contracts/dto -maxdepth 1 -type f -name "*.json" | wc -l | tr -d " ") + 1 ))"; golden="$(find frontend/src/protocol/generated -maxdepth 1 -type f -name "*.ts" | wc -l | tr -d " ")"; generated="$(find .blood/dto-gen-out -maxdepth 1 -type f -name "*.ts" | wc -l | tr -d " ")"; test "${golden}" = "${expected}"; test "${generated}" = "${expected}"; diff -ru frontend/src/protocol/generated .blood/dto-gen-out'
 
 [private]
 _dto-update:
@@ -884,15 +985,7 @@ _dto-update:
 [private]
 _test-lifecycle:
     {{ blood }} blood pkg fetch
-    {{ blood }} blood test --engine native \
-        apps/installer apps/recover \
-        packages/lifecycle/activation packages/lifecycle/admin \
-        packages/lifecycle/backup packages/lifecycle/boot_fs \
-        packages/lifecycle/host packages/lifecycle/host_fs \
-        packages/lifecycle/journal packages/lifecycle/journal_fs \
-        packages/lifecycle/recover_reader packages/lifecycle/selection \
-        packages/lifecycle/staging packages/lifecycle/trust \
-        packages/lifecycle/trust_crypto
+    {{ blood }} bash -lc 'set -euo pipefail; mapfile -t pkgs < <(find packages/lifecycle -mindepth 2 -maxdepth 2 -name package.blood | sed "s|/package.blood$||" | sort); test "${#pkgs[@]}" -gt 0; exec blood test --engine native apps/installer apps/recover "${pkgs[@]}"'
 
 [private]
 _test-qualification:
@@ -942,7 +1035,7 @@ _test-qualification:
 [private]
 _test-recovery:
     {{ blood }} blood pkg fetch
-    {{ blood }} blood test --engine native apps/recover packages/lifecycle/recover_reader packages/lifecycle/journal packages/lifecycle/journal_fs
+    {{ blood }} blood test --engine native apps/recover packages/lifecycle/recover_reader packages/lifecycle/journal
 
 [private]
 _test-privileged:
@@ -971,7 +1064,6 @@ _release-security-check:
 _release-script-checks:
     bash deploy/update/tests/entrypoints.sh
     bash deploy/update/tests/install-local-e2e.sh
-    bash deploy/update/tests/git_cliff_baseline.sh
     bash deploy/update/tests/release.sh --self-test
 
 [private]
@@ -981,6 +1073,10 @@ _docs-links: _blood-build-release
 [private]
 _sync-release-locks: _blood-build-release
     {{ blood }} ./.blood/bin/zerodeck-release versions sync
+
+[private]
+_changelog from to *args: _blood-build-release
+    {{ blood }} ./.blood/bin/zerodeck-release changelog --from "{{ from }}" --to "{{ to }}" {{ args }}
 
 [private]
 _check-release-versions: _blood-build-release
@@ -1009,26 +1105,28 @@ _py-lint:
     fi
 
 [private]
-_policy-check: _blood-build-release
-    {{ blood }} mkdir -p .blood/bin
-    {{ blood }} blood build policy.main -o .blood/bin/zerodeck-policy
+_policy-check: _blood-build-release _blood-build-policy
     {{ blood }} ./.blood/bin/zerodeck-policy graph
     {{ blood }} ./.blood/bin/zerodeck-policy license
+    {{ blood }} ./.blood/bin/zerodeck-policy symbol-floor ./.blood/bin/zerodeck-policy ./.blood/bin/zerodeck-release
     {{ blood }} ./.blood/bin/zerodeck-release versions check
-    {{ blood }} python3 tools/test-check-symbol-floor.py
 
 [private]
 _check-policy: _policy-check
-    node website/scripts/generate-badge.mjs --check
+    {{ blood }} ./.blood/bin/zerodeck-release website badge --check
 
 [private]
 [positional-arguments]
-_check-symbol-floor *args:
-    {{ blood }} ./tools/check-symbol-floor.sh "$@"
+_check-symbol-floor *args: _blood-build-policy
+    {{ blood }} ./.blood/bin/zerodeck-policy symbol-floor "$@"
+
+[private]
+_check-sysroot-sync: _blood-build-policy
+    {{ blood }} ./.blood/bin/zerodeck-policy sysroot-sync
 
 # Versions that must agree across files (Dependabot and humans only ever bump one of them).
 [private]
-_toolchain-sync:
+_toolchain-sync: _blood-build-release
     #!/usr/bin/env bash
     set -euo pipefail
     fail=0
@@ -1041,8 +1139,8 @@ _toolchain-sync:
             fi
         done
     }
-    python3 tools/blood-pin.py check
-    blood="$(python3 tools/blood-pin.py show version)"
+    {{ blood }} ./.blood/bin/zerodeck-release pin check
+    blood="$({{ blood }} ./.blood/bin/zerodeck-release pin show version)"
     ubuntu_main="$(sed -nE 's/^FROM[[:space:]]+(ubuntu:[^[:space:]]+)[[:space:]]+AS[[:space:]]+blood$/\1/p' Dockerfile | head -n1)"
     ubuntu_blood="$(sed -nE 's/^FROM[[:space:]]+(ubuntu:[^[:space:]]+)([[:space:]]|$).*/\1/p' tools/blood/Dockerfile | head -n1)"
     if [[ -z "${ubuntu_main}" ]]; then
@@ -1063,8 +1161,6 @@ _toolchain-sync:
     playwright="$(sed -n 's/^ARG PLAYWRIGHT_VERSION=//p' Dockerfile)"
     expect "website @playwright/test catalog vs Dockerfile PLAYWRIGHT_VERSION" "${playwright}" \
         "$(sed -n 's/^  "@playwright\/test": \^//p' pnpm-workspace.yaml)"
-    expect "git-cliff in workflows vs Dockerfile GIT_CLIFF_VERSION" "$(sed -n 's/^ARG GIT_CLIFF_VERSION=//p' Dockerfile)" \
-        $(grep -rhoE 'git-cliff@[0-9][0-9.]*' .github | cut -d@ -f2)
     # Node.js tarball pin: tools/node-toolchain.env is the source for `scripts/dev` user-space
     # downloads and must match the ARGs checked by the frontend-build stage.
     node_env="tools/node-toolchain.env"
@@ -1122,13 +1218,6 @@ _toolchain-sync:
     [[ "${fail}" -eq 0 ]] && echo "toolchain pins in sync (blood ${blood}, pnpm ${pnpm}, node ${node_version:-missing}, ${ubuntu_main})"
     exit "${fail}"
 
-# Unit tests for the stdlib-only repository tools (pin, fuzz gate, test harness)
-[private]
-_tools-tests:
-    PYTHONDONTWRITEBYTECODE=1 python3 tools/test-blood-pin.py
-    PYTHONDONTWRITEBYTECODE=1 python3 tools/test-fuzz-check.py
-    PYTHONDONTWRITEBYTECODE=1 python3 tools/test-test-harness.py
-
 [private]
 _deps:
     pnpm install --frozen-lockfile --config.confirmModulesPurge=false
@@ -1171,9 +1260,9 @@ _fe-build-e2e:
     pnpm --dir frontend build:e2e
 
 [private]
-_browser-smoke base:
+_browser-smoke base: _bench-build
     if [[ -z "${CHROME_PATH:-}" && -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ]]; then chrome="$(find "${PLAYWRIGHT_BROWSERS_PATH}" -type f \( -name chrome -o -name headless_shell \) -print -quit 2>/dev/null || true)"; [[ -z "${chrome}" ]] || export CHROME_PATH="${chrome}"; fi
-    node deploy/update/tests/browser-smoke.mjs "{{ base }}"
+    ./.blood/bin/zerodeck-bench browser-smoke "{{ base }}"
 
 [private]
 _fe-test:
@@ -1184,19 +1273,25 @@ _qam-probe *args:
     pnpm --dir frontend exec node scripts/qam-probe.ts {{args}}
 
 [private]
-_fuzz target seconds:
-    {{ blood }} blood pkg fetch
-    {{ blood }} python3 tools/fuzz-check.py --label "{{ target }} (fuzz)" -- blood test --no-color --fuzz {{ seconds }}s "{{ target }}"
+_fuzz target seconds: _blood-build-policy
+    {{ blood }} ./.blood/bin/zerodeck-policy fuzz-gate --label "{{ target }} (fuzz)" -- blood test --no-color --fuzz {{ seconds }}s "{{ target }}"
 
 [private]
-_fuzz-all seconds:
+_fuzz-all seconds: _blood-build-policy
     #!/usr/bin/env bash
     set -euo pipefail
-    {{ blood }} blood pkg fetch
     # The pinned Blood release does not combine --seeds and --fuzz; targets with seed-only tests get a
     # --seeds START:COUNT lane alongside the VM --fuzz lane. Every lane runs independently so
     # a refusal or failure in one lane never hides the others.
     lanes=(
+        "apps/cli|seeds|1:4"
+        "apps/cli|fuzz|{{ seconds }}s"
+        "apps/installer|seeds|1:4"
+        "apps/installer|fuzz|{{ seconds }}s"
+        "apps/policy|seeds|1:4"
+        "apps/policy|fuzz|{{ seconds }}s"
+        "packages/terminal|seeds|1:4"
+        "packages/terminal|fuzz|{{ seconds }}s"
         "packages/platform/archives|seeds|1:8"
         "packages/platform/archives|fuzz|{{ seconds }}s"
         "packages/runtime/ws_session|fuzz|{{ seconds }}s"
@@ -1212,7 +1307,7 @@ _fuzz-all seconds:
         fi
         label="${package} (${mode})"
         echo "::group::fuzz ${label}"
-        if {{ blood }} python3 tools/fuzz-check.py --label "${label}" -- blood test --no-color "${flag}" "${arg}" "${package}"; then
+        if {{ blood }} ./.blood/bin/zerodeck-policy fuzz-gate --label "${label}" -- blood test --no-color "${flag}" "${arg}" "${package}"; then
             passed+=("${label}")
         else
             echo "error: fuzz lane failed: ${label}" >&2

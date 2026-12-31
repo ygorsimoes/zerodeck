@@ -6,21 +6,21 @@ test "display width counts wide CJK and combining scalars" {
     assert scalar_display_width(0x754Cu32) == 2u64
     assert scalar_display_width(0x0301u32) == 0u64
     assert scalar_display_width(0x1F600u32) == 2u64
-    assert display_width("abc".clone()) == 3u64
-    assert display_width("A界B".clone()) == 4u64
-    assert display_width("\x1b[1;38;2;255;90;31mabc\x1b[0m".clone()) == 3u64
+    assert display_width("abc") == 3u64
+    assert display_width("A\u{754c}B") == 4u64
+    assert display_width("\x1b[1;38;2;255;90;31mabc\x1b[0m") == 3u64
 }
 
 test "wrap_plain keeps short lines byte-identical and preserves newlines" {
-    let text = "short line\n\nsecond\n".clone()
+    let text = "short line\n\nsecond\n"
     assert wrap_plain(text.clone(), 40u64) == text
     assert wrap_plain(text.clone(), 0u64) == text
     assert wrap_plain(text.clone(), 2u64) == text
 }
 
 test "wrap_plain wraps explanations to width without truncating commands" {
-    let explanation = "first time? run `zerodeck bootstrap` and then check `zerodeck doctor` for diagnostics".clone()
-    let wrapped = wrap_plain(explanation.clone(), 32u64)
+    let explanation = "first time? run `zerodeck bootstrap` and then check `zerodeck doctor` for diagnostics"
+    let wrapped = wrap_plain(explanation, 32u64)
     assert wrapped.contains("\n")
     assert wrapped.contains("`zerodeck bootstrap`")
     assert wrapped.contains("`zerodeck doctor`")
@@ -29,43 +29,59 @@ test "wrap_plain wraps explanations to width without truncating commands" {
         assert display_width(line.clone()) <= 32u64
     }
 
-    let command = "next: run `zerodeck switch pr 123456 --full --offline --root /home/.zerodeck` now".clone()
+    let command = "next: run `zerodeck switch pr 123456 --full --offline --root /home/.zerodeck` now"
     let wrapped_cmd = wrap_plain(command, 20u64)
     assert wrapped_cmd.contains("`zerodeck switch pr 123456 --full --offline --root /home/.zerodeck`")
     assert !wrapped_cmd.contains("zerodeck switch pr\n")
 
-    let path = "log path: /home/deck/.local/state/zerodeck/logs/install-1234567890-abcdef.log".clone()
-    let wrapped_path = wrap_plain(path.clone(), 20u64)
+    let path = "log path: /home/deck/.local/state/zerodeck/logs/install-1234567890-abcdef.log"
+    let wrapped_path = wrap_plain(path, 20u64)
     assert wrapped_path.contains("/home/deck/.local/state/zerodeck/logs/install-1234567890-abcdef.log")
 }
 
 test "wrap_plain wraps long help-style table explanations" {
-    let help = "      --output <OUTPUT>          Output archive path; must not already exist (existing files, symlinks and directories are refused)".clone()
-    let wrapped = wrap_plain(help.clone(), 60u64)
+    let help = "      --output <OUTPUT>          Output archive path; must not already exist (existing files, symlinks and directories are refused)"
+    let wrapped = wrap_plain(help, 60u64)
     assert wrapped.starts_with("      --output <OUTPUT>")
     assert wrapped.contains("refused")
     assert wrapped.contains("\n")
-    assert display_width("      --output <OUTPUT>".clone()) <= 60u64
+    assert display_width("      --output <OUTPUT>") <= 60u64
 }
 
 test "wrap_plain keeps unbackticked command phrases intact" {
-    let text = "run ./scripts/dev bootstrap --native --yes to install, then ./scripts/dev doctor".clone()
+    let text = "run ./scripts/dev bootstrap --native --yes to install, then ./scripts/dev doctor"
     let wrapped = wrap_plain(text, 28u64)
     assert wrapped.contains("./scripts/dev bootstrap --native --yes")
     assert wrapped.contains("./scripts/dev doctor")
 
-    let env_text = "fix: run git config --global --add safe.directory /workspace or ZERODECK_BLOOD_CACHE=\"/tmp/cache\" ./scripts/dev doctor".clone()
+    let env_text = "fix: run git config --global --add safe.directory /workspace or ZERODECK_BLOOD_CACHE=\"/tmp/cache\" ./scripts/dev doctor"
     let wrapped_env = wrap_plain(env_text, 32u64)
     assert wrapped_env.contains("git config --global --add safe.directory /workspace")
     assert wrapped_env.contains("ZERODECK_BLOOD_CACHE=\"/tmp/cache\" ./scripts/dev doctor")
 }
 
 test "wrap_plain breaks an overflowing help prefix before its explanation" {
-    let help = "      --controller <CONTROLLER>  Controller executable [env: ZERODECK_CONTROLLER=]".clone()
+    let help = "      --controller <CONTROLLER>  Controller executable [env: ZERODECK_CONTROLLER=]"
     let wrapped = wrap_plain(help, 40u64)
     assert wrapped.starts_with("      --controller <CONTROLLER>\n")
     assert wrapped.contains("ZERODECK_CONTROLLER=]")
     for line in std.text.lines(wrapped.clone()) {
         assert display_width(line.clone()) <= 40u64
     }
+}
+
+test "wrap_plain tokenizes and wraps non-ASCII UTF-8 safely" {
+    let text = "caf\u{e9} \u{65e5}\u{672c}\u{8a9e} \u{1f600} emoji path /tmp/\u{e9}/\u{754c}/\u{1f600}.log"
+    assert wrap_plain(text.clone(), 200u64) == text
+    let wrapped = wrap_plain(text.clone(), 12u64)
+    assert wrapped.contains("caf\u{e9}")
+    assert wrapped.contains("\u{65e5}\u{672c}\u{8a9e}")
+    assert wrapped.contains("\u{1f600}")
+    assert wrapped.contains("/tmp/\u{e9}/\u{754c}/\u{1f600}.log")
+
+    let cmd = "run ./scripts/dev doctor caf\u{e9} \u{65e5}\u{672c}\u{8a9e} \u{1f600}"
+    let wrapped_cmd = wrap_plain(cmd, 24u64)
+    assert wrapped_cmd.contains("caf\u{e9}")
+    assert wrapped_cmd.contains("\u{65e5}\u{672c}\u{8a9e}")
+    assert wrapped_cmd.contains("\u{1f600}")
 }

@@ -1,21 +1,14 @@
 /// Loopback WebSocket URL validation and GamepadUI tab matching.
 namespace steam
 
-fn ascii_lower(b: u8) -> u8 {
-    if b >= 0x41u8 && b <= 0x5Au8 { b + 0x20u8 } else { b }
-}
 
-fn is_ascii_digit(b: u8) -> bool {
-    b >= 0x30u8 && b <= 0x39u8
-}
-
-fn eq_ignore_ascii_case_bytes(a: [u8], b: [u8]) -> bool {
+priv fn eq_ignore_ascii_case_bytes(a: [u8], b: [u8]) -> bool {
     if a.len() != b.len() {
         return false
     }
     let i: u64 = 0u64
     while i < a.len() {
-        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+        if std.text.ascii_lower(a[i]) != std.text.ascii_lower(b[i]) {
             return false
         }
         i = i + 1u64
@@ -23,7 +16,7 @@ fn eq_ignore_ascii_case_bytes(a: [u8], b: [u8]) -> bool {
     true
 }
 
-fn parse_valid_port(raw: [u8]) -> bool {
+priv fn parse_valid_port(raw: [u8]) -> bool {
     if raw.is_empty() || raw.len() > 5u64 {
         return false
     }
@@ -31,7 +24,7 @@ fn parse_valid_port(raw: [u8]) -> bool {
     let i: u64 = 0u64
     while i < raw.len() {
         let b = raw[i]
-        if !is_ascii_digit(b) {
+        if !std.text.is_ascii_digit(b) {
             return false
         }
         val = val * 10u64 + (b - 0x30u8).to_u64()
@@ -40,7 +33,7 @@ fn parse_valid_port(raw: [u8]) -> bool {
     val <= 65535u64
 }
 
-fn is_ipv4_loopback(host: [u8]) -> bool {
+priv fn is_ipv4_loopback(host: [u8]) -> bool {
     // Expect 4 decimal octets 0..=255 separated by '.'; first octet must be 127.
     let octets: u64 = 0u64
     let i: u64 = 0u64
@@ -49,7 +42,7 @@ fn is_ipv4_loopback(host: [u8]) -> bool {
         let val: u64 = 0u64
         while i < host.len() && host[i] != 0x2Eu8 {
             let b = host[i]
-            if !is_ascii_digit(b) || digits >= 3u64 {
+            if !std.text.is_ascii_digit(b) || digits >= 3u64 {
                 return false
             }
             val = val * 10u64 + (b - 0x30u8).to_u64()
@@ -75,7 +68,7 @@ fn is_ipv4_loopback(host: [u8]) -> bool {
 }
 
 /// Returns `true` when `raw` is a loopback `ws://` URL without userinfo.
-pub fn is_loopback_ws_url(raw: str) -> bool {
+priv fn is_loopback_ws_url(raw: str) -> bool {
     let buf = std.bytes.Bytes.new()
     buf.push_str(raw)
     let bytes = buf.view_of()
@@ -144,7 +137,7 @@ pub struct CdpTabDescriptor {
 }
 
 /// Shared JS context titles recognized by Steam's GamepadUI.
-fn is_shared_context_title(title: str) -> bool {
+priv fn is_shared_context_title(title: str) -> bool {
     title == "SharedJSContext"
         || title == "Steam Shared Context presented by Valve™"
         || title == "Steam"

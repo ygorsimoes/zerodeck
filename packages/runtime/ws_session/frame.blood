@@ -5,30 +5,30 @@
 namespace ws_session
 
 /// RFC 6455 §5.5: maximum payload length for control frames (Close, Ping, Pong).
-pub const MAX_CONTROL_PAYLOAD: u64 = 125
+priv const MAX_CONTROL_PAYLOAD: u64 = 125
 
 /// RFC 6455 §5.2: maximum wire frame header size (2 base + 8 ext len + 4 mask key).
-pub const MAX_HEADER_BYTES: u64 = 14
+priv const MAX_HEADER_BYTES: u64 = 14
 
 /// Upper bound on initial payload buffer reservation when only a frame header has arrived.
 /// Prevents a 14-byte header advertising 16 MiB from reserving 16 MiB before payload bytes arrive.
-pub const MAX_INITIAL_PAYLOAD_RESERVE: u64 = 4096
+priv const MAX_INITIAL_PAYLOAD_RESERVE: u64 = 4096
 
 /// Upper bound on incremental growth step during payload decoding.
-pub const MAX_PAYLOAD_GROW_CHUNK: u64 = 65536
+priv const MAX_PAYLOAD_GROW_CHUNK: u64 = 65536
 
 /// RFC 6455 §7.4.1 status code: normal closure.
 pub const CLOSE_NORMAL: u16 = 1000
 /// RFC 6455 §7.4.1 status code: endpoint going away.
 pub const CLOSE_GOING_AWAY: u16 = 1001
 /// RFC 6455 §7.4.1 status code: protocol error.
-pub const CLOSE_PROTOCOL_ERROR: u16 = 1002
+priv const CLOSE_PROTOCOL_ERROR: u16 = 1002
 /// RFC 6455 §7.4.1 status code: unsupported data type.
-pub const CLOSE_UNSUPPORTED_DATA: u16 = 1003
+priv const CLOSE_UNSUPPORTED_DATA: u16 = 1003
 /// RFC 6455 §7.4.1 status code: invalid payload (including non-UTF-8 text).
-pub const CLOSE_INVALID_PAYLOAD: u16 = 1007
+priv const CLOSE_INVALID_PAYLOAD: u16 = 1007
 /// RFC 6455 §7.4.1 status code: message too big for the configured limit.
-pub const CLOSE_MESSAGE_TOO_BIG: u16 = 1009
+priv const CLOSE_MESSAGE_TOO_BIG: u16 = 1009
 
 /// RFC 6455 §5.2 frame opcodes.
 @derive(Copy, Eq)
@@ -42,7 +42,7 @@ pub enum Opcode {
 }
 
 /// Returns the 4-bit wire value of an opcode.
-pub fn Opcode.to_u8(op: Opcode) -> u8 {
+priv fn Opcode.to_u8(op: Opcode) -> u8 {
     match op {
         .Continuation => 0u8,
         .Text => 1u8,
@@ -54,7 +54,7 @@ pub fn Opcode.to_u8(op: Opcode) -> u8 {
 }
 
 /// Parses a 4-bit wire opcode, rejecting reserved values (3..=7, 11..=15).
-pub fn Opcode.from_u8(raw: u8) -> Option<Opcode> {
+priv fn Opcode.from_u8(raw: u8) -> Option<Opcode> {
     match raw {
         0u8 => .Some(.Continuation),
         1u8 => .Some(.Text),
@@ -140,7 +140,7 @@ enum DecoderPhase {
 }
 
 /// Result of one incremental decoder step against an input slice.
-pub enum DecodeStep {
+priv enum DecodeStep {
     /// Need more bytes before a header or frame completes.
     NeedMore { consumed: u64 },
     /// A valid header was parsed and accepted; payload bytes can now be validated against the
@@ -224,7 +224,7 @@ priv fn expected_header_len(buf: [u8]) -> Option<u64> {
 }
 
 /// Parses and validates a complete RFC 6455 header from `buf`.
-pub fn parse_header(buf: [u8], max_frame_payload: u64, require_mask: bool) -> Result<FrameHeader, FrameError> {
+priv fn parse_header(buf: [u8], max_frame_payload: u64, require_mask: bool) -> Result<FrameHeader, FrameError> {
     let b0 = buf[0u64]
     let b1 = buf[1u64]
 
@@ -442,7 +442,7 @@ pub fn FrameDecoder.step(mut d: FrameDecoder, input: [u8]) -> DecodeStep {
 }
 
 /// Validates an RFC 6455 §7.4.1 status code received on the wire.
-pub fn is_valid_close_code(code: u16) -> bool {
+priv fn is_valid_close_code(code: u16) -> bool {
     if code >= 1000u16 && code <= 1003u16 {
         return true
     }
@@ -506,15 +506,16 @@ pub fn encode_masked_frame(
     .Ok(write_frame_raw(opcode, fin, true, mask_key, payload))
 }
 
-priv fn write_frame_raw(
+priv fn write_frame_raw_into(
+    mut out: std.bytes.Bytes,
     opcode: Opcode,
     fin: bool,
     masked: bool,
     mask_key: [u8; 4],
     payload: [u8],
-) -> Vec<u8> {
+) {
     let extra: u64 = if masked { 14u64 } else { 10u64 }
-    let out = std.bytes.Bytes.with_capacity(payload.len() + extra)
+    out.reserve(payload.len() + extra)
     let b0: u8 = (if fin { 0x80u8 } else { 0u8 }) | opcode.to_u8()
     out.push_byte(b0)
 
@@ -541,7 +542,24 @@ priv fn write_frame_raw(
     } else {
         out.push_bytes(payload)
     }
+}
+
+priv fn write_frame_raw(
+    opcode: Opcode,
+    fin: bool,
+    masked: bool,
+    mask_key: [u8; 4],
+    payload: [u8],
+) -> Vec<u8> {
+    let extra: u64 = if masked { 14u64 } else { 10u64 }
+    let out = std.bytes.Bytes.with_capacity(payload.len() + extra)
+    write_frame_raw_into(mut out, opcode, fin, masked, mask_key, payload)
     out.into_vec()
+}
+
+/// Encodes an unmasked final text frame (server → client) directly into `out`.
+pub fn encode_text_into(mut out: std.bytes.Bytes, text: str) {
+    write_frame_raw_into(mut out, .Text, true, false, [0u8, 0u8, 0u8, 0u8], text)
 }
 
 /// Encodes an unmasked final text frame (server → client).
@@ -550,7 +568,7 @@ pub fn encode_text(text: str) -> Vec<u8> {
 }
 
 /// Encodes an unmasked final binary frame (server → client).
-pub fn encode_binary(data: [u8]) -> Vec<u8> {
+priv fn encode_binary(data: [u8]) -> Vec<u8> {
     write_frame_raw(.Binary, true, false, [0u8, 0u8, 0u8, 0u8], data)
 }
 
@@ -560,7 +578,7 @@ pub fn encode_ping(payload: [u8]) -> Result<Vec<u8>, FrameError> {
 }
 
 /// Encodes an unmasked pong frame (server → client). Payload must be <= 125 bytes.
-pub fn encode_pong(payload: [u8]) -> Result<Vec<u8>, FrameError> {
+priv fn encode_pong(payload: [u8]) -> Result<Vec<u8>, FrameError> {
     encode_frame(.Pong, true, payload)
 }
 

@@ -5,7 +5,7 @@
 namespace installer
 
 /// Pure color-policy resolution for installer presentation (`--no-color` or Auto).
-pub fn resolve_theme(
+priv fn resolve_theme(
     no_color: bool,
     stdout_tty: bool,
     no_color_env: bool,
@@ -16,21 +16,21 @@ pub fn resolve_theme(
     terminal.Theme.from_policy(mode, stdout_tty, no_color_env, term_dumb, ci_env)
 }
 
-fn env_no_color() -> bool needs { std.sys.Env } {
+priv fn env_no_color() -> bool needs { std.sys.Env } {
     match std.sys.Env.var("NO_COLOR") {
         .Some(value) => value.len > 0u64,
         .None => false,
     }
 }
 
-fn env_term_dumb() -> bool needs { std.sys.Env } {
+priv fn env_term_dumb() -> bool needs { std.sys.Env } {
     match std.sys.Env.var("TERM") {
         .Some(value) => value == "dumb",
         .None => false,
     }
 }
 
-fn env_ci() -> bool needs { std.sys.Env } {
+priv fn env_ci() -> bool needs { std.sys.Env } {
     match std.sys.Env.var("CI") {
         .Some(value) => value.len > 0u64,
         .None => false,
@@ -38,12 +38,12 @@ fn env_ci() -> bool needs { std.sys.Env } {
 }
 
 /// Resolves the installer theme from the current process environment and stdout TTY.
-pub fn process_theme(no_color: bool) -> terminal.Theme needs { std.sys.Env, std.sys.Stdio } {
+priv fn process_theme(no_color: bool) -> terminal.Theme needs { std.sys.Env, std.sys.Stdio } {
     resolve_theme(no_color, std.sys.Stdio.is_tty(1i32), env_no_color(), env_term_dumb(), env_ci())
 }
 
 /// Real stdout width in cells when `stdout_tty` is true; `0` for pipes/CI or unknown size.
-pub fn terminal_width(stdout_tty: bool) -> u64 needs { std.sys.Tty } {
+priv fn terminal_width(stdout_tty: bool) -> u64 needs { std.sys.Tty } {
     if !stdout_tty {
         return 0u64
     }
@@ -57,12 +57,12 @@ pub fn terminal_width(stdout_tty: bool) -> u64 needs { std.sys.Tty } {
 }
 
 /// Current stdout descriptor width for interactive presentation (TTY only).
-pub fn process_width() -> u64 needs { std.sys.Stdio, std.sys.Tty } {
+priv fn process_width() -> u64 needs { std.sys.Stdio, std.sys.Tty } {
     terminal_width(std.sys.Stdio.is_tty(1i32))
 }
 
 /// Wraps human explanations to `width` cells; JSON payloads and pipe/CI output stay unchanged.
-pub fn wrap_human(text: str, width: u64) -> str {
+priv fn wrap_human(text: str, width: u64) -> str {
     if width == 0u64 {
         return text.clone()
     }
@@ -74,7 +74,7 @@ pub fn wrap_human(text: str, width: u64) -> str {
 }
 
 /// True when argv carries `--no-color` before `--`.
-pub fn no_color_requested(args: [str]) -> bool {
+priv fn no_color_requested(args: [str]) -> bool {
     let i = 0u64
     while i < args.len {
         let tok = args[i]
@@ -90,7 +90,7 @@ pub fn no_color_requested(args: [str]) -> bool {
 }
 
 /// True when argv carries `--verbose` before `--`.
-pub fn verbose_requested(args: [str]) -> bool {
+priv fn verbose_requested(args: [str]) -> bool {
     let i = 0u64
     while i < args.len {
         let tok = args[i]
@@ -106,7 +106,7 @@ pub fn verbose_requested(args: [str]) -> bool {
 }
 
 /// Unified final human summary for local and online install paths.
-pub fn install_summary(version: str, build_id: str, generation: str, changed: bool) -> str {
+priv fn install_summary(version: str, build_id: str, generation: str, changed: bool) -> str {
     "Installed ${version} (${build_id}); generation ${generation} (changed=${changed})"
 }
 
@@ -116,7 +116,7 @@ pub fn install_summary(version: str, build_id: str, generation: str, changed: bo
 /// `--check` keeps its requested plan text; `--quiet` suppresses progress and the human summary;
 /// an elevated child already emitted the real output so the parent adds nothing. Human summaries
 /// are therefore emitted only for non-quiet, non-JSON, non-elevated runs.
-pub fn final_stdout(
+priv fn final_stdout(
     quiet: bool,
     json: bool,
     check: bool,
@@ -144,7 +144,7 @@ pub fn final_stdout(
 }
 
 /// Verbose diagnostic lines: operation name and installation report path only, never secrets.
-pub fn verbose_metadata(operation: str, log_path: Option<str>) -> Vec<str> {
+priv fn verbose_metadata(operation: str, log_path: Option<str>) -> Vec<str> {
     let lines = Vec.new<str>()
     lines.push("operation: ${operation}")
     match log_path {
@@ -155,19 +155,19 @@ pub fn verbose_metadata(operation: str, log_path: Option<str>) -> Vec<str> {
 }
 
 /// Styles help text with the shared theme; monochrome output is byte-identical plain text.
-pub fn style_help(theme: terminal.Theme, text: str) -> str {
+priv fn style_help(theme: terminal.Theme, text: str) -> str {
     terminal.Theme.style_help(theme, text)
 }
 
 /// Styles a mapped installer error block; monochrome output is byte-identical plain text.
-pub fn style_error(theme: terminal.Theme, text: str) -> str {
+priv fn style_error(theme: terminal.Theme, text: str) -> str {
     terminal.Theme.style_error(theme, text)
 }
 
 /// Plain mapped-error block (`zerodeck-install: ...`, optional detail, `next:` line).
-pub fn compose_mapped_error(mapped: MappedError) -> str {
+priv fn compose_mapped_error(mapped: MappedError) -> str {
     let code_display = if mapped.code.len() == 0u64 {
-        "INSTALL_FAILED".clone()
+        "INSTALL_FAILED"
     } else {
         mapped.code.clone()
     }
@@ -179,7 +179,7 @@ pub fn compose_mapped_error(mapped: MappedError) -> str {
     out
 }
 
-fn first_colon(line: str) -> Option<u64> {
+priv fn first_colon(line: str) -> Option<u64> {
     if line.len == 0u64 {
         return .None
     }
@@ -191,7 +191,7 @@ fn first_colon(line: str) -> Option<u64> {
     }
 }
 
-fn style_colon_line(
+priv fn style_colon_line(
     theme: terminal.Theme,
     line: str,
     label_style: terminal.Style,
@@ -207,9 +207,9 @@ fn style_colon_line(
     }
 }
 
-fn style_output_line(theme: terminal.Theme, line: str) -> str {
+priv fn style_output_line(theme: terminal.Theme, line: str) -> str {
     if line.len == 0u64 {
-        return "".clone()
+        return ""
     }
     let trimmed = std.text.trim_start(line.clone())
     if trimmed.starts_with("plan:") {
@@ -220,7 +220,7 @@ fn style_output_line(theme: terminal.Theme, line: str) -> str {
     }
     if trimmed.starts_with("build ") {
         let leading = line[0u64..line.len - trimmed.len].clone()
-        let head = terminal.Theme.paint(theme, .Accent, "build".clone())
+        let head = terminal.Theme.paint(theme, .Accent, "build")
         let rest = terminal.Theme.paint(theme, .Muted, trimmed[5u64..trimmed.len].clone())
         return "${leading}${head}${rest}"
     }
@@ -234,13 +234,13 @@ fn style_output_line(theme: terminal.Theme, line: str) -> str {
         return terminal.Theme.paint(theme, .Ok, line)
     }
     if trimmed.starts_with("verified ") {
-        let head = terminal.Theme.paint(theme, .Ok, "verified".clone())
+        let head = terminal.Theme.paint(theme, .Ok, "verified")
         let rest = terminal.Theme.paint(theme, .Muted, trimmed[8u64..trimmed.len].clone())
         let leading = line[0u64..line.len - trimmed.len].clone()
         return "${leading}${head}${rest}"
     }
     if trimmed.starts_with("Requesting elevation") {
-        let head = terminal.Theme.paint(theme, .Accent, "Requesting elevation".clone())
+        let head = terminal.Theme.paint(theme, .Accent, "Requesting elevation")
         let rest = trimmed[20u64..trimmed.len].clone()
         let leading = line[0u64..line.len - trimmed.len].clone()
         return "${leading}${head}${rest}"
@@ -260,7 +260,7 @@ fn style_output_line(theme: terminal.Theme, line: str) -> str {
 ///
 /// JSON payloads are returned untouched even when color is enabled; monochrome themes return
 /// the original text byte-for-byte with no ANSI escapes.
-pub fn style_output(theme: terminal.Theme, text: str) -> str {
+priv fn style_output(theme: terminal.Theme, text: str) -> str {
     if !theme.is_colored() {
         return text.clone()
     }
@@ -269,14 +269,12 @@ pub fn style_output(theme: terminal.Theme, text: str) -> str {
         return text.clone()
     }
     let parts = std.text.split(text, "\n")
-    let out: str = ""
-    let i = 0u64
-    while i < parts.len() {
+    let out = std.text.Builder.with_capacity(text.len + 16u64)
+    for i in 0u64..parts.len() {
         if i > 0u64 {
-            out.push("\n")
+            out.push_str("\n")
         }
-        out.push(style_output_line(theme, parts[i].clone()))
-        i = i + 1u64
+        out.push_str(style_output_line(theme, parts[i]))
     }
-    out
+    out.finish()
 }

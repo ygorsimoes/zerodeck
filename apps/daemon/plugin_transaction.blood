@@ -22,7 +22,7 @@ pub struct PendingReplacement {
 }
 
 /// Builds a `DaemonConfig` for worker spawning from coordinator paths and host identity.
-pub fn config_from_coord(coord: CallCoordinator) -> DaemonConfig needs { std.sys.Fs, storage.SafeFs } {
+priv fn config_from_coord(coord: CallCoordinator) -> DaemonConfig needs { std.sys.Fs, storage.SafeFs } {
     let host_uid = coord.host_uid
     let host_gid = coord.host_gid
     let host_groups = coord.host_groups.clone()
@@ -86,10 +86,10 @@ priv fn coord_plugin_is_disabled(coord: CallCoordinator, name: str) -> bool {
 
 /// Stops and removes any worker currently registered under `plugin_name`.
 /// Returns `true` if an active (non-dead) worker was stopped.
-pub fn stop_worker_by_name(
+priv fn stop_worker_by_name(
     mut workers: Vec<PluginWorker>,
     plugin_name: str,
-) -> bool needs { processes.SpawnHost, std.sys.Net, std.sys.Fs } {
+) -> bool needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Poll } {
     let old = std.mem.replace<Vec<PluginWorker>>(mut workers, Vec.new_linear<PluginWorker>())
     let had_running = false
     for w in move old {
@@ -108,7 +108,7 @@ pub fn stop_worker_by_name(
 /// Removes the candidate tree and restores the parked backup tree (when replacing).
 /// Returns `true` if disk state is cleanly restored so the journal can be removed.
 /// On failure, the `published` journal MUST remain on disk for startup reconciliation.
-pub fn restore_pending_trees(pending: PendingReplacement) -> bool needs { std.sys.Fs } {
+priv fn restore_pending_trees(pending: PendingReplacement) -> bool needs { std.sys.Fs } {
     let target_removed = match lstat_optional(pending.target_path.clone()) {
         .Ok(.None) => true,
         .Ok(.Some(_)) => match (try std.sys.Fs.remove_tree(pending.target_path.clone())) {
@@ -139,7 +139,7 @@ pub fn restore_pending_trees(pending: PendingReplacement) -> bool needs { std.sy
 /// Rolls back a failed post-swap replacement: restores the previous tree, updates the catalog,
 /// removes the journal only when disk rollback succeeded, and restarts the previous worker when
 /// it was running before the upgrade.
-pub fn rollback_replacement(
+priv fn rollback_replacement(
     mut coord: CallCoordinator,
     mut workers: Vec<PluginWorker>,
     eff_cfg: DaemonConfig,
@@ -155,13 +155,14 @@ pub fn rollback_replacement(
     std.sys.Unix,
     std.sys.Clock,
     std.sys.Process,
+    std.sys.Poll,
     storage.SafeFs,
 } {
     if candidate_name is .Some(cname) {
         let _ = stop_worker_by_name(mut workers, cname.clone())
         coord.discard_and_queue_outputs(now_ns, cname)
     }
-    let restored_ok = restore_pending_trees(pending.clone())
+    let restored_ok = restore_pending_trees(pending)
     if restored_ok {
         remove_path_quiet(pending.journal_path.clone())
     }
@@ -175,16 +176,16 @@ pub fn rollback_replacement(
     }
     match discover_single_plugin(pending.target_path.clone(), pending.directory.clone()) {
         .Ok(restored) => {
-            replace_plugin_entry(mut coord, restored.clone())
+            replace_plugin_entry(mut coord, restored)
             if keep_worker
                 && had_running_worker
                 && !restored.passive
                 && !coord.safe_mode
-                && !coord_plugin_is_disabled(coord.clone(), restored.name.clone())
+                && !coord_plugin_is_disabled(coord, restored.name.clone())
                 && (coord.python_host_ready || restored.has_native_backend)
             {
                 coord.plugin_generation = coord.plugin_generation + 1u64
-                match spawn_plugin_worker(eff_cfg, restored.clone(), coord.plugin_generation) {
+                match spawn_plugin_worker(eff_cfg, restored, coord.plugin_generation) {
                     .Ok(w) => {
                         plugin_failure_clear(mut coord, restored.name.clone())
                         note_plugin_spawned(mut coord, restored.name.clone(), now_ns)
@@ -205,7 +206,7 @@ pub fn rollback_replacement(
 /// Completes the transactional install after the candidate tree has been swapped into
 /// `pending.target_path`: writes `published`, discovers, verifies backend readiness, durably
 /// writes `confirmed` (checking the result), and cleans up backup/journal only afterwards.
-pub fn finalize_swapped_install(
+priv fn finalize_swapped_install(
     mut coord: CallCoordinator,
     mut workers: Vec<PluginWorker>,
     eff_cfg: DaemonConfig,
@@ -222,18 +223,19 @@ pub fn finalize_swapped_install(
     std.sys.Unix,
     std.sys.Clock,
     std.sys.Process,
+    std.sys.Poll,
     storage.SafeFs,
 } {
-    let published = match plugins.on_published(pending.journal.clone()) {
+    let published = match plugins.on_published(pending.journal) {
         .Ok(j) => j,
         .Err(err) => {
             rollback_replacement(mut coord, mut workers, eff_cfg, pending, existing_name, had_running_worker, keep_worker, now_ns)
             return .Err(install_error_code(err))
         }
     }
-    if write_journal(pending.journal_path.clone(), published.clone()) is .Err(_) {
+    if write_journal(pending.journal_path.clone(), published) is .Err(_) {
         rollback_replacement(mut coord, mut workers, eff_cfg, pending, existing_name, had_running_worker, keep_worker, now_ns)
-        return .Err(("BackendError", "cannot record plugin install publication".clone()))
+        return .Err(("BackendError", "cannot record plugin install publication"))
     }
     let published_pending = PendingReplacement {
         directory: pending.directory.clone(),
@@ -255,14 +257,14 @@ pub fn finalize_swapped_install(
 
     let should_verify = !discovered.passive
         && !coord.safe_mode
-        && !coord_plugin_is_disabled(coord.clone(), discovered.name.clone())
+        && !coord_plugin_is_disabled(coord, discovered.name.clone())
         && (coord.python_host_ready || discovered.has_native_backend)
 
     let candidate_workers = Vec.new_linear<PluginWorker>()
     defer stop_all_workers(move candidate_workers)
     if should_verify {
         coord.plugin_generation = coord.plugin_generation + 1u64
-        match spawn_plugin_worker(eff_cfg.clone(), discovered.clone(), coord.plugin_generation) {
+        match spawn_plugin_worker(eff_cfg, discovered, coord.plugin_generation) {
             .Ok(w) => {
                 candidate_workers.push_linear(move w)
             }
@@ -282,7 +284,7 @@ pub fn finalize_swapped_install(
         }
     }
 
-    let confirmed = match plugins.on_confirmed(published.clone()) {
+    let confirmed = match plugins.on_confirmed(published) {
         .Ok(j) => j,
         .Err(err) => {
             let drained = std.mem.replace<Vec<PluginWorker>>(mut candidate_workers, Vec.new_linear<PluginWorker>())
@@ -300,7 +302,7 @@ pub fn finalize_swapped_install(
             return .Err(install_error_code(err))
         }
     }
-    match write_journal(published_pending.journal_path.clone(), confirmed.clone()) {
+    match write_journal(published_pending.journal_path.clone(), confirmed) {
         .Ok(()) => {}
         .Err(err) => {
             let drained = std.mem.replace<Vec<PluginWorker>>(mut candidate_workers, Vec.new_linear<PluginWorker>())
@@ -335,17 +337,17 @@ pub fn finalize_swapped_install(
     }
     plugin_failure_clear(mut coord, discovered.name.clone())
     clear_plugin_restart(mut coord, discovered.name.clone())
-    replace_plugin_entry(mut coord, discovered.clone())
+    replace_plugin_entry(mut coord, discovered)
 
     if keep_worker && candidate_workers.len_linear() > 0u64 {
         let ready = std.mem.replace<Vec<PluginWorker>>(mut candidate_workers, Vec.new_linear<PluginWorker>())
         for w in move ready {
-            note_plugin_spawned(mut coord, discovered.name.clone(), now_ns)
+            note_plugin_spawned(mut coord, discovered.name, now_ns)
             workers.push_linear(move w)
         }
     }
 
-    let outcome = "{\"name\":${std.json.encode(discovered.name.clone())},\"directory\":${std.json.encode(discovered.directory.clone())},\"version\":${opt_str_json(discovered.version.clone())},\"sha256\":${std.json.encode(actual_sha)},\"replaced_existing\":${json_bool(published_pending.replaced)}}"
+    let outcome = "{\"name\":${std.json.encode(discovered.name.clone())},\"directory\":${std.json.encode(discovered.directory.clone())},\"version\":${opt_str_json(discovered.version)},\"sha256\":${std.json.encode(actual_sha)},\"replaced_existing\":${json_bool(published_pending.replaced)}}"
     .Ok(outcome)
 }
 
@@ -386,7 +388,7 @@ test "W3-2.5 failed confirmation journal write rolls back candidate and restores
         coord.python_host_ready = false
         let workers = Vec.new_linear<PluginWorker>()
         defer stop_all_workers(move workers)
-        let eff_cfg = config_from_coord(coord.clone())
+        let eff_cfg = config_from_coord(coord)
 
         // Rollback restores 1.0.0 and removes the backup, journal, and staging directory.
         rollback_replacement(mut coord, mut workers, eff_cfg, pending, .Some("TxPlug"), false, false, 1000u64)
@@ -414,12 +416,12 @@ test "W3-2.6 route timeouts separate 60s RPC from 30m install and expire disconn
         let act = coord.handle_call_with(
             t0,
             42u64,
-            scope.clone(),
+            scope,
             replay.WS_CODE_CALL,
             ParsedCall {
                 id: 10u64,
-                route: "loader/call_plugin_method".clone(),
-                args_json: "[\"SlowPlug\",\"op\"]".clone(),
+                route: "loader/call_plugin_method",
+                args_json: "[\"SlowPlug\",\"op\"]",
             },
             "[]",
             "[]",
@@ -452,8 +454,8 @@ test "W3-2.6 route timeouts separate 60s RPC from 30m install and expire disconn
             replay.WS_CODE_FULL_SYNC,
             ParsedCall {
                 id: 10u64,
-                route: "loader/call_plugin_method".clone(),
-                args_json: "[\"SlowPlug\",\"op\"]".clone(),
+                route: "loader/call_plugin_method",
+                args_json: "[\"SlowPlug\",\"op\"]",
             },
             "[]",
             "[]",
@@ -477,12 +479,12 @@ test "W3-2.6 per-plugin concurrent call cap queues 17th call and enforces IPC li
             let act = coord.handle_call_with(
                 t0,
                 1u64,
-                scope.clone(),
+                scope,
                 replay.WS_CODE_CALL,
                 ParsedCall {
                     id: i,
-                    route: "loader/call_plugin_method".clone(),
-                    args_json: "[\"BusyPlug\",\"op\"]".clone(),
+                    route: "loader/call_plugin_method",
+                    args_json: "[\"BusyPlug\",\"op\"]",
                 },
                 "[]",
                 "[]",
@@ -495,12 +497,12 @@ test "W3-2.6 per-plugin concurrent call cap queues 17th call and enforces IPC li
         let seventeenth = coord.handle_call_with(
             t0,
             1u64,
-            scope.clone(),
+            scope,
             replay.WS_CODE_CALL,
             ParsedCall {
                 id: 17u64,
-                route: "loader/call_plugin_method".clone(),
-                args_json: "[\"BusyPlug\",\"op\"]".clone(),
+                route: "loader/call_plugin_method",
+                args_json: "[\"BusyPlug\",\"op\"]",
             },
             "[]",
             "[]",
@@ -516,7 +518,7 @@ test "W3-2.6 per-plugin concurrent call cap queues 17th call and enforces IPC li
             big.push_byte(97u8)
             j = j + 1u64
         }
-        let big_str = try { big.into_str()? } catch { _ => "" }
+        let big_str = big.into_str() ?? ""
         let oversized = coord.handle_call_with(
             t0,
             1u64,
@@ -524,7 +526,7 @@ test "W3-2.6 per-plugin concurrent call cap queues 17th call and enforces IPC li
             replay.WS_CODE_CALL,
             ParsedCall {
                 id: 99u64,
-                route: "loader/call_plugin_method".clone(),
+                route: "loader/call_plugin_method",
                 args_json: "[\"BusyPlug\",\"op\",\"${big_str}\"]".clone(),
             },
             "[]",

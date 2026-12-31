@@ -6,11 +6,13 @@ test "subcommand help returns specific usage distinct from root help" {
     assert root_help.contains("Usage: zerodeck-release [GLOBAL OPTIONS] <COMMAND> [OPTIONS]")
     assert subcommand_help_text([]) == .Some(root_help.clone())
 
-    let cases: [str; 28] = [
+    let cases: [str; 31] = [
+        "pin",
         "versions",
         "archive",
         "assets",
         "body",
+        "changelog",
         "package",
         "manifest",
         "plan",
@@ -34,6 +36,7 @@ test "subcommand help returns specific usage distinct from root help" {
         "verify-preview-index",
         "promote-image-aliases",
         "docs-links",
+        "website",
         "doctor",
     ]
     for cmd in cases {
@@ -98,35 +101,35 @@ test "release help lists exit codes and CLI validation helpers reject unknown fl
     assert root_help.contains("Exit codes:")
     assert root_help.contains("  2  Usage error")
     assert root_help.contains("Run 'zerodeck-release <COMMAND> --help'")
-    assert first_unknown_release_arg("doctor", ["--bogus".clone()]) == .Some("--bogus".clone())
-    assert first_unknown_release_arg("doctor", ["--dist".clone(), "/tmp".clone()]) is .None
-    assert first_unknown_release_arg("assets", ["--dist".clone(), "/tmp".clone(), "--bogus=x".clone()]) == .Some("--bogus".clone())
-    let missing = assets_missing_args(["--dist".clone(), "/tmp".clone()])
+    assert first_unknown_release_arg("doctor", ["--bogus"]) == .Some("--bogus")
+    assert first_unknown_release_arg("doctor", ["--dist", "/tmp"]) is .None
+    assert first_unknown_release_arg("assets", ["--dist", "/tmp", "--bogus=x"]) == .Some("--bogus")
+    let missing = assets_missing_args(["--dist", "/tmp"])
     assert missing.len() == 2u64
     assert missing[0u64] == "--tag"
     assert missing[1u64] == "--output"
 }
 
 test "release flag parser stops at --, scopes flags per subcommand, and skips dash-prefixed values" {
-    assert first_unknown_release_arg("versions", ["check".clone(), "--".clone(), "--not-a-flag".clone()]) is .None
-    assert first_unknown_release_arg("assets", ["--dist".clone(), "/d".clone(), "--".clone(), "--bogus".clone()]) is .None
-    assert first_unknown_release_arg("doctor", ["--output".clone(), "/tmp".clone()]) == .Some("--output".clone())
-    assert first_unknown_release_arg("versions", ["check".clone(), "--dist".clone(), "/tmp".clone()]) == .Some("--dist".clone())
-    assert first_unknown_release_arg("archive", ["validate".clone(), "a".clone(), "manual".clone(), "--current".clone()]) is .None
-    assert first_unknown_release_arg("archive", ["validate".clone(), "a".clone(), "manual".clone(), "--bogus".clone()]) == .Some("--bogus".clone())
-    assert first_unknown_release_arg("manifest", ["--version".clone(), "-1".clone()]) is .None
-    assert first_unknown_release_arg("doctor", ["--dist".clone(), "-weird".clone()]) is .None
-    assert first_unknown_release_arg("tag", ["--body-text".clone(), "--not-a-flag".clone()]) is .None
-    assert first_unknown_release_arg("tag", ["--body-text=--not-a-flag".clone()]) is .None
-    assert first_unknown_release_arg("doctor", ["-x".clone()]) == .Some("-x".clone())
-    assert first_unknown_release_arg("doctor", ["--version".clone(), "1.0.0".clone()]) == .Some("--version".clone())
+    assert first_unknown_release_arg("versions", ["check", "--", "--not-a-flag"]) is .None
+    assert first_unknown_release_arg("assets", ["--dist", "/d", "--", "--bogus"]) is .None
+    assert first_unknown_release_arg("doctor", ["--output", "/tmp"]) == .Some("--output")
+    assert first_unknown_release_arg("versions", ["check", "--dist", "/tmp"]) == .Some("--dist")
+    assert first_unknown_release_arg("archive", ["validate", "a", "manual", "--current"]) is .None
+    assert first_unknown_release_arg("archive", ["validate", "a", "manual", "--bogus"]) == .Some("--bogus")
+    assert first_unknown_release_arg("manifest", ["--version", "-1"]) is .None
+    assert first_unknown_release_arg("doctor", ["--dist", "-weird"]) is .None
+    assert first_unknown_release_arg("tag", ["--body-text", "--not-a-flag"]) is .None
+    assert first_unknown_release_arg("tag", ["--body-text=--not-a-flag"]) is .None
+    assert first_unknown_release_arg("doctor", ["-x"]) == .Some("-x")
+    assert first_unknown_release_arg("doctor", ["--version", "1.0.0"]) == .Some("--version")
 
-    let stripped = strip_release_separator("versions", ["check".clone(), "--".clone(), "--not-a-flag".clone()])
+    let stripped = strip_release_separator("versions", ["check", "--", "--not-a-flag"])
     assert stripped.len() == 2u64
     assert stripped[0u64] == "check"
     assert stripped[1u64] == "--not-a-flag"
 
-    let kept_value = strip_release_separator("tag", ["--body".clone(), "--".clone(), "--tag".clone(), "v1".clone()])
+    let kept_value = strip_release_separator("tag", ["--body", "--", "--tag", "v1"])
     assert kept_value.len() == 4u64
     assert kept_value[0u64] == "--body"
     assert kept_value[1u64] == "--"
@@ -136,20 +139,20 @@ test "release flag parser stops at --, scopes flags per subcommand, and skips da
 
 priv fn release_global_defaults() -> GlobalOpts {
     GlobalOpts {
-        repo: "default/repo".clone(),
-        root: ".".clone(),
-        api_base: "https://api.github.com".clone(),
+        repo: "default/repo",
+        root: ".",
+        api_base: "https://api.github.com",
         upload_base: .None,
-        gh_bin: "gh".clone(),
+        gh_bin: "gh",
     }
 }
 
 test "global option scanning stops at -- so flags after it remain positional" {
     let raw_after: [str; 4] = [
-        "versions".clone(),
-        "check".clone(),
-        "--".clone(),
-        "--repo".clone(),
+        "versions",
+        "check",
+        "--",
+        "--repo",
     ]
     let parsed = match parse_release_global_args(raw_after, release_global_defaults()) {
         .Ok(v) => v,
@@ -175,11 +178,11 @@ test "global option scanning stops at -- so flags after it remain positional" {
     assert dispatch[1u64] == "--repo"
 
     let raw_help_after: [str; 5] = [
-        "--repo".clone(),
-        "before/repo".clone(),
-        "doctor".clone(),
-        "--".clone(),
-        "--help".clone(),
+        "--repo",
+        "before/repo",
+        "doctor",
+        "--",
+        "--help",
     ]
     let with_global = match parse_release_global_args(raw_help_after, release_global_defaults()) {
         .Ok(v) => v,

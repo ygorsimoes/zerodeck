@@ -1,0 +1,421 @@
+/// Graph cycle detection, transitive crypto reachability, and root policy orchestration for `zerodeck-policy graph`.
+namespace policy
+
+priv struct GraphCryptoItem {
+    node: str,
+    used_exception: bool,
+}
+
+priv struct GraphCryptoSeen {
+    node: str,
+    used_exception: bool,
+}
+
+priv fn g_build_adjacency(packages: [GraphPackage]) -> Vec<GraphAdjacency> {
+    let out: Vec<GraphAdjacency> = []
+    let sorted_idxs: Vec<u64> = g_sorted_package_indices(packages)
+    for idx in sorted_idxs {
+        let names: Vec<str> = []
+        for dep in packages[idx].deps {
+            if dep.name.len > 0u64 {
+                names.push(dep.name.clone())
+            }
+        }
+        out.push(GraphAdjacency {
+            name: packages[idx].name.clone(),
+            deps: gp_sorted_unique(names),
+        })
+    }
+    out
+}
+
+priv fn g_adj_index(adjacency: [GraphAdjacency], name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < adjacency.len() {
+        if adjacency[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn g_visit_cycle(
+    start_idx: u64,
+    adjacency: [GraphAdjacency],
+    mut state: Vec<u8>,
+    mut stack: Vec<str>,
+    mut errors: Vec<str>,
+) {
+    state[start_idx] = 1u8
+    stack.push(adjacency[start_idx].name.clone())
+    let deps: Vec<str> = adjacency[start_idx].deps.clone()
+    for dep in deps {
+        match g_adj_index(adjacency, dep.clone()) {
+            .None => {}
+            .Some(dep_idx) => {
+                let st: u8 = state[dep_idx]
+                if st == 1u8 {
+                    let parts: Vec<str> = []
+                    for item in stack.clone() {
+                        parts.push(item.clone())
+                    }
+                    parts.push(dep.clone())
+                    errors.push("Blood dependency cycle: ${std.text.join(parts, " -> ")}")
+                } else if st == 0u8 {
+                    g_visit_cycle(dep_idx, adjacency, mut state, mut stack, mut errors)
+                }
+            }
+        }
+    }
+    let _ = std.Vec.try_pop(mut stack)
+    state[start_idx] = 2u8
+}
+
+priv fn g_crypto_seen_contains(
+    seen: [GraphCryptoSeen],
+    node: str,
+    used_exception: bool,
+) -> bool {
+    for item in seen {
+        if item.node == node && item.used_exception == used_exception {
+            return true
+        }
+    }
+    false
+}
+
+priv fn g_package_dir_by_name(packages: [GraphPackage], name: str) -> Option<str> {
+    match g_find_pkg_by_name(packages, name) {
+        .Some(idx) => .Some(packages[idx].dir.clone()),
+        .None => .None,
+    }
+}
+
+priv fn g_reachable_crypto(
+    start: str,
+    packages: [GraphPackage],
+    adjacency: [GraphAdjacency],
+    external: [GraphExternal],
+    crypto_packages: [str],
+    http_allowed_packages: [str],
+) -> (bool, bool) {
+    let bad: bool = false
+    let via_http: bool = false
+    let stack: Vec<GraphCryptoItem> = []
+    let seen: Vec<GraphCryptoSeen> = []
+    stack.push(GraphCryptoItem { node: start.clone(), used_exception: false })
+    while stack.len() > 0u64 {
+        match std.Vec.try_pop(mut stack) {
+            .None => break,
+            .Some(item) => {
+                if g_crypto_seen_contains(seen.view_of(), item.node.clone(), item.used_exception) {
+                    continue
+                }
+                seen.push(GraphCryptoSeen {
+                    node: item.node.clone(),
+                    used_exception: item.used_exception,
+                })
+                if gp_contains(crypto_packages, item.node.clone()) {
+                    if item.used_exception {
+                        via_http = true
+                    } else {
+                        bad = true
+                    }
+                    continue
+                }
+                match g_adj_index(adjacency, item.node.clone()) {
+                    .Some(aidx) => {
+                        let node_name: str = adjacency[aidx].name.clone()
+                        let deps: Vec<str> = adjacency[aidx].deps.clone()
+                        for dep in deps {
+                            let next_exception: bool = item.used_exception
+                            if dep == "http" {
+                                match g_package_dir_by_name(packages, node_name) {
+                                    .Some(dir) => {
+                                        if g_rel_matches_patterns(
+                                            http_allowed_packages,
+                                            dir,
+                                        ) {
+                                            next_exception = true
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            stack.push(GraphCryptoItem {
+                                node: dep.clone(),
+                                used_exception: next_exception,
+                            })
+                        }
+                    }
+                    .None => {
+                        match g_find_ext_by_name(external, item.node.clone()) {
+                            .Some(eidx) => {
+                                let deps: Vec<str> = external[eidx].deps.clone()
+                                for dep in deps {
+                                    stack.push(GraphCryptoItem {
+                                        node: dep.clone(),
+                                        used_exception: item.used_exception,
+                                    })
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (bad, via_http)
+}
+
+priv fn g_check_root(root: str) -> GraphReport needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    let rules: GraphRuleSet = g_rules()
+    let root_abs: str = try {
+        std.sys.Fs.resolve(root.clone())?
+    } catch {
+        std.sys.IoError { .. } => root.clone(),
+    }
+    let manifest_rels: Vec<str> = []
+    match g_collect_files(
+        root_abs.clone(),
+        "apps",
+        "package.blood",
+        true,
+        mut manifest_rels,
+    ) {
+        .Err(e) => errors.push(e),
+        .Ok(_) => {}
+    }
+    match g_collect_files(
+        root_abs.clone(),
+        "packages",
+        "package.blood",
+        true,
+        mut manifest_rels,
+    ) {
+        .Err(e) => errors.push(e),
+        .Ok(_) => {}
+    }
+    let tools_manifest: str = g_join(root_abs.clone(), "tools/dto_gen/package.blood")
+    match g_is_regular_file(tools_manifest) {
+        .Ok(v) => {
+            if v {
+                manifest_rels.push("tools/dto_gen/package.blood")
+            }
+        }
+        .Err(e) => errors.push(e),
+    }
+    let bench_manifest: str = g_join(root_abs.clone(), "bench/package.blood")
+    let bench_exists: bool = false
+    let bench_probe_error: bool = false
+    match g_is_regular_file(bench_manifest) {
+        .Ok(v) => bench_exists = v,
+        .Err(e) => {
+            errors.push(e)
+            bench_probe_error = true
+        }
+    }
+    if bench_exists {
+        manifest_rels.push("bench/package.blood")
+    }
+    let manifest_rels = g_sort_paths(manifest_rels)
+    if manifest_rels.len() == 0u64 {
+        return GraphReport {
+            packages: 0u64,
+            errors,
+            no_manifests: true,
+        }
+    }
+    if !bench_exists && !bench_probe_error {
+        errors.push("bench/package.blood is missing")
+    }
+
+    let packages: Vec<GraphPackage> = []
+    let by_dir: Vec<GraphDirBinding> = []
+    for rel in manifest_rels {
+        let full: str = g_join(root_abs, rel.clone())
+        match g_read_text(full) {
+            .Err(e) => errors.push("${rel}: ${e}"),
+            .Ok(text) => {
+                match gp_parse_manifest(rel.clone(), text, mut errors) {
+                    .None => {}
+                    .Some(pkg) => {
+                        match g_find_pkg_by_name(packages.view_of(), pkg.name.clone()) {
+                            .Some(idx) => {
+                                errors.push("${rel}: duplicate name '${pkg.name}' (already in ${packages[idx].dir})")
+                            }
+                            .None => {
+                                let pkg_dir: str = pkg.dir.clone()
+                                let idx: u64 = packages.len()
+                                packages.push(pkg)
+                                g_bind_dir(mut by_dir, pkg_dir, idx)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let external: Vec<GraphExternal> = []
+    let lock_path: str = g_join(root_abs.clone(), "package.lock")
+    let lock_exists: bool = match g_is_regular_file(lock_path.clone()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            errors.push(e)
+            false
+        }
+    }
+    if lock_exists {
+        match g_read_text(lock_path) {
+            .Ok(text) => {
+                let parsed: Vec<GraphExternal> = gp_parse_lock(text, mut errors)
+                for entry in parsed {
+                    external.push(entry.clone())
+                }
+            }
+            .Err(e) => errors.push("package.lock: ${e}"),
+        }
+    }
+
+    for app_dir in rules.expected_apps.clone() {
+        if g_find_dir_binding(by_dir.view_of(), app_dir.clone()) is .None {
+            errors.push("missing app: ${app_dir}/package.blood")
+        }
+    }
+
+    let declared_symbols: Vec<Vec<str>> = []
+    let declared_shims: Vec<Vec<str>> = []
+    let fill: u64 = 0u64
+    while fill < packages.len() {
+        declared_symbols.push([])
+        declared_shims.push([])
+        fill = fill + 1u64
+    }
+    g_check_packages(
+        packages.view_of(),
+        external.view_of(),
+        rules,
+        mut declared_symbols,
+        mut declared_shims,
+        mut errors,
+    )
+
+    let adjacency: Vec<GraphAdjacency> = g_build_adjacency(packages.view_of())
+    let state: Vec<u8> = []
+    let si: u64 = 0u64
+    while si < adjacency.len() {
+        state.push(0u8)
+        si = si + 1u64
+    }
+    let stack: Vec<str> = []
+    let ci: u64 = 0u64
+    while ci < adjacency.len() {
+        if state[ci] == 0u8 {
+            g_visit_cycle(ci, adjacency.view_of(), mut state, mut stack, mut errors)
+        }
+        ci = ci + 1u64
+    }
+
+    for adj in adjacency.clone() {
+        let pkg_idx: u64 = g_find_pkg_by_name(packages.view_of(), adj.name.clone()) ?? 0u64
+        let (bad_crypto, _via_http) = g_reachable_crypto(
+            adj.name.clone(),
+            packages.view_of(),
+            adjacency.view_of(),
+            external.view_of(),
+            rules.crypto_packages.view_of(),
+            rules.http_allowed_packages.view_of(),
+        )
+        if bad_crypto {
+            errors.push("${packages[pkg_idx].dir} (${adj.name}) reaches unaudited crypto transitively (outside the gateway->http exception)")
+        }
+    }
+
+    match g_find_pkg_by_name(packages.view_of(), "recover") {
+        .None => {}
+        .Some(ri) => {
+            let recover_deps_names: Vec<str> = []
+            for dep in packages[ri].deps.clone() {
+                recover_deps_names.push(dep.name.clone())
+            }
+            let recover_deps: Vec<str> = gp_sorted_unique(recover_deps_names)
+            let only_recover_reader: Vec<str> = gp_str_list(["recover_reader"])
+            let recover_extra: Vec<str> = gp_difference(
+                recover_deps.view_of(),
+                only_recover_reader.view_of(),
+            )
+            if recover_extra.len() > 0u64 {
+                errors.push("apps/recover must depend only on recover_reader; found ${gp_list_repr(recover_deps.view_of())}")
+            }
+            let recover_test_names: Vec<str> = []
+            for dep in packages[ri].test_deps.clone() {
+                recover_test_names.push(dep.name.clone())
+            }
+            let recover_test_deps: Vec<str> = gp_sorted_unique(recover_test_names)
+            if recover_test_deps.len() > 0u64 {
+                errors.push("apps/recover must not declare internal test_deps: ${gp_list_repr(recover_test_deps.view_of())}")
+            }
+            let seen_recover: Vec<str> = []
+            let queue: Vec<str> = []
+            for dep in recover_deps.clone() {
+                queue.push(dep.clone())
+            }
+            while queue.len() > 0u64 {
+                match std.Vec.try_pop(mut queue) {
+                    .None => break,
+                    .Some(node) => {
+                        if gp_contains(seen_recover.view_of(), node.clone()) {
+                            continue
+                        }
+                        seen_recover.push(node.clone())
+                        if node != "recover_reader" {
+                            errors.push("apps/recover reaches forbidden internal package '${node}' transitively")
+                        }
+                        match g_adj_index(adjacency.view_of(), node.clone()) {
+                            .Some(aidx) => {
+                                for dep in adjacency[aidx].deps.clone() {
+                                    queue.push(dep.clone())
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+            let seen_crypto: bool = false
+            for node in seen_recover.clone() {
+                if gp_contains(rules.crypto_packages.view_of(), node.clone()) {
+                    seen_crypto = true
+                }
+            }
+            if seen_crypto {
+                errors.push("apps/recover reaches unaudited crypto")
+            }
+            if gp_contains(seen_recover.view_of(), "http") {
+                errors.push("apps/recover reaches pkg/http")
+            }
+        }
+    }
+
+    g_check_sources(
+        root_abs.clone(),
+        packages.view_of(),
+        by_dir.view_of(),
+        declared_symbols.view_of(),
+        declared_shims.view_of(),
+        rules,
+        mut errors,
+    )
+    g_check_workspace(root_abs.clone(), rules, mut errors)
+
+    GraphReport {
+        packages: packages.len(),
+        errors,
+        no_manifests: false,
+    }
+}
+

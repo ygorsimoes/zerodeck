@@ -3,8 +3,10 @@ Package {
     name: "controller"
     version: "0.1.0"
     entry: "controller.main"
-    // .Net enables the pinned catalog/release download client; .Random/.Scheduler mirror
-    // gateway_fetch's declared pkg/http coverage (the controller calls only Net, Poll and Clock).
+    // .Net enables the pinned catalog/release download client; .Random is used directly by the
+    // controller (e.g. temp dirs/IDs in release_download.blood and preview_net.blood). .Scheduler
+    // mirrors gateway_fetch's declared pkg/http caps because Blood 0.0.28 requires owning caps and
+    // Dep edges to cover every capability declared by a dependency.
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     deps: [

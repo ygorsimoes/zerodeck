@@ -14,12 +14,12 @@
 namespace gateway_http
 
 /// Only supported `Sec-WebSocket-Version` (RFC 6455).
-pub const WS_VERSION: str = "13"
+priv const WS_VERSION: str = "13"
 /// Default read chunk size for pump loops (16 KiB).
 pub const DEFAULT_WS_READ_BYTES: u64 = 16u64 * 1024u64
 
 /// True when comma-separated HTTP header `value` contains `token` (ASCII case-insensitive).
-pub fn header_has_token(value: str, token: str) -> bool {
+priv fn header_has_token(value: str, token: str) -> bool {
     let n = value.len()
     let start: u64 = 0u64
     let i: u64 = 0u64
@@ -45,7 +45,7 @@ pub fn header_has_token(value: str, token: str) -> bool {
 
 /// Validates RFC 6455 §4.1 upgrade request headers and returns the derived
 /// `Sec-WebSocket-Accept` value on success.
-pub fn validate_ws_upgrade_headers(req: http.Request) -> Result<str, str> {
+priv fn validate_ws_upgrade_headers(req: http.Request) -> Result<str, str> {
     let .Some(upgrade) = req.header("Upgrade") else {
         return .Err("missing Upgrade header")
     }
@@ -75,7 +75,7 @@ pub fn validate_ws_upgrade_headers(req: http.Request) -> Result<str, str> {
 }
 
 /// Appends the canonical HTTP/1.1 `101 Switching Protocols` response head into `tx`.
-pub fn write_ws_101_response(mut tx: std.bytes.Bytes, accept_key: str) {
+priv fn write_ws_101_response(mut tx: std.bytes.Bytes, accept_key: str) {
     tx.push_str("HTTP/1.1 101 Switching Protocols\r\n")
     tx.push_str("Upgrade: websocket\r\n")
     tx.push_str("Connection: Upgrade\r\n")
@@ -85,7 +85,7 @@ pub fn write_ws_101_response(mut tx: std.bytes.Bytes, accept_key: str) {
 }
 
 /// Outcome of writing outbound frame bytes into a non-blocking `http.Duplex`.
-pub enum WsWriteStatus {
+priv enum WsWriteStatus {
     Sent,
     Blocked,
     Closed,
@@ -93,7 +93,7 @@ pub enum WsWriteStatus {
 }
 
 /// Writes `data` to `d` and flushes it, handling partial non-blocking writes.
-pub fn write_all_duplex(move d: http.Duplex, data: [u8]) -> (http.Duplex, WsWriteStatus) needs { std.sys.Net } {
+priv fn write_all_duplex(move d: http.Duplex, data: [u8]) -> (http.Duplex, WsWriteStatus) needs { std.sys.Net, tls.Tls } {
     let cur = move d
     let off: u64 = 0u64
     while off < data.len() {
@@ -121,7 +121,7 @@ pub fn write_all_duplex(move d: http.Duplex, data: [u8]) -> (http.Duplex, WsWrit
 }
 
 /// Writes a batch of encoded RFC 6455 frames sequentially to `d`.
-pub fn write_frames_duplex(move d: http.Duplex, frames: Vec<Vec<u8>>) -> (http.Duplex, WsWriteStatus) needs { std.sys.Net } {
+priv fn write_frames_duplex(move d: http.Duplex, frames: Vec<Vec<u8>>) -> (http.Duplex, WsWriteStatus) needs { std.sys.Net, tls.Tls } {
     let cur = move d
     for frame in frames {
         let (next, status) = write_all_duplex(move cur, frame.view_of())
@@ -135,7 +135,7 @@ pub fn write_frames_duplex(move d: http.Duplex, frames: Vec<Vec<u8>>) -> (http.D
 }
 
 /// Outcome of one non-blocking `pump_ws_step` turn.
-pub enum WsPumpResult {
+priv enum WsPumpResult {
     /// Bytes were read and/or actions processed; session remains open (or awaiting close echo).
     Progressed { events: Vec<ws_session.Event>, write_status: WsWriteStatus },
     /// Socket would block (`EAGAIN`); wait for `.Readable` and call again.
@@ -149,13 +149,13 @@ pub enum WsPumpResult {
 /// Executes one non-blocking I/O turn bridging `http.Duplex` and `ws_session.Session`:
 /// reads up to `max_read` raw bytes, feeds them into `session.feed`, evaluates `session.poll`,
 /// and writes all immediate outbound frames (pong, close echo, ping, close-idle) to `d`.
-pub fn pump_ws_step(
+priv fn pump_ws_step(
     move d: http.Duplex,
     mut session: ws_session.Session,
     now_ns: u64,
     mut rx_buf: std.bytes.Bytes,
     max_read: u64,
-) -> (http.Duplex, WsPumpResult) needs { std.sys.Net } {
+) -> (http.Duplex, WsPumpResult) needs { std.sys.Net, tls.Tls } {
     rx_buf.clear()
     let (cur, rflow) = http.Duplex.read(move d, mut rx_buf, max_read)
     let events = Vec.new<ws_session.Event>()
@@ -200,7 +200,7 @@ pub fn pump_ws_step(
 }
 
 /// Registers both plain HTTP routes and the `GET /ws` upgrade route.
-pub fn register_stream_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+priv fn register_stream_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     register_http_routes(mut b)?
     b.add(.Get, "/ws", ROUTE_WS, http.RoutePolicy { route_kind: .Upgrade })?
 }
@@ -208,7 +208,7 @@ pub fn register_stream_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
 /// Validates a `GET /ws` upgrade request (auth, optional `?session=`, and RFC 6455 headers).
 /// On success returns `Some((session_opt, accept_key))`; on failure writes the HTTP error response
 /// into `tx` and returns `None`.
-pub fn validate_ws_upgrade_request(
+priv fn validate_ws_upgrade_request(
     cfg: GatewayConfig,
     req: http.Request,
     date: [u8],
@@ -238,7 +238,7 @@ pub fn validate_ws_upgrade_request(
 
 /// Shared request handler for `StreamApp` layers serving plain HTTP routes plus `GET /ws`,
 /// recording the validated `?session=` into `queue` before detaching.
-pub fn handle_stream_request_with_queue(
+priv fn handle_stream_request_with_queue(
     cfg: GatewayConfig,
     queue: WsDetachQueue,
     conn_id: http.ConnId,
@@ -266,7 +266,7 @@ pub fn handle_stream_request_with_queue(
 }
 
 /// Shared request handler for `StreamApp` layers without a detach queue.
-pub fn handle_stream_request(
+priv fn handle_stream_request(
     cfg: GatewayConfig,
     mut req: http.Request,
     date: [u8],
@@ -290,7 +290,7 @@ pub fn handle_stream_request(
 ///
 /// The `/ws` route validates auth (`X-Decky-Auth` or `?auth=`) and RFC 6455 headers before
 /// returning `StreamAction.UpgradeDetach` with a `101 Switching Protocols` response.
-pub layer GatewayStreamApp(cfg: GatewayConfig): http.StreamApp needs { std.sys.Net, std.sys.Clock } {
+pub layer GatewayStreamApp(cfg: GatewayConfig): http.StreamApp needs { std.sys.Net, std.sys.Clock, tls.Tls } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_stream_routes(mut b)?
     }

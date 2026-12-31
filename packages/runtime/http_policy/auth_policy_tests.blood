@@ -1,0 +1,106 @@
+/// Colocated unit tests for the pure HTTP loopback, path-safety and auth policy predicates.
+namespace http_policy
+
+test "case-insensitive ASCII comparison and constant-time token equality" {
+    assert eq_ascii_ci("Host", "host")
+    assert eq_ascii_ci("X-Decky-Auth", "x-decky-auth")
+    assert eq_ascii_ci("content-length", "CONTENT-LENGTH")
+    assert eq_ascii_ci("", "")
+    assert !eq_ascii_ci("host", "hosts")
+    assert !eq_ascii_ci("host", "hot")
+    assert !eq_ascii_ci("caf\u{e9}", "CAF\u{c9}")
+
+    assert tokens_match("abc-123", "abc-123")
+    assert tokens_match("", "")
+    assert !tokens_match("abc-123", "abc-124")
+    assert !tokens_match("abc-123", "abc-1234")
+    assert !tokens_match("abc-123", "ABC-123")
+    assert !tokens_match("", "abc")
+}
+
+test "loopback host guard accepts localhost, 127/8 and bracketed IPv6 loopback" {
+    assert is_loopback_host("localhost")
+    assert is_loopback_host("LOCALHOST")
+    assert is_loopback_host("LocalHost:1337")
+    assert is_loopback_host("127.0.0.1")
+    assert is_loopback_host("127.0.0.1:8080")
+    assert is_loopback_host("127.255.255.254")
+    assert is_loopback_host("[::1]")
+    assert is_loopback_host("[::1]:1337")
+}
+
+test "loopback host guard rejects non-loopback and malformed hosts" {
+    assert !is_loopback_host("")
+    assert !is_loopback_host("0.0.0.0")
+    assert !is_loopback_host("128.0.0.1")
+    assert !is_loopback_host("127.0.0.01")
+    assert !is_loopback_host("127.0.0")
+    assert !is_loopback_host("127.0.0.1.1")
+    assert !is_loopback_host("256.0.0.1")
+    assert !is_loopback_host("127.0.0.1:")
+    assert !is_loopback_host("127.0.0.1:abc")
+    assert !is_loopback_host("127.0.0.1:-1")
+    assert !is_loopback_host("127.0.0.1:80:90")
+    assert !is_loopback_host("localhost:")
+    assert !is_loopback_host("localhost:12x")
+    assert !is_loopback_host("example.com")
+    assert !is_loopback_host("localhost.example.com")
+    assert !is_loopback_host("[::2]")
+    assert !is_loopback_host("[::1")
+    assert !is_loopback_host("::1")
+    assert !is_loopback_host("[::1]extra")
+    assert !is_loopback_host("127.0.0.1/path")
+}
+
+test "unsafe path tokens reject traversal, backslash and encoded NUL in either case" {
+    let safe: [str; 5] = ["/ws", "/fetch", "/plugins/a.b/main.py", "/a..b/c", "/x%2ey"]
+    for path in safe {
+        assert !has_unsafe_path_tokens(path)
+    }
+    let hostile: [str; 10] = [
+        "/plugins/../secret",
+        "/..",
+        "..",
+        "/a/%2e%2e/b",
+        "/a/%2E%2E/b",
+        "/a\\b",
+        "/a/%5cb",
+        "/a/%5Cb",
+        "/a/%00b",
+        "/%2e%2e",
+    ]
+    for path in hostile {
+        assert has_unsafe_path_tokens(path)
+    }
+}
+
+test "query auth paths are restricted to /ws and /fetch" {
+    assert is_query_auth_path("/ws")
+    assert is_query_auth_path("/fetch")
+    assert !is_query_auth_path("/ws/")
+    assert !is_query_auth_path("/fetch/x")
+    assert !is_query_auth_path("/readyz")
+    assert !is_query_auth_path("")
+}
+
+test "query parameter extraction handles missing, empty, prefixed and extra pairs" {
+    assert query_param("a=1&auth=token&b=2", "auth") == .Some("token")
+    assert query_auth_token("auth=tok") == .Some("tok")
+    assert query_param("auth=", "auth") == .Some("")
+    assert query_param("auth", "auth") == .Some("")
+    assert query_param("author=value", "auth") is .None
+    assert query_param("x=auth&auth=tok", "auth") == .Some("tok")
+    assert query_param("auth=%74ok", "auth") == .Some("%74ok")
+    assert query_param("", "auth") is .None
+    assert query_param("a=1&b=2", "auth") is .None
+    assert query_param("a=1&auth=tok&auth=later", "auth") == .Some("tok")
+}
+
+test "request target redaction replaces only auth query values" {
+    assert redacted_target("/ws?auth=secret") == "/ws?auth=[redacted]"
+    assert redacted_target("/fetch?a=1&auth=secret&b=2") == "/fetch?a=1&auth=[redacted]&b=2"
+    assert redacted_target("/ws?auth=one&auth=two") == "/ws?auth=[redacted]&auth=[redacted]"
+    assert redacted_target("/ws?author=visible") == "/ws?author=visible"
+    assert redacted_target("/healthz") == "/healthz"
+    assert redacted_target("/readyz?x=y") == "/readyz?x=y"
+}

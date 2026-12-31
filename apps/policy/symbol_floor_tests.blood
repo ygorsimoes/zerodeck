@@ -1,0 +1,308 @@
+/// Fixture and regression tests for `zerodeck-policy symbol-floor` (`pkg/binfmt` ELF reader).
+namespace policy
+
+priv fn sf_put_text(mut v: std.Vec<u8>, at: u64, text: str) -> u64 {
+    let bytes: std.Vec<u8> = std.bytes.of_str(text)
+    let raw: [u8] = bytes.view_of()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        v[at + i] = raw[i]
+        i = i + 1u64
+    }
+    at + raw.len()
+}
+
+priv fn sf_put_shdr(
+    mut v: std.Vec<u8>,
+    at: u64,
+    sh_type: u32,
+    sh_offset: u64,
+    sh_size: u64,
+    sh_link: u32,
+    sh_info: u32,
+    sh_addralign: u64,
+) {
+    v.put_u32_le(at + 4u64, sh_type)
+    v.put_u64_le(at + 24u64, sh_offset)
+    v.put_u64_le(at + 32u64, sh_size)
+    v.put_u32_le(at + 40u64, sh_link)
+    v.put_u32_le(at + 44u64, sh_info)
+    v.put_u64_le(at + 48u64, sh_addralign)
+}
+
+priv fn sf_build_elf(names: [str], include_verneed: bool, has_dt_relr: bool) -> std.Vec<u8> {
+    let total: u64 = 0x640u64
+    let v: std.Vec<u8> = std.Vec.zeroed_u8(total)
+    v[0u64] = 127u8
+    v[1u64] = 69u8
+    v[2u64] = 76u8
+    v[3u64] = 70u8
+    v[4u64] = 2u8
+    v[5u64] = 1u8
+    v[6u64] = 1u8
+    v.put_u16_le(16u64, 3u16)
+    v.put_u16_le(18u64, 62u16)
+    v.put_u32_le(20u64, 1u32)
+    v.put_u64_le(24u64, 0x400140u64)
+    v.put_u64_le(32u64, 64u64)
+    v.put_u64_le(40u64, 0x580u64)
+    v.put_u16_le(52u64, 64u16)
+    v.put_u16_le(54u64, 56u16)
+    v.put_u16_le(56u64, 2u16)
+    v.put_u16_le(58u64, 64u16)
+    v.put_u16_le(60u64, if include_verneed { 3u16 } else { 2u16 })
+    v.put_u16_le(62u64, 0u16)
+
+    // PT_LOAD covers the whole fixture; PT_DYNAMIC holds DT_RELR (optional) and DT_NULL.
+    v.put_u32_le(64u64, 1u32)
+    v.put_u32_le(68u64, 5u32)
+    v.put_u64_le(72u64, 0u64)
+    v.put_u64_le(80u64, 0x400000u64)
+    v.put_u64_le(88u64, 0x400000u64)
+    v.put_u64_le(96u64, total)
+    v.put_u64_le(104u64, total)
+    v.put_u64_le(112u64, 0x1000u64)
+    let dyn_len: u64 = if has_dt_relr { 48u64 } else { 32u64 }
+    v.put_u32_le(120u64, 2u32)
+    v.put_u32_le(124u64, 6u32)
+    v.put_u64_le(128u64, 0x100u64)
+    v.put_u64_le(136u64, 0x400100u64)
+    v.put_u64_le(144u64, 0x400100u64)
+    v.put_u64_le(152u64, dyn_len)
+    v.put_u64_le(160u64, dyn_len)
+    v.put_u64_le(168u64, 8u64)
+    let dyn_at: u64 = 0x100u64
+    let next_dyn: u64 = if has_dt_relr {
+        v.put_u64_le(dyn_at, 36u64)
+        v.put_u64_le(dyn_at + 8u64, 0x400300u64)
+        v.put_u64_le(dyn_at + 16u64, 35u64)
+        v.put_u64_le(dyn_at + 24u64, 8u64)
+        dyn_at + 32u64
+    } else {
+        dyn_at
+    }
+    v.put_u64_le(next_dyn, 0u64)
+    v.put_u64_le(next_dyn + 8u64, 0u64)
+
+    // .dynstr at 0x180.
+    let str_start: u64 = 0x180u64
+    let cur: u64 = str_start + 1u64
+    let offsets: std.Vec<u64> = []
+    for name in names {
+        offsets.push(cur - str_start)
+        cur = sf_put_text(mut v, cur, name.clone())
+        v[cur] = 0u8
+        cur = cur + 1u64
+    }
+    // Section 1 (.dynstr), section 2 (.gnu.version_r).
+    sf_put_shdr(mut v, 0x5C0u64, 3u32, str_start, cur - str_start, 0u32, 0u32, 1u64)
+    if include_verneed {
+        let table_size: u64 = names.len() * 32u64
+        sf_put_shdr(mut v, 0x600u64, 0x6FFFFFFEu32, 0x300u64, table_size, 1u32, names.len().to_u32(), 4u64)
+        let i: u64 = 0u64
+        while i < names.len() {
+            let base: u64 = 0x300u64 + i * 32u64
+            v.put_u16_le(base, 1u16)
+            v.put_u16_le(base + 2u64, 1u16)
+            v.put_u32_le(base + 4u64, 1u32)
+            v.put_u32_le(base + 8u64, 16u32)
+            v.put_u32_le(base + 12u64, if i + 1u64 < names.len() { 32u32 } else { 0u32 })
+            let aux: u64 = base + 16u64
+            v.put_u32_le(aux, 0u32)
+            v.put_u16_le(aux + 4u64, 0u16)
+            v.put_u16_le(aux + 6u64, (2u64 + i).to_u16())
+            v.put_u32_le(aux + 8u64, offsets[i].to_u32())
+            v.put_u32_le(aux + 12u64, 0u32)
+            i = i + 1u64
+        }
+    }
+    v
+}
+
+priv fn sf_floors() -> VersionFloors {
+    VersionFloors {
+        max_glibc: "2.36",
+        max_openssl: "3.0.9",
+        max_glibcxx: "none",
+    }
+}
+
+priv fn sf_floors_with(glibc: str, openssl: str, glibcxx: str) -> VersionFloors {
+    VersionFloors { max_glibc: glibc.clone(), max_openssl: openssl.clone(), max_glibcxx: glibcxx.clone() }
+}
+
+priv fn sf_base_names(glibc: str, dt_relr: str, openssl: str) -> std.Vec<str> {
+    let names: std.Vec<str> = []
+    names.push("GLIBC_2.2.5")
+    names.push(glibc.clone())
+    names.push(dt_relr.clone())
+    names.push("OPENSSL_3.0.0")
+    names.push(openssl.clone())
+    names
+}
+
+priv fn sf_check(label: str, names: [str], include: bool, has_relr: bool, floors: VersionFloors) -> SymbolFloorOutcome {
+    let img: std.Vec<u8> = sf_build_elf(names, include, has_relr)
+    check_symbol_bytes(label, img.view_of(), floors)
+}
+
+priv fn sf_has_error(out: SymbolFloorOutcome, needle: str) -> bool {
+    for e in out.errors {
+        if std.text.contains(e.clone(), needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sf_write_file(path: str, content: str) needs { std.sys.Fs, std.test.Asserts } {
+    let bytes: [u8] = content
+    try {
+        std.sys.Fs.write_durable(path, bytes, .Stable)?
+    } catch {
+        e => std.test.fail_msg("write ${path}: ${e.kind.message()}"),
+    }
+}
+
+test "symbol-floor baseline, exact ceiling and numeric version comparisons match shell fixtures" {
+    let floors: VersionFloors = sf_floors()
+    let base: std.Vec<str> = sf_base_names("GLIBC_2.34", "GLIBC_ABI_DT_RELR", "OPENSSL_3.0.9")
+    let ok: SymbolFloorOutcome = sf_check("baseline passes", base.view_of(), true, true, sf_floors())
+    assert ok.ok
+    assert ok.success_line == "check-symbol-floor: ok baseline passes (GLIBC_2.34 (+DT_RELR>=2.36) OPENSSL_3.0.9)"
+
+    let g236: std.Vec<str> = sf_base_names("GLIBC_2.36", "GLIBC_ABI_DT_RELR", "OPENSSL_3.0.9")
+    let ok236: SymbolFloorOutcome = sf_check("glibc 2.36 passes", g236.view_of(), true, true, sf_floors())
+    assert ok236.ok
+    assert std.text.contains(ok236.success_line.clone(), "GLIBC_2.36")
+
+    let g238: std.Vec<str> = sf_base_names("GLIBC_2.38", "GLIBC_ABI_DT_RELR", "OPENSSL_3.0.9")
+    let fail238: SymbolFloorOutcome = sf_check("glibc 2.38 rejected", g238.view_of(), true, true, sf_floors())
+    assert !fail238.ok
+    assert sf_has_error(fail238, "requires GLIBC_2.38 (exceeds floor 2.36)")
+
+    let g243: std.Vec<str> = sf_base_names("GLIBC_2.43", "GLIBC_ABI_DT_RELR", "OPENSSL_3.0.9")
+    let fail243: SymbolFloorOutcome = sf_check("glibc 2.43 rejected", g243.view_of(), true, true, sf_floors())
+    assert !fail243.ok
+    assert sf_has_error(fail243, "requires GLIBC_2.43 (exceeds floor 2.36)")
+
+    let g2100: std.Vec<str> = sf_base_names("GLIBC_2.100", "GLIBC_ABI_DT_RELR", "OPENSSL_3.0.9")
+    let fail2100: SymbolFloorOutcome = sf_check("glibc 2.100 rejected", g2100.view_of(), true, true, sf_floors())
+    assert !fail2100.ok
+    assert sf_has_error(fail2100, "requires GLIBC_2.100")
+
+    let o3010: std.Vec<str> = sf_base_names("GLIBC_2.34", "GLIBC_ABI_DT_RELR", "OPENSSL_3.0.10")
+    let fail3010: SymbolFloorOutcome = sf_check("openssl 3.0.10 rejected", o3010.view_of(), true, true, sf_floors())
+    assert !fail3010.ok
+    assert sf_has_error(fail3010, "requires OPENSSL_3.0.10 (exceeds floor 3.0.9)")
+
+    let o350: std.Vec<str> = sf_base_names("GLIBC_2.34", "GLIBC_ABI_DT_RELR", "OPENSSL_3.5.0")
+    let fail350: SymbolFloorOutcome = sf_check("openssl 3.5.0 rejected", o350.view_of(), true, true, sf_floors())
+    assert !fail350.ok
+    assert sf_has_error(fail350, "requires OPENSSL_3.5.0 (exceeds floor 3.0.9)")
+}
+
+test "symbol-floor GLIBCXX defaults to disallowed and honors explicit overrides" {
+    let names: std.Vec<str> = sf_base_names("GLIBC_2.34", "GLIBC_ABI_DT_RELR", "OPENSSL_3.0.9")
+    names.push("GLIBCXX_3.4.32")
+    let rejected: SymbolFloorOutcome = sf_check("glibcxx rejected by default", names.view_of(), true, true, sf_floors())
+    assert !rejected.ok
+    assert sf_has_error(rejected, "requires GLIBCXX_3.4.32 (disallowed")
+
+    let allowed: SymbolFloorOutcome = sf_check(
+        "glibcxx allowed with override",
+        names.view_of(),
+        true,
+        true,
+        sf_floors_with("2.36", "3.0.9", "3.4.32"),
+    )
+    assert allowed.ok
+    assert std.text.contains(allowed.success_line.clone(), "GLIBCXX_3.4.32")
+
+    let exceeded: SymbolFloorOutcome = sf_check(
+        "glibcxx exceeding override rejected",
+        names.view_of(),
+        true,
+        true,
+        sf_floors_with("2.36", "3.0.9", "3.4.30"),
+    )
+    assert !exceeded.ok
+    assert sf_has_error(exceeded, "requires GLIBCXX_3.4.32 (exceeds floor 3.4.30)")
+}
+
+test "symbol-floor rejects DT_RELR below 2.36, missing section, unknown ABI and ignores other names" {
+    let base: std.Vec<str> = sf_base_names("GLIBC_2.34", "GLIBC_ABI_DT_RELR", "OPENSSL_3.0.9")
+    let relr_fail: SymbolFloorOutcome = sf_check(
+        "dt_relr rejected below glibc 2.36",
+        base.view_of(),
+        true,
+        true,
+        sf_floors_with("2.34", "3.0.9", "none"),
+    )
+    assert !relr_fail.ok
+    assert sf_has_error(relr_fail, "requires GLIBC_ABI_DT_RELR (needs glibc >= 2.36, floor is 2.34)")
+
+    let missing_names: std.Vec<str> = []
+    missing_names.push("GLIBC_2.34")
+    let missing: SymbolFloorOutcome = sf_check("missing .gnu.version_r rejected", missing_names.view_of(), false, false, sf_floors())
+    assert !missing.ok
+    assert sf_has_error(missing, "missing .gnu.version_r")
+
+    let abi_names: std.Vec<str> = sf_base_names("GLIBC_2.34", "GLIBC_ABI_FUTURE", "OPENSSL_3.0.9")
+    let abi: SymbolFloorOutcome = sf_check("unknown GLIBC_ABI rejected", abi_names.view_of(), true, false, sf_floors())
+    assert !abi.ok
+    assert sf_has_error(abi, "unrecognized glibc ABI tag GLIBC_ABI_FUTURE")
+
+    let noisy: std.Vec<str> = sf_base_names("GLIBC_2.34", "GLIBC_ABI_DT_RELR", "OPENSSL_3.0.9")
+    noisy.push("GLIBC_PRIVATE")
+    noisy.push("LIBFOO_9.9")
+    let ok: SymbolFloorOutcome = sf_check("ignores non-version_r section", noisy.view_of(), true, true, sf_floors())
+    assert ok.ok
+    assert std.text.contains(ok.success_line.clone(), "GLIBC_2.34")
+}
+
+test "symbol-floor file runner prints ok, rejects missing binaries and invalid floors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-policy-symbol-floor")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let good_path: str = std.r#test.TempDir.join(td, "good.elf")?
+        let good_names: std.Vec<str> = sf_base_names("GLIBC_2.34", "GLIBC_ABI_DT_RELR", "OPENSSL_3.0.9")
+        let img: std.Vec<u8> = sf_build_elf(good_names.view_of(), true, true)
+        try {
+            std.sys.Fs.write_durable(good_path.clone(), img.view_of(), .Stable)?
+        } catch {
+            e => std.test.fail_msg("write fixture: ${e.kind.message()}"),
+        }
+        let targets: std.Vec<str> = []
+        targets.push(good_path.clone())
+        let ok_run: GateRun = run_symbol_floor(SymbolFloorOpts {
+            max_glibc: .None,
+            max_openssl: .None,
+            max_glibcxx: .None,
+            targets: targets.view_of().to_vec(),
+        })
+        assert ok_run.exit_code == 0u8
+        assert std.text.contains(ok_run.stdout.clone(), "check-symbol-floor: ok ")
+        assert ok_run.stderr.len == 0u64
+
+        let missing_targets: std.Vec<str> = []
+        missing_targets.push(std.r#test.TempDir.join(td, "missing.elf")?)
+        let missing_run: GateRun = run_symbol_floor(SymbolFloorOpts {
+            max_glibc: .None,
+            max_openssl: .None,
+            max_glibcxx: .None,
+            targets: missing_targets.view_of().to_vec(),
+        })
+        assert missing_run.exit_code == 1u8
+        assert std.text.contains(missing_run.stderr.clone(), "check-symbol-floor: missing binary:")
+
+        let bad_run: GateRun = run_symbol_floor(SymbolFloorOpts {
+            max_glibc: .Some("not-a-version"),
+            max_openssl: .None,
+            max_glibcxx: .None,
+            targets: targets.view_of().to_vec(),
+        })
+        assert bad_run.exit_code == 2u8
+        assert std.text.contains(bad_run.stderr.clone(), "check-symbol-floor: invalid max-glibc: 'not-a-version'")
+    }
+}

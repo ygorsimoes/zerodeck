@@ -1,0 +1,509 @@
+/// Shared CLI argument helpers and declarative subcommand flag matrix for `zerodeck-release`.
+namespace release
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.push_str("\n")
+    let _ = std.sys.Stdio.write_out(b.view_of()) ?? ()
+}
+
+priv fn usage_and_exit(msg: str) needs { std.sys.Stdio, std.sys.Process } {
+    std.sys.Stdio.eprintln("zerodeck-release: ${msg}\n\nRun 'zerodeck-release --help' for usage.")
+    std.sys.Process.exit(2u8)
+}
+
+priv fn fail_and_exit(msg: str) needs { std.sys.Stdio, std.sys.Process } {
+    std.sys.Stdio.eprintln(msg)
+    std.sys.Process.exit(1u8)
+}
+
+priv fn env_token() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("GH_TOKEN") {
+        .Some(v) => if v.len > 0u64 { return v.clone() } else { "" },
+        .None => "",
+    }
+    match std.sys.Env.var("GITHUB_TOKEN") {
+        .Some(v) => if v.len > 0u64 { v.clone() } else { "" },
+        .None => "",
+    }
+}
+
+priv fn env_first(names: [str], fallback: str) -> str needs { std.sys.Env } {
+    for name in names {
+        match std.sys.Env.var(name.clone()) {
+            .Some(v) => if v.len > 0u64 { return v.clone() },
+            .None => {}
+        }
+    }
+    fallback.clone()
+}
+
+priv fn arg_value(args: [str], name: str) -> Result<Option<str>, str> {
+    let found: Option<str> = .None
+    let prefix: str = "${name}="
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == name {
+            if i + 1u64 >= args.len() {
+                return .Err("a value is required for '${name}'")
+            }
+            found = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+            continue
+        }
+        if a.starts_with(prefix) {
+            let v: str = a[prefix.len..a.len].clone()
+            if v.len == 0u64 {
+                return .Err("a non-empty value is required for '${name}'")
+            }
+            found = .Some(v)
+            i = i + 1u64
+            continue
+        }
+        i = i + 1u64
+    }
+    .Ok(found)
+}
+
+priv fn arg_present(args: [str], name: str) -> bool {
+    for a in args {
+        if a == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn require_arg(args: [str], name: str) -> str needs { std.sys.Stdio, std.sys.Process } {
+    match arg_value(args, name.clone()) {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => {
+            usage_and_exit("missing required argument ${name}")
+            ""
+        }
+        .Err(err) => {
+            usage_and_exit(err)
+            ""
+        }
+    }
+}
+
+priv fn optional_arg(args: [str], name: str) -> Option<str> needs { std.sys.Stdio, std.sys.Process } {
+    match arg_value(args, name.clone()) {
+        .Ok(v) => v,
+        .Err(err) => {
+            usage_and_exit(err)
+            .None
+        }
+    }
+}
+
+
+priv fn collect_arg_values(args: [str], name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let prefix: str = "${name}="
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == name {
+            if i + 1u64 < args.len() {
+                out.push(args[i + 1u64].clone())
+                i = i + 2u64
+                continue
+            }
+        }
+        if a.starts_with(prefix) {
+            let v: str = a[prefix.len..a.len].clone()
+            if v.len > 0u64 {
+                out.push(v)
+            }
+            i = i + 1u64
+            continue
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn format_option(value: Option<str>) -> str {
+    match value {
+        .Some(v) => "Some(\"${v}\")",
+        .None => "None",
+    }
+}
+
+priv fn read_text_file_or_fail(path: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let res: Result<str, str> = try {
+        .Ok(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("cannot read ${path}: ${kind}"),
+        std.Malformed { .. } => .Err("${path} is not UTF-8"),
+    }
+    match res {
+        .Ok(t) => t,
+        .Err(msg) => {
+            fail_and_exit(msg)
+            ""
+        }
+    }
+}
+
+priv fn parse_u64_flag(args: [str], name: str) -> u64 needs { std.sys.Stdio, std.sys.Process } {
+    let raw: str = require_arg(args, name.clone())
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(raw.clone())?)
+    } catch {
+        std.Overflow { .. } | std.Malformed { .. } => .None,
+    }
+    match parsed {
+        .Some(n) => n,
+        .None => {
+            usage_and_exit("invalid value '${raw}' for ${name}: expected a non-negative integer")
+            0u64
+        }
+    }
+}
+
+priv fn parse_optional_u64_flag(args: [str], name: str) -> Option<u64> needs { std.sys.Stdio, std.sys.Process } {
+    match optional_arg(args, name.clone()) {
+        .None => .None,
+        .Some(raw) => {
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(raw.clone())?)
+            } catch {
+                std.Overflow { .. } | std.Malformed { .. } => .None,
+            }
+            match parsed {
+                .Some(n) => .Some(n),
+                .None => {
+                    usage_and_exit("invalid value '${raw}' for ${name}: expected a non-negative integer")
+                    .None
+                }
+            }
+        }
+    }
+}
+
+priv fn make_api_config(globals: GlobalOpts, token: str) -> ApiConfig needs { std.sys.Stdio, std.sys.Process } {
+    match ApiConfig.new(globals.repo.clone(), token, globals.api_base.clone(), globals.upload_base.clone()) {
+        .Ok(cfg) => cfg,
+        .Err(err) => {
+            fail_and_exit("zerodeck-release: ${err}")
+            ApiConfig {
+                repo: globals.repo.clone(),
+                api_base: globals.api_base.clone(),
+                upload_base: globals.upload_base.clone(),
+                token: "",
+                allow_loopback: false,
+                allowed_hosts: Vec.new<str>(),
+            }
+        },
+    }
+}
+
+priv fn require_api_token(cfg: ApiConfig, action: str) needs { std.sys.Stdio, std.sys.Process } {
+    if cfg.token.len == 0u64 && !cfg.allow_loopback {
+        fail_and_exit("zerodeck-release: GH_TOKEN is required for ${action}\n  next: run 'gh auth login' or export GH_TOKEN (or GITHUB_TOKEN) with a token that can access the repository")
+    }
+}
+
+priv fn read_body_file(path: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let res: Result<str, str> = try {
+        .Ok(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("zerodeck-release: cannot read ${path}: ${kind}"),
+        std.Malformed { .. } => .Err("zerodeck-release: ${path} is not UTF-8"),
+    }
+    match res {
+        .Ok(t) => t,
+        .Err(msg) => {
+            fail_and_exit(msg)
+            ""
+        }
+    }
+}
+
+/// Declarative subcommand flag matrix: command name plus space-separated allowed long flags.
+priv const RELEASE_COMMAND_FLAGS: [[str; 2]; 31] = [
+    ["versions", ""],
+    ["pin", "--repo-root --sha256-amd64 --sha256-arm64 --commit --sums-file --dry-run --force-hashes"],
+    ["archive", "--current"],
+    ["assets", "--dist --tag --output"],
+    ["body", "--input --assets --output"],
+    ["changelog", "--from --to --release-notes --offline --output"],
+    ["package", "--mode --tag --image --outdir"],
+    ["manifest", "--dist --output --tag --version --channel --release-id --source-sha --release-sha --build-id --image-digest --profile"],
+    ["candidate", "--dist --output --tag --version --channel --release-id --source-sha --release-sha --build-id --image-digest --profile --verify --work-dir --operation"],
+    ["tag", "--tag --target-commitish --channel --name --body --body-text --no-draft --prerelease"],
+    ["publish", "--release-id --tag --dist --publish --prerelease --from-draft --body --profile --source-sha"],
+    ["attest", "--dist --tag --version --build-id --source-sha --expires --sequence --key --output"],
+    ["verify", "--channel --operation --tag --release-id"],
+    ["verify-descriptor", "--descriptor --input --signature --keys --trusted-root --tag --now --sequence-floor"],
+    ["plan", "--channel --sha --version --output"],
+    ["cut", "--channel --operation --sha --version --tag --offline"],
+    ["promote-image-aliases", "--tag --digest --image-version"],
+    ["docs-links", "--require"],
+    ["website", "--repo-root --check --out-dir --manifest --public-assets --assets-src --quiet --dist"],
+    ["qualify", "--dist --tag --profile --source-sha --source-ref --release-id --run-id --run-attempt --harness-sha --expected-manual-sha256 --expected-managed-sha256 --scenarios-file --scenario --completed-at --output"],
+    ["verify-predicate", "--input"],
+    ["provenance", "--file --tag --source-sha --source-ref --profile"],
+    ["verify-channel", "--channel --directory --trusted-root --expected-tag --remote"],
+    ["sign-channel", "--archive --manual --tag --channel --repository --source-sha --sequence --key --out --min-updater --expires-days"],
+    ["update-channels", "--directory --key --allowlist --trusted-root"],
+    ["preview-prepare", "--pr --head-sha --tested-sha --base-sha --run-id --run-attempt --artifact-id --scope --managed --manual --installer --recover --qualification --expires-days --key --output --version --build-id"],
+    ["preview-publish", "--tag --release-id --descriptor --signature --asset --index --key --output-index --sequence --expires"],
+    ["preview-revoke", "--pr --digest --index --key --output-index --sequence"],
+    ["sign-preview-index", "--input --key --output"],
+    ["verify-preview-index", "--input --signature --keys --sequence-floor --now"],
+    ["doctor", "--dist --tag --descriptor --signature --trusted-root --keys --now --json"],
+]
+
+/// Whether `name` is a known `zerodeck-release` subcommand.
+priv fn is_known_release_command(name: str) -> bool {
+    for row in RELEASE_COMMAND_FLAGS {
+        if row[0] == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `cmd` accepts long flag `name`; `--help` is accepted everywhere.
+priv fn release_command_allows_flag(cmd: str, name: str) -> bool {
+    if name == "--help" {
+        return true
+    }
+    for row in RELEASE_COMMAND_FLAGS {
+        if row[0] == cmd {
+            if row[1].len == 0u64 {
+                return false
+            }
+            for flag in row[1].split(" ") {
+                if flag == name {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+    false
+}
+
+/// Long flags that act as presence switches instead of taking a separate value.
+priv const RELEASE_BOOLEAN_FLAGS: [str; 14] = [
+    "--current", "--verify", "--no-draft", "--prerelease", "--publish",
+    "--from-draft", "--offline", "--remote", "--json", "--dry-run", "--force-hashes",
+    "--check", "--quiet", "--release-notes",
+]
+
+priv fn release_flag_takes_value(name: str) -> bool {
+    for flag in RELEASE_BOOLEAN_FLAGS {
+        if flag == name {
+            return false
+        }
+    }
+    true
+}
+
+/// Splits a long flag token into its name and whether it used an inline `=value` form.
+priv fn release_flag_name(a: str) -> (str, bool) {
+    let find_res: Result<u64, std.NotFound> = try {
+        .Ok(std.text.find(a.clone(), "=")?)
+    } catch {
+        err => .Err(err)
+    }
+    match find_res {
+        .Ok(eq) => (a[0u64..eq].clone(), true),
+        .Err(_) => (a.clone(), false),
+    }
+}
+
+/// Removes the first standalone `--` separator before dispatch so positional arguments after it
+/// are not mistaken for flags or flag values.
+priv fn strip_release_separator(cmd: str, args: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0u64
+    let saw_sep = false
+    while i < args.len() {
+        let a: str = args[i]
+        if !saw_sep && a == "--" {
+            saw_sep = true
+            i = i + 1u64
+            continue
+        }
+        out.push(a.clone())
+        if !saw_sep && std.text.starts_with(a.clone(), "--") {
+            let (name, has_eq) = release_flag_name(a)
+            if !has_eq && release_command_allows_flag(cmd, name)
+                && release_flag_takes_value(name) && i + 1u64 < args.len()
+            {
+                out.push(args[i + 1u64].clone())
+                i = i + 2u64
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Returns the first unknown flag in `args` for a known release subcommand.
+priv fn first_unknown_release_arg(cmd: str, args: [str]) -> Option<str> {
+    if !is_known_release_command(cmd) {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--" {
+            break
+        }
+        if std.text.starts_with(a.clone(), "--") {
+            let (name, has_eq) = release_flag_name(a)
+            if !release_command_allows_flag(cmd, name) {
+                return .Some(name)
+            }
+            if !has_eq && release_flag_takes_value(name) {
+                if i + 1u64 < args.len() {
+                    i = i + 2u64
+                    continue
+                }
+            }
+        } else if std.text.starts_with(a.clone(), "-") && a.len > 1u64 {
+            return .Some(a.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Lists missing required `assets` flags in a stable order.
+priv fn assets_missing_args(args: [str]) -> Vec<str> {
+    let missing = Vec.new<str>()
+    for name in ["--dist", "--tag", "--output"] {
+        match arg_value(args, name.clone()) {
+            .Ok(.Some(_)) => {}
+            .Ok(.None) => missing.push(name.clone()),
+            .Err(_) => missing.push(name.clone()),
+        }
+    }
+    missing
+}
+
+priv fn validate_release_flags(cmd: str, args: [str]) needs { std.sys.Stdio, std.sys.Process } {
+    match first_unknown_release_arg(cmd.clone(), args) {
+        .Some(arg) => usage_and_exit("unexpected argument '${arg}' found"),
+        .None => {}
+    }
+}
+
+priv fn require_assets_args(args: [str]) needs { std.sys.Stdio, std.sys.Process } {
+    let missing = assets_missing_args(args)
+    if missing.len() == 1u64 {
+        usage_and_exit("missing required argument ${missing[0u64]}")
+    }
+    if missing.len() > 1u64 {
+        let joined: str = std.text.join(missing, " ")
+        usage_and_exit("missing required arguments: ${joined}")
+    }
+}
+
+/// Global option scan result: resolved globals plus command tokens left for flag validation.
+priv struct ReleaseGlobalArgs {
+    /// Parsed global options with their defaults applied.
+    pub globals: GlobalOpts,
+    /// Remaining tokens starting at the subcommand, preserving any `--` separator.
+    pub rest: Vec<str>,
+    /// Whether a `--help`/`-h` option appeared before `--`.
+    pub show_help: bool,
+    /// Whether `--version`/`-V` appeared before the subcommand.
+    pub show_version: bool,
+}
+
+/// Scans global options from `raw`, stopping at the first standalone `--` so tokens after it
+/// remain positional for the subcommand. Returns an error for a missing option value.
+priv fn parse_release_global_args(raw: [str], defaults: GlobalOpts) -> Result<ReleaseGlobalArgs, str> {
+    let globals = GlobalOpts {
+        repo: defaults.repo.clone(),
+        root: defaults.root.clone(),
+        api_base: defaults.api_base.clone(),
+        upload_base: match defaults.upload_base {
+            .Some(v) => .Some(v.clone()),
+            .None => .None,
+        },
+        gh_bin: defaults.gh_bin.clone(),
+    }
+    let rest: Vec<str> = Vec.new<str>()
+    let show_help: bool = false
+    let show_version: bool = false
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let arg: str = raw[i]
+        if arg == "--" {
+            let j: u64 = i
+            while j < raw.len() {
+                rest.push(raw[j].clone())
+                j = j + 1u64
+            }
+            break
+        }
+        if arg == "--help" || arg == "-h" {
+            show_help = true
+            i = i + 1u64
+            continue
+        }
+        if (arg == "--version" || arg == "-V") && rest.len() == 0u64 {
+            show_version = true
+            i = i + 1u64
+            continue
+        }
+        if arg == "--repo" || arg == "--root" || arg == "--api-base" || arg == "--upload-base" || arg == "--gh" {
+            if i + 1u64 >= raw.len() {
+                return .Err("a value is required for '${arg}'".clone())
+            }
+            let val: str = raw[i + 1u64].clone()
+            if arg == "--repo" { globals.repo = val }
+            else if arg == "--root" { globals.root = val }
+            else if arg == "--api-base" { globals.api_base = val }
+            else if arg == "--gh" { globals.gh_bin = val }
+            else { globals.upload_base = .Some(val.clone()) }
+            i = i + 2u64
+            continue
+        }
+        if arg.starts_with("--repo=") {
+            globals.repo = arg[7u64..arg.len()].clone()
+            i = i + 1u64
+            continue
+        }
+        if arg.starts_with("--root=") {
+            globals.root = arg[7u64..arg.len()].clone()
+            i = i + 1u64
+            continue
+        }
+        if arg.starts_with("--api-base=") {
+            globals.api_base = arg[11u64..arg.len()].clone()
+            i = i + 1u64
+            continue
+        }
+        if arg.starts_with("--upload-base=") {
+            globals.upload_base = .Some(arg[14u64..arg.len()].clone())
+            i = i + 1u64
+            continue
+        }
+        if arg.starts_with("--gh=") {
+            globals.gh_bin = arg[5u64..arg.len()].clone()
+            i = i + 1u64
+            continue
+        }
+        rest.push(arg.clone())
+        i = i + 1u64
+    }
+    .Ok(ReleaseGlobalArgs {
+        globals: globals,
+        rest: rest,
+        show_help: show_help,
+        show_version: show_version,
+    })
+}

@@ -3,6 +3,9 @@ Package {
     name: "installer"
     version: "0.1.0"
     entry: "installer.main"
+    // .Scheduler mirrors gateway_fetch's declared pkg/http caps because Blood 0.0.28 requires
+    // owning caps and Dep edges to cover every capability declared by a dependency (the installer
+    // itself calls Net, Poll, Clock and Random directly).
     caps: [.Stdio, .Env, .Fs, .Process, .Clock, .Random, .Net, .Scheduler, .Tty]
     test_caps: [.Stdio, .Env, .Fs, .Process, .Clock, .Random, .Net, .Scheduler]
     deps: [
@@ -24,4 +27,5 @@ Package {
         Dep { name: "trust", caps: [] }
         Dep { name: "trust_crypto", caps: [], allow_ffi: true }
     ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

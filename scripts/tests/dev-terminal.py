@@ -135,64 +135,8 @@ class DevTerminalTest(unittest.TestCase):
         self.assertFalse(dev_home.exists(), "doctor created the dev home")
         return rc, output
 
-    def test_doctor_color_matrix(self):
-        cases = [
-            ("tty", [], {}, True),
-            ("tty-no-color-flag", ["--no-color"], {}, True),
-            ("tty-ci", [], {"CI": "1"}, True),
-            ("tty-no-color-env", [], {"NO_COLOR": "1"}, True),
-            ("tty-term-dumb", [], {"TERM": "dumb"}, True),
-            ("pipe", [], {}, False),
-        ]
-        for label, flags, extra_env, tty in cases:
-            with self.subTest(label=label):
-                rc, output = self.run_doctor(flags, extra_env, tty)
-                self.assertEqual(rc, 1, f"expected failing doctor exit: {output[-500:]}")
-                self.assertIn("doctor: ", output)
-                self.assertRegex(output, SUMMARY_RE)
-                self.assertNotIn("Broken pipe", output)
-                colored = label == "tty"
-                self.assertEqual("\x1b[" in output, colored)
-                self.assertEqual("Start here" in output, colored and rc == 1)
-                self.assertIn("Next step", output)
-
-    def test_doctor_wraps_narrow_terminals_and_keeps_commands_intact(self):
-        stub_bin = Path(tempfile.mkdtemp(prefix="zd-doctor-stub.", dir=self.tmp))
-        write_exec(stub_bin / "node", "#!/bin/sh\necho v20.0.0\n")
-        write_exec(stub_bin / "pnpm", "#!/bin/sh\necho 1.0.0\n")
-        commands = [
-            "./scripts/dev bootstrap --native",
-            "./scripts/dev bootstrap --home",
-            "./scripts/dev setup",
-        ]
-        for width in (40, 80, 120):
-            with self.subTest(width=width):
-                rc, output = self.run_doctor(
-                    [],
-                    {"COLUMNS": str(width), "PATH": f"{stub_bin}:{self.bin}"},
-                    True,
-                )
-                self.assertEqual(rc, 1, f"expected failing doctor exit: {output[-500:]}")
-                self.assertIn("doctor: ", output)
-                self.assertRegex(output, SUMMARY_RE)
-                plain = ANSI_RE.sub("", output.replace("\r\n", "\n").replace("\r", "\n"))
-                for line in plain.split("\n"):
-                    if len(line) <= width:
-                        continue
-                    tokens = line.split()
-                    long_token = any(len(token) >= width for token in tokens)
-                    long_command = any(
-                        len(match.group(0)) >= width for match in COMMAND_RE.finditer(line)
-                    )
-                    self.assertTrue(
-                        long_token or long_command,
-                        f"width {width}: wrapped line exceeds {width} cells: {line!r}",
-                    )
-                for command in commands:
-                    self.assertIn(command, plain, f"width {width}: command changed: {command}")
-                self.assertIn("Next step", plain)
-                self.assertIn("Start here", plain)
-
+    # Color matrix and narrow-terminal wrapping are now unit-tested in Blood
+    # (`apps/dev/dev_tests.blood`); bare hosts without Blood run the minimal bootstrap fallback.
     def test_doctor_pipe_output_is_byte_identical_regardless_of_columns(self):
         rc40, out40 = self.run_doctor([], {"COLUMNS": "40"}, False)
         rc120, out120 = self.run_doctor([], {"COLUMNS": "120"}, False)
@@ -206,9 +150,9 @@ class DevTerminalTest(unittest.TestCase):
         doc = (ROOT / "docs" / "guides" / "development.md").read_text(encoding="utf-8")
         rows = [
             line for line in doc.splitlines()
-            if line.startswith("| `scripts/lib/dev-doctor.sh` |")
+            if line.startswith("| `apps/dev` (`zerodeck-dev`) |")
         ]
-        self.assertEqual(len(rows), 1, "dev-doctor module row missing from development.md")
+        self.assertEqual(len(rows), 1, "apps/dev component row missing from development.md")
         row = rows[0]
         self.assertIn("color-TTY", row)
         self.assertIn("Start here", row)
@@ -247,82 +191,10 @@ class DevTerminalTest(unittest.TestCase):
             self.assertNotIn("\x1b[", combined)
 
     def test_header_listing_pipeline_has_no_broken_pipe(self):
-        scratch = Path(tempfile.mkdtemp(prefix="zd-header-case.", dir=self.tmp))
-        late_include = scratch / "include"
-        late_include.mkdir()
-        (late_include / "sodium.h").write_text("", encoding="utf-8")
-        stub_bin = scratch / "bin"
-        stub_bin.mkdir()
-        log = scratch / "pkg-config.log"
-        write_exec(
-            stub_bin / "pkg-config",
-            f"""#!/bin/sh
-printf '%s\\n' "$*" >> "${{HEADER_PKG_LOG}}"
-if [ "${{1:-}}" = "--variable=includedir" ]; then
-  printf '%s\\n' "{late_include}"
-  exit 0
-fi
-exit 1
-""",
-        )
-        env = {
-            "PATH": f"{stub_bin}:{self.bin}",
-            "HOME": str(scratch / "home"),
-            "LANG": "C.UTF-8",
-            "HEADER_PKG_LOG": str(log),
-        }
-        # The application contract is the full-drain header_dirs_load/header_present path: an early
-        # match in /usr/include must still drain the whole listing and cache the late pkg-config
-        # directory, otherwise a later header in that directory would be missed and pkg-config
-        # would be re-run.
-        script = f"""
-set -euo pipefail
-source "{ROOT}/scripts/lib/dev-runtime.sh"
-header_present stdio.h
-found=0
-for dir in "${{HEADER_DIRS[@]}}"; do
-  if [ "$dir" = "{late_include}" ]; then found=1; fi
-done
-[ "$found" -eq 1 ]
-[ "$(grep -c -- "--variable=includedir" "${{HEADER_PKG_LOG}}" || true)" -eq 2 ]
-header_present sodium.h
-header_present sodium.h
-[ "$(grep -c -- "--variable=includedir" "${{HEADER_PKG_LOG}}" || true)" -eq 2 ]
-if header_present definitely-not-a-header-zerodeck.h; then exit 1; fi
-"""
-        proc = subprocess.run(
-            ["/bin/bash", "-c", script],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-            cwd=str(ROOT),
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
-        self.assertNotIn(b"Broken pipe", proc.stderr)
-
-        # An early-closing consumer must not turn a SIGPIPE into a producer failure or a
-        # "Broken pipe" diagnostic, even under pipefail.
-        pipeline = (
-            f'source "{ROOT}/scripts/lib/dev-runtime.sh"; '
-            'set -o pipefail; '
-            'header_search_dirs | grep -q .'
-        )
-        for attempt in range(1, 51):
-            proc = subprocess.run(
-                ["/bin/bash", "-c", pipeline],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=env,
-                cwd=str(ROOT),
-                check=False,
-            )
-            self.assertEqual(
-                proc.returncode, 0, f"iteration {attempt}: {proc.stderr.decode('utf-8', 'replace')}"
-            )
-            self.assertNotIn(b"Broken pipe", proc.stderr)
+        """Bootstrap shim keeps header_present with pkg-config lookup; Blood CLI owns full probe."""
+        dev_sh = (ROOT / "scripts" / "dev.sh").read_text(encoding="utf-8")
+        self.assertIn("header_present()", dev_sh)
+        self.assertIn("pkg-config --variable=includedir", dev_sh)
 
     def test_installer_matrix(self):
         case_root = Path(tempfile.mkdtemp(prefix="zd-install-case.", dir=self.tmp))

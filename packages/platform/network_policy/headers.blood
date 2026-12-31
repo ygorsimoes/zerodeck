@@ -1,0 +1,200 @@
+/// Proxy header classification, stripping, and `x-decky-header-*` translation rules.
+namespace network_policy
+
+// ---------------------------------------------------------------------------
+// Header classification, stripping, and `x-decky-header-*` translation
+// ---------------------------------------------------------------------------
+
+/// RFC 9110 §7.6.1 hop-by-hop headers (always stripped on proxy boundaries).
+pub fn is_hop_by_hop_header(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "connection")
+        || std.text.eq_ignore_ascii_case(name, "keep-alive")
+        || std.text.eq_ignore_ascii_case(name, "proxy-authenticate")
+        || std.text.eq_ignore_ascii_case(name, "proxy-authorization")
+        || std.text.eq_ignore_ascii_case(name, "te")
+        || std.text.eq_ignore_ascii_case(name, "trailers")
+        || std.text.eq_ignore_ascii_case(name, "transfer-encoding")
+        || std.text.eq_ignore_ascii_case(name, "upgrade")
+}
+
+/// Headers that must never be injected via `x-decky-header-*` translation.
+priv fn is_blocked_translated_header(name: str) -> bool {
+    is_hop_by_hop_header(name)
+        || std.text.eq_ignore_ascii_case(name, "host")
+        || std.text.eq_ignore_ascii_case(name, "x-decky-auth")
+        || std.text.eq_ignore_ascii_case(name, "content-length")
+        || std.text.eq_ignore_ascii_case(name, "accept-encoding")
+}
+
+/// Raw-only headers stripped from incoming `/fetch` requests (still allowed via `x-decky-header-*`
+/// for `cookie`).
+priv fn is_raw_only_stripped_header(lower: str) -> bool {
+    lower == EXCLUDED_HEADERS_KEY || lower == "cookie"
+}
+
+/// Headers stripped on cross-origin redirects.
+priv fn is_cross_origin_sensitive_header(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "authorization")
+        || std.text.eq_ignore_ascii_case(name, "cookie")
+        || std.text.eq_ignore_ascii_case(name, "cookie2")
+        || std.text.eq_ignore_ascii_case(name, "host")
+        || std.text.eq_ignore_ascii_case(name, "proxy-authorization")
+        || std.text.eq_ignore_ascii_case(name, "www-authenticate")
+}
+
+/// Representation/body framing headers stripped when a redirect converts to `GET` without a body.
+pub fn is_body_header(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "content-length")
+        || std.text.eq_ignore_ascii_case(name, "content-type")
+        || std.text.eq_ignore_ascii_case(name, "transfer-encoding")
+}
+
+priv fn contains_str(list: Vec<str>, target: str) -> bool {
+    for item in list {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_csv_tokens(raw: str, mut out: Vec<str>) {
+    let n = raw.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || raw.byte(i) == 44u8 {
+            let tok = std.text.ascii_lower_str(trim_ascii(raw[start..i]))
+            if !tok.is_empty() && !contains_str(out, tok) {
+                out.push(tok)
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+/// Extracts lowercased header names nominated by `Connection` headers.
+priv fn connection_tokens(headers: Vec<HeaderPair>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, "connection") {
+            push_csv_tokens(h.value, mut out)
+        }
+    }
+    out
+}
+
+/// Strips sensitive headers (`Authorization`, `Cookie`, `Cookie2`, `Host`, `Proxy-Authorization`,
+/// `WWW-Authenticate`) from `headers`.
+priv fn strip_sensitive_headers(headers: Vec<HeaderPair>) -> Vec<HeaderPair> {
+    let out = Vec.new<HeaderPair>()
+    for h in headers {
+        if !is_cross_origin_sensitive_header(h.name) {
+            out.push(h.clone())
+        }
+    }
+    out
+}
+
+/// Strips body framing headers (`Content-Length`, `Content-Type`, `Transfer-Encoding`).
+priv fn strip_body_headers(headers: Vec<HeaderPair>) -> Vec<HeaderPair> {
+    let out = Vec.new<HeaderPair>()
+    for h in headers {
+        if !is_body_header(h.name) {
+            out.push(h.clone())
+        }
+    }
+    out
+}
+
+/// Builds upstream request headers for `/fetch`.
+///
+/// - Strips hop-by-hop headers, `Connection`-nominated tokens, `host`, `x-decky-auth`,
+///   `content-length`, `accept-encoding`, `x-decky-fetch-excluded-headers`, raw `cookie`, and any
+///   names listed in `x-decky-fetch-excluded-headers`.
+/// - Translates `x-decky-header-<name>` to `<name>` unless `<name>` is hop-by-hop or blocked.
+/// - Translated headers override any raw header of the same name.
+pub fn build_upstream_headers(incoming: Vec<HeaderPair>) -> Vec<HeaderPair> {
+    let excluded = connection_tokens(incoming)
+    for h in incoming {
+        if std.text.eq_ignore_ascii_case(h.name, EXCLUDED_HEADERS_KEY) {
+            push_csv_tokens(h.value, mut excluded)
+        }
+    }
+
+    let kept = Vec.new<HeaderPair>()
+    let translated = Vec.new<HeaderPair>()
+    let translated_names = Vec.new<str>()
+
+    for h in incoming {
+        let lower = std.text.ascii_lower_str(h.name)
+        if lower.starts_with(DECKY_HEADER_PREFIX) {
+            let target = lower[DECKY_HEADER_PREFIX.len()..lower.len()]
+            if !target.is_empty() && !is_blocked_translated_header(target) {
+                translated.push(HeaderPair {
+                    name: target.clone(),
+                    value: h.value.clone(),
+                })
+                if !contains_str(translated_names, target) {
+                    translated_names.push(target.clone())
+                }
+            }
+            continue
+        }
+        if is_blocked_translated_header(lower)
+            || is_raw_only_stripped_header(lower)
+            || contains_str(excluded, lower)
+        {
+            continue
+        }
+        kept.push(HeaderPair {
+            name: lower,
+            value: h.value.clone(),
+        })
+    }
+
+    let out = Vec.new<HeaderPair>()
+    for h in kept {
+        if !contains_str(translated_names, h.name) {
+            out.push(h.clone())
+        }
+    }
+    for h in translated {
+        out.push(h.clone())
+    }
+    out
+}
+
+/// Filters upstream response headers before streaming back to the client.
+///
+/// Strips hop-by-hop headers, `Connection`-nominated tokens, and `access-control-*` headers
+/// (so the gateway's own CORS policy remains authoritative).
+pub fn filter_response_headers(upstream: Vec<HeaderPair>) -> Vec<HeaderPair> {
+    let conn_tokens = connection_tokens(upstream)
+    let out = Vec.new<HeaderPair>()
+    for h in upstream {
+        let lower = std.text.ascii_lower_str(h.name)
+        if is_hop_by_hop_header(lower)
+            || contains_str(conn_tokens, lower)
+            || lower.starts_with("access-control-")
+        {
+            continue
+        }
+        out.push(HeaderPair {
+            name: lower,
+            value: h.value.clone(),
+        })
+    }
+    out
+}
+
+/// Looks up the first value of header `name` (ASCII case-insensitive).
+pub fn find_header(headers: Vec<HeaderPair>, name: str) -> Option<str> {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}

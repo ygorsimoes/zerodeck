@@ -1,0 +1,428 @@
+/// Native fuzz-gate runner (`zerodeck-policy fuzz-gate`).
+///
+/// Ports `tools/fuzz-check.py`: runs a Blood fuzz/seed command, streams its output unchanged and
+/// fails closed on non-zero exit, missing summary, `executed=0`, `failed>0` or `refused>0`.
+namespace policy
+
+/// Counters parsed from the last Blood test summary line.
+@derive(Eq)
+pub struct FuzzSummary {
+    pub listed: u64,
+    pub picked: u64,
+    pub executed: u64,
+    pub passed: u64,
+    pub failed: u64,
+    pub skipped: u64,
+    pub refused: u64,
+}
+
+/// Parsed fuzz-gate CLI options and the command to execute.
+priv struct FuzzOptions {
+    pub label: str,
+    pub stdin_mode: bool,
+    pub stdin_rc: i32,
+    pub cmd: Vec<str>,
+}
+
+/// Evaluation result: pass/fail plus the single status line.
+@derive(Eq)
+pub struct FuzzEval {
+    pub ok: bool,
+    pub line: str,
+}
+
+priv fn skip_ws(s: str, at_in: u64) -> (u64, bool) {
+    let at: u64 = at_in
+    let saw: bool = false
+    while at < s.len() && gg_is_ws_byte(s.byte(at)) {
+        saw = true
+        at = at + 1u64
+    }
+    (at, saw)
+}
+
+priv fn parse_counter(s: str, at_in: u64, name: str) -> Option<(u64, u64)> {
+    let at: u64 = at_in
+    if !gg_lit_at(s.clone(), at, "${name}=".clone()) {
+        return .None
+    }
+    at = at + name.len() + 1u64
+    if at >= s.len() {
+        return .None
+    }
+    let first: u8 = s.byte(at)
+    if first < 48u8 || first > 57u8 {
+        return .None
+    }
+    let value: u64 = 0u64
+    while at < s.len() {
+        let b: u8 = s.byte(at)
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        let digit: u64 = (b - 48u8).to_u64()
+        if value > (std.u64.MAX - digit) / 10u64 {
+            return .None
+        }
+        value = value * 10u64 + digit
+        at = at + 1u64
+    }
+    .Some((value, at))
+}
+
+priv fn try_summary_line(raw: str) -> Option<FuzzSummary> {
+    let s: str = std.text.trim(strip_ansi(raw.clone()))
+    let at: u64 = 0u64
+    if s.starts_with("ok") && s.len() > 2u64 && gg_is_ws_byte(s.byte(2u64)) {
+        let (next_at, _) = skip_ws(s.clone(), 2u64)
+        at = next_at
+    } else if s.starts_with("fail") && s.len() > 4u64 && gg_is_ws_byte(s.byte(4u64)) {
+        let (next_at, _) = skip_ws(s.clone(), 4u64)
+        at = next_at
+    }
+    let mut_at: u64 = at
+    let listed_pair = parse_counter(s.clone(), mut_at, "listed")?
+    mut_at = listed_pair.1
+    let (next_ws, saw_ws) = skip_ws(s.clone(), mut_at)
+    if !saw_ws { return .None }
+    mut_at = next_ws
+    let picked_pair = parse_counter(s.clone(), mut_at, "picked")?
+    mut_at = picked_pair.1
+    let (next_ws2, saw_ws2) = skip_ws(s.clone(), mut_at)
+    if !saw_ws2 { return .None }
+    mut_at = next_ws2
+    let executed_pair = parse_counter(s.clone(), mut_at, "executed")?
+    mut_at = executed_pair.1
+    let (next_ws3, saw_ws3) = skip_ws(s.clone(), mut_at)
+    if !saw_ws3 { return .None }
+    mut_at = next_ws3
+    let passed_pair = parse_counter(s.clone(), mut_at, "passed")?
+    mut_at = passed_pair.1
+    let (next_ws4, saw_ws4) = skip_ws(s.clone(), mut_at)
+    if !saw_ws4 { return .None }
+    mut_at = next_ws4
+    let failed_pair = parse_counter(s.clone(), mut_at, "failed")?
+    mut_at = failed_pair.1
+    let (next_ws5, saw_ws5) = skip_ws(s.clone(), mut_at)
+    if !saw_ws5 { return .None }
+    mut_at = next_ws5
+    let skipped_pair = parse_counter(s.clone(), mut_at, "skipped")?
+    mut_at = skipped_pair.1
+    let (next_ws6, saw_ws6) = skip_ws(s.clone(), mut_at)
+    if !saw_ws6 { return .None }
+    mut_at = next_ws6
+    let refused_pair = parse_counter(s.clone(), mut_at, "refused")?
+    mut_at = refused_pair.1
+    if mut_at < s.len() && gg_is_word(s.byte(mut_at)) {
+        return .None
+    }
+    .Some(FuzzSummary {
+        listed: listed_pair.0,
+        picked: picked_pair.0,
+        executed: executed_pair.0,
+        passed: passed_pair.0,
+        failed: failed_pair.0,
+        skipped: skipped_pair.0,
+        refused: refused_pair.0,
+    })
+}
+
+/// Returns counters from the last Blood test summary line in `text`, or `None`.
+priv fn parse_fuzz_summary(text: str) -> Option<FuzzSummary> {
+    let last: Option<FuzzSummary> = .None
+    for raw in split_output_lines(text) {
+        match try_summary_line(raw) {
+            .Some(s) => last = .Some(s),
+            .None => {}
+        }
+    }
+    last
+}
+
+/// Returns test names skipped as seed-only under `--fuzz`.
+priv fn find_seed_only_skips(text: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for raw in split_output_lines(text) {
+        let clean: str = std.text.trim(strip_ansi(raw.clone()))
+        if !clean.starts_with("skipped") {
+            continue
+        }
+        if clean.len() <= 7u64 || !gg_is_ws_byte(clean.byte(7u64)) {
+            continue
+        }
+        let (name_start, _) = skip_ws(clean.clone(), 7u64)
+        let suffix: str = "seed only; use --seeds"
+        let pos: u64 = name_start
+        while pos < clean.len() {
+            if clean.byte(pos) == 58u8 && pos > name_start {
+                let after_colon: u64 = pos + 1u64
+                let (after_ws, saw_ws) = skip_ws(clean, after_colon)
+                if saw_ws && gg_lit_at(clean, after_ws, suffix) {
+                    let end: u64 = after_ws + suffix.len()
+                    if end == clean.len() || !gg_is_word(clean.byte(end)) {
+                        names.push(clean[name_start..pos].clone())
+                        break
+                    }
+                }
+            }
+            pos = pos + 1u64
+        }
+    }
+    names
+}
+
+/// Formats summary counters as a stable `key=value` line.
+priv fn format_fuzz_counters(s: FuzzSummary) -> str {
+    "listed=${s.listed} picked=${s.picked} executed=${s.executed} passed=${s.passed} failed=${s.failed} skipped=${s.skipped} refused=${s.refused}"
+}
+
+/// Evaluates a Blood fuzz/seed run and returns whether it passed plus the status line.
+priv fn evaluate_fuzz_output(text: str, rc: i32, label: str) -> FuzzEval {
+    let prefix: str = if label.len() > 0u64 {
+        "fuzz-check [${label}]: ".clone()
+    } else {
+        "fuzz-check: "
+    }
+    let summary: Option<FuzzSummary> = parse_fuzz_summary(text.clone())
+    let seed_only: Vec<str> = find_seed_only_skips(text)
+    let reasons: Vec<str> = []
+    if rc != 0i32 {
+        reasons.push("exit=${rc}".clone())
+    }
+    let counters: str = "no-summary"
+    match summary {
+        .Some(s) => {
+            counters = format_fuzz_counters(s)
+            if s.executed == 0u64 {
+                reasons.push("executed=0")
+            }
+            if s.failed > 0u64 {
+                reasons.push("failed=${s.failed}".clone())
+            }
+            if s.refused > 0u64 {
+                reasons.push("refused=${s.refused}".clone())
+            }
+        }
+        .None => reasons.push("missing summary line"),
+    }
+    if seed_only.len() > 0u64 && reasons.len() > 0u64 {
+        reasons.push("${seed_only.len()} seed-only skipped (use --seeds START:COUNT)".clone())
+    }
+    if reasons.len() > 0u64 {
+        let line: str = "${prefix}FAIL (${std.text.join(reasons, "; ")}) ${counters}"
+        return FuzzEval { ok: false, line }
+    }
+    FuzzEval { ok: true, line: "${prefix}ok ${counters}" }
+}
+
+/// Parses fuzz-gate CLI arguments (the `--` separator is consumed).
+priv fn parse_fuzz_args(argv: [str]) -> Result<FuzzOptions, str> {
+    let label: str = ""
+    let stdin_mode: bool = false
+    let stdin_rc: i32 = 0i32
+    let cmd: Vec<str> = []
+    let idx: u64 = 0u64
+    while idx < argv.len() {
+        let arg: str = argv[idx].clone()
+        if arg == "--" {
+            let j: u64 = idx + 1u64
+            while j < argv.len() {
+                cmd.push(argv[j].clone())
+                j = j + 1u64
+            }
+            break
+        }
+        if arg == "--label" {
+            if idx + 1u64 >= argv.len() {
+                return .Err("--label requires a value")
+            }
+            label = argv[idx + 1u64].clone()
+            idx = idx + 2u64
+            continue
+        }
+        if arg.starts_with("--label=") {
+            label = arg[8..arg.len()].clone()
+            idx = idx + 1u64
+            continue
+        }
+        if arg == "--stdin" {
+            stdin_mode = true
+            idx = idx + 1u64
+            continue
+        }
+        if arg == "--rc" {
+            if idx + 1u64 >= argv.len() {
+                return .Err("--rc requires an integer value")
+            }
+            match gg_parse_int_arg(argv[idx + 1u64].clone(), "--rc") {
+                .Ok(v) => {
+                    stdin_rc = v
+                    idx = idx + 2u64
+                    continue
+                }
+                .Err(e) => return .Err(e),
+            }
+        }
+        if arg.starts_with("--rc=") {
+            let raw: str = arg[5..arg.len()].clone()
+            match gg_parse_int_arg(raw, "--rc") {
+                .Ok(v) => {
+                    stdin_rc = v
+                    idx = idx + 1u64
+                    continue
+                }
+                .Err(e) => return .Err(e),
+            }
+        }
+        if arg.starts_with("-") {
+            return .Err("unrecognized arguments: ${arg}".clone())
+        }
+        // First positional starts the command; keep the rest verbatim.
+        let j: u64 = idx
+        while j < argv.len() {
+            cmd.push(argv[j].clone())
+            j = j + 1u64
+        }
+        break
+    }
+    .Ok(FuzzOptions { label, stdin_mode, stdin_rc, cmd })
+}
+
+priv fn fg_run_options(
+    opts: FuzzOptions,
+    stdin_text: str,
+    stream_to_stdio: bool,
+) -> GateRun needs { std.sys.Process, std.sys.Stdio } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let err: std.bytes.Bytes = std.bytes.Bytes.new()
+    if opts.stdin_mode {
+        let eval: FuzzEval = evaluate_fuzz_output(stdin_text, opts.stdin_rc, opts.label)
+        if eval.ok {
+            push_line(mut out, eval.line)
+            return finish_run(0u8, out, err)
+        }
+        push_line(mut err, eval.line)
+        return finish_run(1u8, out, err)
+    }
+    if opts.cmd.len() == 0u64 {
+        push_line(mut err, "fuzz-check: missing command after `--` (or pass --stdin)")
+        return finish_run(2u8, out, err)
+    }
+    let cmd = std.sys.command(opts.cmd[0u64].clone())
+    let i: u64 = 1u64
+    while i < opts.cmd.len() {
+        std.sys.arg(mut cmd, opts.cmd[i].clone())
+        i = i + 1u64
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.MergeStdout,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let spawn_res: Result<std.sys.IoChild, std.sys.IoError> = try {
+        .Ok(std.sys.spawn_io(cmd, spawn_opts)?)
+    } catch {
+        e => .Err(e),
+    }
+    let child: std.sys.IoChild = match spawn_res {
+        .Ok(c) => c,
+        .Err(e) => {
+            push_line(mut err, "fuzz-check [${opts.label}]: FAIL (cannot execute command: ${e.kind.message()})")
+            return finish_run(127u8, out, err)
+        }
+    }
+    let captured = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        scratch.clear()
+        let got_res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.IoChild.read_stdout_some(mut child, mut scratch)?)
+        } catch {
+            e => .Err(e),
+        }
+        match got_res {
+            .Ok(got) => {
+                if got == 0u64 {
+                    break
+                }
+                captured.push_bytes(scratch.view_of())
+                if stream_to_stdio {
+                    match (try std.sys.Stdio.write_out(scratch.view_of())) {
+                        .Ok(_) => {}
+                        .Err(e) => {
+                            std.sys.IoChild.abort(move child)
+                            push_line(mut err, "fuzz-check [${opts.label}]: FAIL (cannot write command output: ${e.kind.message()})")
+                            return finish_run(1u8, out, err)
+                        }
+                    }
+                }
+            }
+            .Err(e) => {
+                std.sys.IoChild.abort(move child)
+                push_line(mut err, "fuzz-check [${opts.label}]: FAIL (cannot read command output: ${e.kind.message()})")
+                return finish_run(1u8, out, err)
+            }
+        }
+    }
+    let close_res: Result<std.sys.Output, std.sys.IoError> = try {
+        .Ok(std.sys.IoChild.close(move child)?)
+    } catch {
+        e => .Err(e),
+    }
+    let output: std.sys.Output = match close_res {
+        .Ok(o) => o,
+        .Err(e) => {
+            push_line(mut err, "fuzz-check [${opts.label}]: FAIL (cannot wait for command: ${e.kind.message()})")
+            return finish_run(1u8, out, err)
+        }
+    }
+    let text: str = captured.into_str_lossy()
+    if !stream_to_stdio {
+        out.push_str(text.clone())
+    }
+    let rc: i32 = gg_exit_to_i32(output.status)
+    let eval: FuzzEval = evaluate_fuzz_output(text, rc, opts.label)
+    if eval.ok {
+        push_line(mut out, eval.line)
+        return finish_run(0u8, out, err)
+    }
+    push_line(mut err, eval.line)
+    finish_run(1u8, out, err)
+}
+
+/// Runs the fuzz-gate with parsed options, using `stdin_text` only in `--stdin` mode.
+priv fn run_fuzz_gate_options(opts: FuzzOptions, stdin_text: str) -> GateRun needs { std.sys.Process, std.sys.Stdio } {
+    fg_run_options(opts, stdin_text, false)
+}
+
+/// Parses CLI args and runs the fuzz-gate using an explicit stdin payload.
+priv fn execute_fuzz_gate_with_input(args: [str], stdin_text: str) -> GateRun needs { std.sys.Process, std.sys.Stdio } {
+    let opts: FuzzOptions = match parse_fuzz_args(args) {
+        .Ok(v) => v,
+        .Err(message) => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            let err: std.bytes.Bytes = std.bytes.Bytes.new()
+            push_line(mut err, "fuzz-check: ${message}")
+            return finish_run(2u8, out, err)
+        }
+    }
+    fg_run_options(opts, stdin_text, false)
+}
+
+/// Parses CLI args and runs the fuzz-gate, reading stdin only in `--stdin` mode and streaming
+/// child output immediately to stdout.
+priv fn execute_fuzz_gate(args: [str]) -> GateRun needs { std.sys.Process, std.sys.Stdio } {
+    let opts: FuzzOptions = match parse_fuzz_args(args) {
+        .Ok(v) => v,
+        .Err(message) => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            let err: std.bytes.Bytes = std.bytes.Bytes.new()
+            push_line(mut err, "fuzz-check: ${message}")
+            return finish_run(2u8, out, err)
+        }
+    }
+    let stdin_text: str = if opts.stdin_mode { gg_read_stdin_all() } else { "" }
+    fg_run_options(opts, stdin_text, true)
+}

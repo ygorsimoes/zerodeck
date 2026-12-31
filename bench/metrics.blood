@@ -169,45 +169,11 @@ pub fn quantile_nearest_rank(sorted: Vec<u64>, q_num: u64, q_den: u64) -> Option
     .Some(sorted[idx])
 }
 
-/// Returns a sorted ascending copy of `values` using bottom-up merge sort.
+/// Returns a sorted ascending copy of `values` using the standard slice sort.
 pub fn sort_u64(values: Vec<u64>) -> Vec<u64> {
-    let n: u64 = values.len()
-    if n <= 1u64 {
-        return values.clone()
-    }
-    let src: Vec<u64> = values.clone()
-    let width: u64 = 1u64
-    while width < n {
-        let dst: Vec<u64> = Vec.new<u64>()
-        let left: u64 = 0u64
-        while left < n {
-            let mid: u64 = if left + width < n { left + width } else { n }
-            let right: u64 = if mid + width < n { mid + width } else { n }
-            let i: u64 = left
-            let j: u64 = mid
-            while i < mid && j < right {
-                if src[i] <= src[j] {
-                    dst.push(src[i])
-                    i = i + 1u64
-                } else {
-                    dst.push(src[j])
-                    j = j + 1u64
-                }
-            }
-            while i < mid {
-                dst.push(src[i])
-                i = i + 1u64
-            }
-            while j < right {
-                dst.push(src[j])
-                j = j + 1u64
-            }
-            left = right
-        }
-        src = dst
-        width = width * 2u64
-    }
-    src
+    let sorted: Vec<u64> = values.clone()
+    std.slice.sort_u64(mut sorted.view_of_mut())
+    sorted
 }
 
 /// Sorts `samples` and computes nearest-rank `p50`, `p95`, `p99`, `min`, `max`, and `n`.

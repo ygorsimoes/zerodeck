@@ -1,0 +1,100 @@
+/// Pure contract tests for `bench/runtime_smoke.blood` argument parsing, URL validation,
+/// `/readyz` checks, WebSocket frame handling and result messages (EXT-17).
+namespace bench
+
+test "parse_smoke_args accepts ok, fail and default mode and rejects bad usage" {
+    match parse_smoke_args(["http://127.0.0.1:1337", "ci-123"]) {
+        .Ok(args) => {
+            assert args.base_url == "http://127.0.0.1:1337"
+            assert args.port == 1337u16
+            assert args.expected_build == "ci-123"
+            assert args.mode == .Ok
+        }
+        .Err(_) => assert false,
+    }
+    match parse_smoke_args(["http://localhost:8080/", "dev", "fail"]) {
+        .Ok(args) => {
+            assert args.base_url == "http://localhost:8080"
+            assert args.port == 8080u16
+            assert args.mode == .Fail
+        }
+        .Err(_) => assert false,
+    }
+    match parse_smoke_args(["http://127.0.0.1", "dev", "ok"]) {
+        .Ok(args) => assert args.port == 80u16,
+        .Err(_) => assert false,
+    }
+    assert parse_smoke_args([]) is .Err { .. }
+    assert parse_smoke_args(["http://127.0.0.1:1337"]) is .Err { .. }
+    assert parse_smoke_args(["http://127.0.0.1:1337", "dev", "bogus"]) is .Err { .. }
+    assert parse_smoke_args(["http://127.0.0.1:1337", "dev", "ok", "extra"]) is .Err { .. }
+    assert parse_smoke_args(["https://127.0.0.1:1337", "dev"]) is .Err { .. }
+    assert parse_smoke_args(["http://example.com:1337", "dev"]) is .Err { .. }
+    assert parse_smoke_args(["http://127.0.0.1:1337/sub", "dev"]) is .Err { .. }
+    assert parse_smoke_args(["http://127.0.0.1:0", "dev"]) is .Err { .. }
+    assert parse_smoke_args(["http://127.0.0.1:70000", "dev"]) is .Err { .. }
+}
+
+test "parse_args dispatches runtime-smoke and maps invalid usage to exit 2" {
+    assert parse_args(["runtime-smoke", "http://127.0.0.1:1337", "b1", "ok"]) is .Ok(.RuntimeSmoke(_))
+    match parse_args(["runtime-smoke", "http://127.0.0.1:1337"]) {
+        .Err(err) => assert BenchError.exit_code(err) == 2u8,
+        .Ok(_) => assert false,
+    }
+    match parse_args(["runtime-smoke", "http://127.0.0.1:1337", "b1", "bad"]) {
+        .Err(err) => {
+            assert BenchError.exit_code(err) == 2u8
+            assert err.message.contains("mode must be ok or fail")
+        }
+        .Ok(_) => assert false,
+    }
+}
+
+test "check_smoke_readyz checks exact build_id and python_host_ready" {
+    assert check_smoke_readyz("{\"build_id\":\"abc\",\"python_host_ready\":true}", "abc") is .Ok { .. }
+    match check_smoke_readyz("{\"build_id\":\"other\",\"python_host_ready\":true}", "abc") {
+        .Err(msg) => assert msg == "/readyz reports build 'other', expected 'abc'",
+        .Ok(_) => assert false,
+    }
+    match check_smoke_readyz("{\"build_id\":\"abc\",\"python_host_ready\":false}", "abc") {
+        .Err(msg) => assert msg == "the packaged Python host is not importable",
+        .Ok(_) => assert false,
+    }
+    assert check_smoke_readyz("not-json", "abc") is .Err { .. }
+}
+
+test "parse_smoke_ws_frame handles reply, discard, error and unrelated frames" {
+    assert parse_smoke_ws_frame("{\"type\":5,\"event\":\"x\"}") is .Ok(.None)
+    assert parse_smoke_ws_frame("{\"type\":1,\"id\":2,\"result\":{\"value\":\"hello\"}}") is .Ok(.None)
+    match parse_smoke_ws_frame("{\"type\":1,\"id\":1,\"result\":{\"value\":\"hello\"}}") {
+        .Ok(.Some(.Reply { value_json })) => assert value_json.contains("\"hello\""),
+        _ => assert false,
+    }
+    match parse_smoke_ws_frame("{\"type\":2,\"id\":1}") {
+        .Err(msg) => assert msg == "the daemon discarded the call",
+        _ => assert false,
+    }
+    match parse_smoke_ws_frame("{\"type\":-1,\"id\":1,\"error\":{\"name\":\"RuntimeError\",\"error\":\"intentional failure\"}}") {
+        .Ok(.Some(.Error { name, error })) => {
+            assert name == "RuntimeError"
+            assert error == "intentional failure"
+        }
+        _ => assert false,
+    }
+}
+
+test "evaluate_smoke_result enforces ok and fail fixture contracts" {
+    match evaluate_smoke_result(.Ok, .Reply { value_json: "{\"value\":\"hello\"}" }) {
+        .Ok(msg) => assert msg == "runtime smoke passed: packaged daemon served the frontend and called the Python worker over WebSocket",
+        .Err(_) => assert false,
+    }
+    assert evaluate_smoke_result(.Ok, .Reply { value_json: "{\"value\":\"wrong\"}" }) is .Err { .. }
+    assert evaluate_smoke_result(.Ok, .Error { name: "E", error: "boom" }) is .Err { .. }
+
+    match evaluate_smoke_result(.Fail, .Error { name: "RuntimeError", error: "intentional failure in fixture" }) {
+        .Ok(msg) => assert msg.contains("runtime smoke rejected the failing fixture with its intentional error (RuntimeError: intentional failure in fixture)"),
+        .Err(_) => assert false,
+    }
+    assert evaluate_smoke_result(.Fail, .Error { name: "E", error: "other failure" }) is .Err { .. }
+    assert evaluate_smoke_result(.Fail, .Reply { value_json: "{\"value\":\"hello\"}" }) is .Err { .. }
+}

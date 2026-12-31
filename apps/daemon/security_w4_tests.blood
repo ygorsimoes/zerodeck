@@ -65,7 +65,7 @@ test "W4-P0-02 probe_python_host_with_timeout must refuse group/other-writable p
         let res = probe_python_host_with_timeout(py_bin, host_dir, 5000u64)
         let ran = (try std.sys.Fs.exists(marker.clone())) is .Ok(true)
         if ran {
-            let evidence = try { std.sys.Fs.read_text(marker.clone())? } catch { _ => "<unreadable>".clone() }
+            let evidence = try { std.sys.Fs.read_text(marker.clone())? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "<unreadable>" }
             std.test.fail_msg("W4-P0-02 REPRODUCED: probe executed untrusted uid=65534 mode=0777 module as root (${evidence}, probe=${res.describe()})")
         }
         assert res is .ImportFailed { exit_code: 126i32, .. }
@@ -117,7 +117,7 @@ test "W4-P0-02 probe_python_host_with_timeout accepts root-owned 0755 tree and d
         assert classify_python_host_dir(owner_host.clone()) == .OwnerOnly { uid: 1001u32, gid: 1001u32 }
         let owner_res = probe_python_host_with_timeout(py_bin, owner_host.clone(), 5000u64)
         assert owner_res is .Ready
-        let evidence = try { std.sys.Fs.read_text(marker)? } catch { _ => "".clone() }
+        let evidence = std.sys.Fs.read_text(marker) ?? ""
         assert evidence == "euid=1001 egid=1001 cwd=/"
 
         // Owner-only uid 1001 with group-writable 0775 is refused.
@@ -131,7 +131,7 @@ test "W4-P0-02 probe_python_host_with_timeout accepts root-owned 0755 tree and d
         std.sys.Fs.symlink("${owner_pkg}/__init__.py", link_path.clone())?
         let sym_res = probe_python_host_with_timeout(py_bin, owner_host.clone(), 5000u64)
         assert sym_res is .ImportFailed { exit_code: 126i32, .. }
-        let _ = try { std.sys.Fs.remove_os(std.path.OsPath.from_str(link_path))?; true } catch { _ => false }
+        let _ = try { std.sys.Fs.remove_os(std.path.OsPath.from_str(link_path))?; true } catch { std.sys.IoError { .. } => false }
 
         // Inconsistent owner uid inside the tree is refused.
         let other_file = "${owner_pkg}/other.py"
@@ -151,7 +151,7 @@ test "W4-P0-02 root plugin is refused when python_host_dir is owner-only uid 100
     if !is_root {
         return
     }
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestNativeHosts } {
         let trusted_td = std.r#test.TempDir.new_in("/opt", "zc-w4-root-plugin-1001")?
         defer std.r#test.TempDir.close_quiet(move trusted_td)
         let root = trusted_td.path()
@@ -203,7 +203,7 @@ test "W4-P0-02 spawn_plugin_worker must not execute user-site usercustomize from
     if !is_root {
         return
     }
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestNativeHosts } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w4-p002-usersite")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -271,13 +271,13 @@ test "W4-P0-02 spawn_plugin_worker must not execute user-site usercustomize from
             .Ok(w) => {
                 let _ = w.stop()
                 if ran {
-                    let evidence = try { std.sys.Fs.read_text(marker.clone())? } catch { _ => "<unreadable>".clone() }
+                    let evidence = try { std.sys.Fs.read_text(marker.clone())? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "<unreadable>" }
                     std.test.fail_msg("W4-P0-02 REPRODUCED: root plugin worker executed user-owned usercustomize.py from HOME (${evidence})")
                 }
             }
             .Err(err) => {
                 if ran {
-                    let evidence = try { std.sys.Fs.read_text(marker.clone())? } catch { _ => "<unreadable>".clone() }
+                    let evidence = try { std.sys.Fs.read_text(marker.clone())? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "<unreadable>" }
                     std.test.fail_msg("W4-P0-02 REPRODUCED (even though spawn returned Err): ${evidence}; spawn_err=${err}")
                 }
                 std.test.fail_msg("W4-P0-02 SETUP/PRECONDITION: spawn_plugin_worker returned Err before user-site check: ${err}")

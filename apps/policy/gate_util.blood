@@ -1,0 +1,143 @@
+/// Shared helpers for the native CI/test/fuzz gates (`zerodeck-policy`).
+namespace policy
+
+/// Captured standard output, standard error and exit status of one policy gate invocation.
+pub struct GateRun {
+    pub exit_code: u8,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+/// Removes ANSI CSI color sequences (`ESC [ digits/; * letter`) from `s`.
+priv fn strip_ansi(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = s.len
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == 27u8 && i + 2u64 < n && s.byte(i + 1u64) == 91u8 {
+            let j: u64 = i + 2u64
+            while j < n {
+                let c: u8 = s.byte(j)
+                if (c >= 48u8 && c <= 57u8) || c == 59u8 {
+                    j = j + 1u64
+                } else {
+                    break
+                }
+            }
+            if j < n {
+                let c: u8 = s.byte(j)
+                if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) {
+                    i = j + 1u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Splits `text` into lines without their trailing `\n` (no trailing empty line for a final `\n`).
+priv fn split_output_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let n: u64 = text.len
+    if n == 0u64 {
+        return lines
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if text.byte(i) == 10u8 {
+            lines.push(text[start..i].clone())
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start < n {
+        lines.push(text[start..n].clone())
+    }
+    lines
+}
+
+/// Joins `lines` with a trailing newline after each line.
+priv fn join_lines(lines: [str]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for line in lines {
+        out.push_str(line.clone())
+        out.push_str("\n")
+    }
+    out.into_str_lossy()
+}
+
+/// Builds a `GateRun` from already collected stdout/stderr buffers.
+priv fn finish_run(exit_code: u8, out: std.bytes.Bytes, err: std.bytes.Bytes) -> GateRun {
+    GateRun {
+        exit_code,
+        stdout: std.text.from_utf8_lossy(out.view_of()),
+        stderr: std.text.from_utf8_lossy(err.view_of()),
+    }
+}
+
+/// Appends one newline-terminated line to a byte buffer.
+priv fn push_line(mut out: std.bytes.Bytes, line: str) {
+    out.push_str(line)
+    out.push_str("\n")
+}
+
+/// True for ASCII word bytes (`[A-Za-z0-9_]`).
+priv fn gg_is_word(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+/// True for ASCII whitespace bytes.
+priv fn gg_is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8
+}
+
+/// True when `lit` occurs in `s` starting at byte index `at`.
+///
+/// Compares raw bytes so scanning output containing non-ASCII text never slices inside a
+/// multi-byte UTF-8 sequence.
+priv fn gg_lit_at(s: str, at: u64, lit: str) -> bool {
+    if at > s.len || lit.len > s.len - at {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < lit.len {
+        if s.byte(at + i) != lit.byte(i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Parses an integer option value, returning the old CLI diagnostic on failure.
+priv fn gg_parse_int_arg(raw: str, flag: str) -> Result<i32, str> {
+    let trimmed: str = std.text.trim(raw.clone())
+    let parsed: Option<i64> = try std.text.parse_i64(trimmed.clone())
+    match parsed {
+        .Some(v) => .Ok(v.to_i32()),
+        .None => .Err("${flag} requires an integer value".clone()),
+    }
+}
+
+/// Maps a child process exit status to a signed integer like Python `returncode`.
+priv fn gg_exit_to_i32(status: std.sys.Exit) -> i32 {
+    match status {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => -(number.to_i32()),
+        .Unknown => -1i32,
+    }
+}
+
+/// Reads all of stdin (bounded to 64 MiB) as a lossy string.
+priv fn gg_read_stdin_all() -> str needs { std.sys.Stdio } {
+    let data: std.bytes.Bytes = match (try std.sys.Stdio.read_all_bytes(67108864u64)) {
+        .Ok(v) => v,
+        .Err(_) => std.bytes.Bytes.new(),
+    }
+    data.into_str_lossy()
+}

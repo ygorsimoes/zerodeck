@@ -1,10 +1,13 @@
 /// `zerodeck-release` — deterministic release tooling (blocks 13a/13b).
 ///
 /// `Stdio`/`Fs`/`Process`/`Env` serve the CLI, deterministic packaging, archive and signing
-/// checks. `Net` (with `Clock`, `Scheduler` and the service caps mirrored from `gateway_fetch`)
-/// lets the GitHub client use the pinned `gateway_fetch`/`network_policy` transport with
-/// `dns_native` (`getaddrinfo`) and `tls_native` (OpenSSL 3) injected in `main.blood`. `Random` is used only by tests to generate throwaway Ed25519 key pairs
-/// through `trust_crypto`/`std.sys.Random`; no production signing path generates long-lived keys.
+/// checks. `Net` (with `Clock`, `Scheduler` and the service caps mirrored from `gateway_fetch`, as
+/// required by Blood 0.0.28's dependency-cap mirroring check) lets the GitHub client use the
+/// pinned `gateway_fetch`/`network_policy` transport with `dns_native` (`getaddrinfo`) and
+/// `tls_native` (OpenSSL 3) injected in `main.blood`. `Random` is used in production for random
+/// temp directories (`docker_package.blood`, `release_ops.blood`, `changelog.blood`) and v4
+/// UUID generation (`subprocess.blood`), and in tests for throwaway Ed25519 key pairs through
+/// `trust_crypto`/`std.sys.Random`.
 Package {
     name: "release"
     version: "0.1.0"
@@ -16,10 +19,15 @@ Package {
         Dep { name: "contracts", caps: [] }
         Dep { name: "dns_native", caps: [.Net], allow_ffi: true }
         Dep { name: "gateway_fetch", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "git", source: .Blood, caps: [.Env, .Fs] }
         Dep { name: "hash", caps: [] }
         Dep { name: "host", caps: [] }
+        Dep { name: "md", source: .Blood, caps: [] }
         Dep { name: "network_policy", caps: [] }
+        Dep { name: "semver", source: .Blood, caps: [] }
+        Dep { name: "tar", source: .Blood, caps: [] }
         Dep { name: "tls_native", caps: [.Net, .Clock], allow_ffi: true }
+        Dep { name: "toml", source: .Blood, caps: [] }
         Dep { name: "trust_crypto", caps: [], allow_ffi: true }
     ]
 }

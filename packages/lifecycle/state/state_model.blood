@@ -15,13 +15,13 @@
 namespace state
 
 /// Current on-disk `UpdateState` schema.
-pub const UPDATE_STATE_SCHEMA: u32 = 2u32
+priv const UPDATE_STATE_SCHEMA: u32 = 2u32
 /// Data schema understood by this controller.
 pub const CURRENT_DATA_SCHEMA: u32 = 1u32
 /// Schema of a durable preview session.
 pub const PREVIEW_SESSION_SCHEMA: u32 = 1u32
 /// Legacy v1 state schema migrated on read.
-pub const LEGACY_UPDATE_STATE_SCHEMA: u32 = 1u32
+priv const LEGACY_UPDATE_STATE_SCHEMA: u32 = 1u32
 
 const U32_MAX: u64 = 4294967295u64
 
@@ -56,21 +56,9 @@ pub struct GenerationId {
     pub value: str,
 }
 
-fn is_lower_hex_byte(b: u8) -> bool {
-    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
-}
-
 /// True when `value` is a 64-character lowercase hexadecimal SHA-256 digest.
-pub fn valid_generation_id(value: str) -> bool {
-    if value.len() != 64u64 {
-        return false
-    }
-    for i in 0u64..64u64 {
-        if !is_lower_hex_byte(value.byte(i)) {
-            return false
-        }
-    }
-    true
+priv fn valid_generation_id(value: str) -> bool {
+    value.len() == 64u64 && std.enc.is_lower_hex(value)
 }
 
 /// Parses a validated lowercase SHA-256 generation digest, failing closed to `.None`.
@@ -291,7 +279,7 @@ pub fn empty() -> UpdateState {
 }
 
 /// Builds a confirmed generation with unknown selection.
-pub fn confirmed_unknown(generation: GenerationId) -> ConfirmedGeneration {
+priv fn confirmed_unknown(generation: GenerationId) -> ConfirmedGeneration {
     ConfirmedGeneration {
         generation: generation.clone(),
         selection: .Unknown,
@@ -307,7 +295,7 @@ pub fn runtime_pending(
     phase: TransactionPhase,
 ) -> PendingTransaction {
     PendingTransaction {
-        id: id.clone(),
+        id,
         operation: .Runtime { previous: previous.clone(), candidate: candidate.clone() },
         phase,
         was_running: false,
@@ -339,7 +327,7 @@ pub fn PendingTransaction.runtime_previous(pending: PendingTransaction) -> Optio
 }
 
 /// The host candidate of a pending transaction.
-pub fn PendingTransaction.host_candidate(pending: PendingTransaction) -> Option<HostIdentity> {
+priv fn PendingTransaction.host_candidate(pending: PendingTransaction) -> Option<HostIdentity> {
     match pending.operation.clone() {
         .Host { candidate, .. } => .Some(candidate.clone()),
         .HostAndRuntime { candidate_host, .. } => .Some(candidate_host.clone()),
@@ -356,7 +344,7 @@ pub fn UpdateState.quarantine(state: UpdateState, generation: GenerationId) -> U
     next
 }
 
-fn contains_generation(items: Vec<GenerationId>, needle: GenerationId) -> bool {
+priv fn contains_generation(items: Vec<GenerationId>, needle: GenerationId) -> bool {
     for item in items {
         if item == needle {
             return true
@@ -366,7 +354,7 @@ fn contains_generation(items: Vec<GenerationId>, needle: GenerationId) -> bool {
 }
 
 /// Abandons a failed/interrupted trial without changing confirmed/rollback.
-pub fn UpdateState.revert(state: UpdateState) -> UpdateState {
+priv fn UpdateState.revert(state: UpdateState) -> UpdateState {
     let next = state.clone()
     next.pending = .None
     next

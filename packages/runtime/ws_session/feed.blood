@@ -17,7 +17,7 @@ fn Session.validate_header_for_message(s: Session, header: FrameHeader) -> Optio
                 || header.payload_len > s.config.max_message_bytes - current
             {
                 return .Some(.MessageTooBig {
-                    length: sat_add(current, header.payload_len),
+                    length: primitives.sat_add(current, header.payload_len),
                     max: s.config.max_message_bytes,
                 })
             }

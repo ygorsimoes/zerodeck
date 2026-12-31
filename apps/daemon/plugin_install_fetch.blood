@@ -1,0 +1,390 @@
+/// Plugin install job fetch, local copy and archive verification phases.
+namespace daemon
+
+priv fn step_install_job_validate(
+    mut job: PluginInstallJob,
+    mut coord: CallCoordinator,
+) -> Result<InstallJobDriver, (str, str)> needs {
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Process,
+    processes.SpawnHost,
+    storage.SafeFs,
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+} {
+    if coord.safe_mode {
+        return .Err(("SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins"))
+    }
+    let plugins_dir = if coord.plugins_dir.len() > 0u64 {
+        coord.plugins_dir.clone()
+    } else {
+        return .Err(("BackendError", "plugin manager is not initialized"))
+    }
+    match storage.create_dir_mode(plugins_dir.clone(), 0o755u32) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(("BackendError", "cannot create plugins directory: ${storage.platform_error_message(err)}")),
+    }
+    let token = match new_uuid_text() {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let allow_unverified = allow_unverified_installs(coord.settings_json.clone())
+    let expected: Option<str> = match job.req.sha256.clone() {
+        .Some(raw) => {
+            let trimmed = std.text.lower(raw.trim().clone())
+            if trimmed.len() > 0u64 { .Some(trimmed) } else { .None }
+        }
+        .None => .None,
+    }
+    job.token = token.clone()
+    job.plugins_dir = plugins_dir.clone()
+    job.remote = job.req.is_remote
+    job.allow_unverified = allow_unverified
+    job.expected_sha = expected
+    if job.req.is_remote {
+        match plugins.validate_source_policy(.RemoteZip, job.req.sha256.clone(), false, allow_unverified) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(install_error_code(err)),
+        }
+        let fetch_cfg = match coord.fetch_config_override.clone() {
+            .Some(c) => c,
+            .None => gateway_fetch.FetchConfig.default(),
+        }
+        let started = gateway_fetch.start_upstream_open(
+            fetch_cfg,
+            .Get,
+            job.req.url_or_path.clone(),
+            Vec.new<network_policy.HeaderPair>(),
+            Vec.new<u8>(),
+        )
+        match started {
+            .Ok(open) => {
+                put_job_upstream_open(mut job, move open)
+                job.phase = INSTALL_JOB_DOWNLOAD
+                .Ok(.Continue)
+            }
+            .Err(err) => {
+                let msg = gateway_fetch.fetch_error_message(err)
+                let status = gateway_fetch.fetch_error_status(err)
+                if status == 403u16 || status == 400u16 {
+                    return .Err(("HttpPolicyError", msg))
+                } else {
+                    return .Err(("BackendError", msg))
+                }
+            }
+        }
+    } else {
+        let decoded = match decode_file_uri(job.req.url_or_path.clone()) {
+            .Ok(v) => v,
+            .Err(err) => return .Err(err),
+        }
+        let safe_set = match storage.SafePathSet.from_existing(coord.filepicker_roots) {
+            .Ok(s) => s,
+            .Err(_) => return .Err(("BackendError", "local plugin source roots are unavailable")),
+        }
+        let canonical = match safe_set.resolve(decoded) {
+            .Ok(p) => p,
+            .Err(_) => return .Err(("ValueError", "local plugin archive is outside the allowed roots")),
+        }
+        match plugins.validate_source_policy(.LocalZip, job.req.sha256.clone(), job.req.user_confirmed, allow_unverified) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(install_error_code(err)),
+        }
+        let copy_dir = "${plugins_dir}/.zerodeck-install-${token}.verify"
+        match storage.create_dir_mode(copy_dir.clone(), 0o700u32) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(("BackendError", "cannot create private verification directory: ${storage.platform_error_message(err)}")),
+        }
+        job.verify_dir = copy_dir.clone()
+        let src_fd = match open_archive_source(canonical, MAX_PLUGIN_ARCHIVE_BYTES) {
+            .Ok(fd) => fd,
+            .Err(err) => return .Err(err),
+        }
+        let archive_path = "${copy_dir}/archive.bin"
+        let dest_fd = match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(archive_path.clone()), .CreateNew, 0o600u32)) {
+            .Ok(f) => move f,
+            .Err(err) => {
+                std.sys.Fs.close_quiet(move src_fd)
+                return .Err(("BackendError", "cannot create private archive copy: ${storage.io_error_detail(err)}"))
+            }
+        }
+        let _ = try std.sys.set_file_mode(dest_fd, 0o600u32)
+        put_job_src_fd(mut job, move src_fd)
+        put_job_download_fd(mut job, move dest_fd)
+        job.archive_path = archive_path
+        job.copied_bytes = 0u64
+        job.hasher = hash.Sha256.new()
+        job.phase = INSTALL_JOB_COPY_LOCAL
+        .Ok(.Continue)
+    }
+}
+
+priv fn step_install_job_download(
+    mut job: PluginInstallJob,
+    now_ns: u64,
+) -> Result<InstallJobDriver, (str, str)> needs {
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Process,
+    processes.SpawnHost,
+    storage.SafeFs,
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+} {
+    if job.upstream_open is .Some(_) {
+        let open_opt = std.mem.replace<Option<gateway_fetch.UpstreamOpen>>(mut job.upstream_open, .None)
+        let .Some(open) = open_opt else {
+            return .Err(("BackendError", "missing upstream open job"))
+        }
+        match open.step(now_ns) {
+            .Pending => {
+                put_job_upstream_open(mut job, move open)
+                .Ok(.Continue)
+            }
+            .Ready => match open.finish() {
+                .Ok(stream) => {
+                    if stream.status != 200u16 {
+                        let status = stream.status
+                        stream.close()
+                        return .Err(("BackendError", "plugin archive download returned HTTP ${status}".clone()))
+                    }
+                    let temp = "${job.plugins_dir}/.download-${job.token}.zip"
+                    let dest_fd = match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp.clone()), .CreateNew, 0o600u32)) {
+                        .Ok(f) => move f,
+                        .Err(err) => {
+                            stream.close()
+                            return .Err(("BackendError", "cannot create plugin archive download: ${storage.io_error_detail(err)}"))
+                        }
+                    }
+                    let _ = try std.sys.set_file_mode(dest_fd, 0o600u32)
+                    job.temp_download = temp.clone()
+                    job.archive_path = temp
+                    put_job_download_fd(mut job, move dest_fd)
+                    put_job_upstream(mut job, move stream)
+                    job.copied_bytes = 0u64
+                    job.hasher = hash.Sha256.new()
+                    .Ok(.Continue)
+                }
+                .Err(err) => {
+                    let msg = gateway_fetch.fetch_error_message(err)
+                    let status = gateway_fetch.fetch_error_status(err)
+                    if status == 403u16 || status == 400u16 {
+                        return .Err(("HttpPolicyError", msg))
+                    } else {
+                        return .Err(("BackendError", msg))
+                    }
+                }
+            },
+            .Failed => match open.finish() {
+                .Err(err) => {
+                    let msg = gateway_fetch.fetch_error_message(err)
+                    let status = gateway_fetch.fetch_error_status(err)
+                    if status == 403u16 || status == 400u16 {
+                        return .Err(("HttpPolicyError", msg))
+                    } else {
+                        return .Err(("BackendError", msg))
+                    }
+                }
+                .Ok(stream) => {
+                    stream.close()
+                    return .Err(("BackendError", "upstream open failed"))
+                }
+            },
+        }
+    } else {
+        let stream_opt = std.mem.replace<Option<gateway_fetch.UpstreamStream>>(mut job.upstream, .None)
+        let .Some(stream) = stream_opt else {
+            return .Err(("BackendError", "missing upstream stream"))
+        }
+        let budget = 0u64
+        loop {
+            let read_res: Result<gateway_fetch.StreamRead, gateway_fetch.FetchError> = try {
+                .Ok(stream.try_read_chunk(now_ns)?)
+            } catch {
+                err => .Err(err),
+            }
+            match read_res {
+                .Ok(.Pending) => {
+                    put_job_upstream(mut job, move stream)
+                    return .Ok(.Continue)
+                }
+                .Ok(.Eof) => {
+                    stream.close()
+                    let dfd_opt = std.mem.replace<Option<std.os.Fd>>(mut job.download_fd, .None)
+                    let .Some(dfd) = dfd_opt else {
+                        return .Err(("BackendError", "missing download descriptor"))
+                    }
+                    match (try std.sys.Fs.sync(dfd, .Stable)) {
+                        .Ok(()) => {}
+                        .Err(err) => {
+                            std.sys.Fs.close_quiet(move dfd)
+                            return .Err(("BackendError", "cannot sync downloaded plugin archive: ${storage.io_error_detail(err)}"))
+                        }
+                    }
+                    std.sys.Fs.close_quiet(move dfd)
+                    job.actual_sha = job.hasher.hex()
+                    job.phase = INSTALL_JOB_VERIFY
+                    return .Ok(.Continue)
+                }
+                .Ok(.Chunk { bytes }) => {
+                    let clen = bytes.len()
+                    if clen > MAX_PLUGIN_ARCHIVE_BYTES || job.copied_bytes > MAX_PLUGIN_ARCHIVE_BYTES - clen {
+                        stream.close()
+                        return .Err(("BackendError", "download exceeded maximum allowed size of ${MAX_PLUGIN_ARCHIVE_BYTES} bytes".clone()))
+                    }
+                    let dfd_opt = std.mem.replace<Option<std.os.Fd>>(mut job.download_fd, .None)
+                    let .Some(dfd) = dfd_opt else {
+                        stream.close()
+                        return .Err(("BackendError", "missing download descriptor"))
+                    }
+                    let wr = write_full_at(dfd, job.copied_bytes, bytes.view_of())
+                    put_job_download_fd(mut job, move dfd)
+                    match wr {
+                        .Ok(()) => {}
+                        .Err(err) => {
+                            stream.close()
+                            return .Err(err)
+                        }
+                    }
+                    job.hasher = job.hasher.update(bytes.view_of())
+                    job.copied_bytes = job.copied_bytes + clen
+                    if budget + clen >= INSTALL_DOWNLOAD_BUDGET_BYTES {
+                        put_job_upstream(mut job, move stream)
+                        return .Ok(.Continue)
+                    }
+                    budget = budget + clen
+                }
+                .Err(err) => {
+                    stream.close()
+                    let msg = gateway_fetch.fetch_error_message(err.clone())
+                    let status = gateway_fetch.fetch_error_status(err)
+                    if status == 403u16 || status == 400u16 {
+                        return .Err(("HttpPolicyError", msg))
+                    }
+                    return .Err(("BackendError", msg))
+                }
+            }
+        }
+        .Ok(.Continue)
+    }
+}
+
+priv fn step_install_job_copy_local(
+    mut job: PluginInstallJob,
+) -> Result<InstallJobDriver, (str, str)> needs {
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Process,
+    processes.SpawnHost,
+    storage.SafeFs,
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+} {
+    let src_opt = std.mem.replace<Option<std.os.Fd>>(mut job.src_fd, .None)
+    let .Some(src_fd) = src_opt else {
+        return .Err(("BackendError", "missing local archive descriptor"))
+    }
+    let chunk = std.bytes.Bytes.with_capacity(INSTALL_COPY_CHUNK_BYTES)
+    let read_res: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read_at(src_fd, job.copied_bytes, INSTALL_COPY_CHUNK_BYTES, mut chunk)?)
+    } catch {
+        err => .Err(err),
+    }
+    match read_res {
+        .Ok(0u64) => {
+            std.sys.Fs.close_quiet(move src_fd)
+            let dfd_opt = std.mem.replace<Option<std.os.Fd>>(mut job.download_fd, .None)
+            let .Some(dfd) = dfd_opt else {
+                return .Err(("BackendError", "missing local copy descriptor"))
+            }
+            match (try std.sys.Fs.sync(dfd, .Stable)) {
+                .Ok(()) => {}
+                .Err(err) => {
+                    std.sys.Fs.close_quiet(move dfd)
+                    return .Err(("BackendError", "cannot sync private archive copy: ${storage.io_error_detail(err)}"))
+                }
+            }
+            std.sys.Fs.close_quiet(move dfd)
+            job.actual_sha = job.hasher.hex()
+            job.phase = INSTALL_JOB_VERIFY
+            .Ok(.Continue)
+        }
+        .Ok(n) => {
+            if n > MAX_PLUGIN_ARCHIVE_BYTES || job.copied_bytes > MAX_PLUGIN_ARCHIVE_BYTES - n {
+                std.sys.Fs.close_quiet(move src_fd)
+                return .Err(("BackendError", "archive exceeds the maximum size of ${MAX_PLUGIN_ARCHIVE_BYTES} bytes".clone()))
+            }
+            let dfd_opt = std.mem.replace<Option<std.os.Fd>>(mut job.download_fd, .None)
+            let .Some(dfd) = dfd_opt else {
+                std.sys.Fs.close_quiet(move src_fd)
+                return .Err(("BackendError", "missing local copy descriptor"))
+            }
+            let wr = write_full_at(dfd, job.copied_bytes, chunk.view_of())
+            put_job_download_fd(mut job, move dfd)
+            match wr {
+                .Ok(()) => {}
+                .Err(err) => {
+                    std.sys.Fs.close_quiet(move src_fd)
+                    return .Err(err)
+                }
+            }
+            job.hasher = job.hasher.update(chunk.view_of())
+            job.copied_bytes = job.copied_bytes + n
+            put_job_src_fd(mut job, move src_fd)
+            .Ok(.Continue)
+        }
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move src_fd)
+            return .Err(("BackendError", "cannot read archive source: ${storage.io_error_detail(err)}"))
+        }
+    }
+}
+
+priv fn step_install_job_verify(
+    mut job: PluginInstallJob,
+) -> Result<InstallJobDriver, (str, str)> needs {
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Process,
+    processes.SpawnHost,
+    storage.SafeFs,
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+} {
+    if job.expected_sha is .Some(expected) {
+        if expected != job.actual_sha {
+            return .Err(("Sha256MismatchError", "SHA-256 mismatch: expected ${expected}, got ${job.actual_sha}".clone()))
+        }
+    }
+    let staging_root = "${job.plugins_dir}/.zerodeck-install-${job.token}.extract-staging"
+    match storage.create_dir_mode(staging_root.clone(), 0o700u32) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(("BackendError", "cannot create staging directory: ${storage.platform_error_message(err)}")),
+    }
+    job.staging_root = staging_root.clone()
+    let raw_dir = "${staging_root}/raw"
+    match storage.create_dir_mode(raw_dir.clone(), 0o755u32) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(("BackendError", "cannot create extraction directory: ${storage.platform_error_message(err)}")),
+    }
+    job.raw_dir = raw_dir
+    job.phase = INSTALL_JOB_EXTRACT_PREP
+    .Ok(.Continue)
+}

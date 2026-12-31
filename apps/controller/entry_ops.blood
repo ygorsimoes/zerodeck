@@ -2,9 +2,9 @@
 /// `exec-current`, `apply`, `recover`, `recover-after-apply` and `recover-boot`.
 namespace controller
 
-fn entry_boot_error(err: boot_fs.BootError) -> str {
+priv fn entry_boot_error(err: boot_fs.BootError) -> str {
     match err {
-        .BootRecoveryRequired => "boot recovery marker missing or stale".clone(),
+        .BootRecoveryRequired => "boot recovery marker missing or stale",
         .BootIdUnavailable { path } => "kernel boot id unavailable at ${path}".clone(),
         .UnsupportedSchema { schema } => "unsupported boot marker schema ${schema}".clone(),
         .MalformedMarker { path } => "malformed boot marker at ${path}".clone(),
@@ -14,7 +14,7 @@ fn entry_boot_error(err: boot_fs.BootError) -> str {
     }
 }
 
-fn entry_apply_request_kind(root: str) -> Result<(str, str), OpError> needs { std.sys.Fs } {
+priv fn entry_apply_request_kind(root: str) -> Result<(str, str), OpError> needs { std.sys.Fs } {
     let path = apply_request_path(root.clone())
     let bytes = match read_optional_bytes(path.clone(), 1024u64 * 1024u64) {
         .Ok(.Some(b)) => b,
@@ -45,7 +45,7 @@ fn entry_apply_request_kind(root: str) -> Result<(str, str), OpError> needs { st
     .Ok((kind, generation))
 }
 
-fn entry_remove_file_if_exists(path: str) -> Result<(), OpError> needs { std.sys.Fs } {
+priv fn entry_remove_file_if_exists(path: str) -> Result<(), OpError> needs { std.sys.Fs } {
     let res: Result<(), std.sys.IoError> = try {
         .Ok(std.sys.Fs.remove(path.clone())?)
     } catch {
@@ -66,8 +66,10 @@ fn entry_remove_file_if_exists(path: str) -> Result<(), OpError> needs { std.sys
 /// Verifies the boot recovery marker, active-generation pointer, generation release manifest
 /// and daemon binary, sanitizes `PYTHONPATH`/`ZERODECK_FRONTEND_DIR`, and `exec`s the daemon
 /// binary in place; refuses to continue unless every check passes.
-pub fn op_exec_current(root: str) -> OpOutcome needs {
-    std.sys.Fs, std.sys.Env, std.sys.Process, processes.SpawnHost
+priv fn op_exec_current(root: str) -> OpOutcome needs {
+    std.sys.Fs,
+    std.sys.Env,
+    processes.SpawnHost
 } {
     let result: Result<str, OpError> = {
         match boot_fs.verify(root.clone()) {
@@ -77,10 +79,10 @@ pub fn op_exec_current(root: str) -> OpOutcome needs {
         let .Some(generation) = read_current(root.clone()) else {
             return op_from_result(.Err(op_fail("exec-current refused: no active generation")))
         }
-        let .Some(info) = read_generation_release(root.clone(), generation.clone()) else {
+        let .Some(info) = read_generation_release(root.clone(), generation) else {
             return op_from_result(.Err(op_fail("exec-current refused: generation ${generation.as_str()} is invalid")))
         }
-        let gen_dir = generation_dir(root.clone(), generation.clone())
+        let gen_dir = generation_dir(root.clone(), generation)
         let binary = host.path_join(gen_dir, "bin/zerodeckd")
         match host_fs.lstat_optional(binary.clone()) {
             .Ok(.Some(st)) => if !(st.kind is .File) {
@@ -103,7 +105,7 @@ pub fn op_exec_current(root: str) -> OpOutcome needs {
         } catch {
             err => return op_from_result(.Err(op_fail("exec-current failed to exec ${binary}: ${err.kind}"))),
         }
-        .Ok("exec-current did not replace the process".clone())
+        .Ok("exec-current did not replace the process")
     }
     op_from_result(result)
 }
@@ -111,7 +113,7 @@ pub fn op_exec_current(root: str) -> OpOutcome needs {
 /// Consumes the single-slot apply request (`state/apply.json`), activates its installed
 /// generation with the rollback/preview/confirmed selection, and removes the request slot after
 /// a durable activation; fails on missing, malformed or unsupported requests.
-pub fn op_apply(root: str) -> OpOutcome needs {
+priv fn op_apply(root: str) -> OpOutcome needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env,
     std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
 } {
@@ -126,7 +128,7 @@ pub fn op_apply(root: str) -> OpOutcome needs {
         let .Some(generation) = ops_parse_generation_id(generation_text.clone()) else {
             return op_from_result(.Err(op_fail("pending apply request has an invalid generation")))
         }
-        let .Some(info) = read_generation_release(root.clone(), generation.clone()) else {
+        let .Some(info) = read_generation_release(root.clone(), generation) else {
             return op_from_result(.Err(op_fail("pending apply request generation ${generation.as_str()} is not installed")))
         }
         let current_state = match read_state(root.clone()) {
@@ -148,7 +150,7 @@ pub fn op_apply(root: str) -> OpOutcome needs {
             root.clone(),
             current_state,
             generation,
-            info.clone(),
+            info,
             selection,
             info.data_schema,
             kind == "rollback",
@@ -165,17 +167,17 @@ pub fn op_apply(root: str) -> OpOutcome needs {
     op_from_result(result)
 }
 
-fn entry_generation_intact(root: str, generation: state.GenerationId) -> bool needs { std.sys.Fs } {
-    read_generation_release(root.clone(), generation.clone()) is .Some(_)
+priv fn entry_generation_intact(root: str, generation: state.GenerationId) -> bool needs { std.sys.Fs } {
+    read_generation_release(root.clone(), generation) is .Some(_)
 }
 
-fn entry_intact_generations(root: str) -> Vec<state.GenerationId> needs { std.sys.Fs } {
+priv fn entry_intact_generations(root: str) -> Vec<state.GenerationId> needs { std.sys.Fs } {
     let out = Vec.new<state.GenerationId>()
     let dir = host.path_join(root, "generations")
     let entries_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
         .Ok(std.sys.Fs.list(dir.clone())?)
     } catch {
-        _ => return out,
+        std.sys.IoError { .. } => return out,
     }
     let entries = match entries_res {
         .Ok(e) => e,
@@ -183,28 +185,34 @@ fn entry_intact_generations(root: str) -> Vec<state.GenerationId> needs { std.sy
     }
     for entry in entries {
         let .Some(id) = ops_parse_generation_id(entry.name.clone()) else { continue }
-        if entry_generation_intact(root.clone(), id.clone()) {
+        if entry_generation_intact(root, id) {
             out.push(id)
         }
     }
     out
 }
 
-fn entry_systemctl_program() -> str needs { std.sys.Env, std.sys.Fs } {
-    match ops_env_nonempty("ZERODECK_SYSTEMCTL".clone()) {
+priv fn entry_systemctl_program() -> str needs { std.sys.Env, std.sys.Fs } {
+    match ops_env_nonempty("ZERODECK_SYSTEMCTL") {
         .Some(v) => v,
-        .None => ops_resolve_program("systemctl".clone()),
+        .None => ops_resolve_program("systemctl"),
     }
 }
 
-fn entry_recover_result(
+priv fn entry_recover_result(
     root: str,
     mode: activation.RecoveryMode,
     discard_request: bool,
     boot_mode: bool,
 ) -> Result<str, OpError> needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env,
-    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Poll,
+    gateway_fetch.HostResolver,
+    tls_native.TlsClient
 } {
     if !doc_dir_exists(root.clone()) {
         return .Err(op_fail("update root not found: ${root}\n  next: run ./scripts/dev bootstrap (or ./scripts/dev) from the checkout, or pass --root <PATH>"))
@@ -222,7 +230,7 @@ fn entry_recover_result(
             .Ok(()) => {}
             .Err(err) => return .Err(err),
         }
-        return .Ok("zerodeckctl: removed the stale apply request\n".clone())
+        return .Ok("zerodeckctl: removed the stale apply request\n")
     }
     // Recover an interrupted host transaction journal first.
     match host_fs.read_journal(root.clone()) {
@@ -256,12 +264,12 @@ fn entry_recover_result(
         .Ok(.None) => state.empty(),
         .Err(err) => return .Err(op_fail(StoreError.message(err))),
     };
-    let summary = "no pending activation".clone()
+    let summary = "no pending activation"
     let no_good = false
     if current_state.pending is .Some(_) {
         let systemctl = entry_systemctl_program()
         let service_active = if mode is .AfterApply {
-            match host_fs.is_active(systemctl.clone(), "zerodeck.service".clone()) {
+            match host_fs.is_active(systemctl.clone(), "zerodeck.service") {
                 .Ok(v) => v,
                 .Err(_) => false,
             }
@@ -275,9 +283,9 @@ fn entry_recover_result(
             service_active,
         }
         let j = activation.Journal { state: current_state.clone(), request: .None }
-        let action = activation.recover(j.clone(), facts.clone())
+        let action = activation.recover(j, facts)
         if action.stop_service {
-            match host_fs.stop(systemctl.clone(), "zerodeck.service".clone()) {
+            match host_fs.stop(systemctl.clone(), "zerodeck.service") {
                 .Ok(()) => {}
                 .Err(err) => return .Err(op_fail("cannot stop managed service during recovery: ${host_fs.HostFsError.message(err)}")),
             }
@@ -285,7 +293,7 @@ fn entry_recover_result(
         match action.current.clone() {
             .Keep => {}
             .Set { generation } => {
-                match write_current(root.clone(), generation.clone()) {
+                match write_current(root.clone(), generation) {
                     .Ok(()) => {}
                     .Err(err) => return .Err(op_fail(StoreError.message(err))),
                 }
@@ -297,29 +305,29 @@ fn entry_recover_result(
                 }
             }
         }
-        let recovered = activation.apply_recovery(j, facts, action.clone())
+        let recovered = activation.apply_recovery(j, facts, action)
         let next_state = recovered.journal.state.clone()
         match action.outcome {
             .Confirmed => {
-                next_state.last_result = .Some("confirmed pending activation".clone())
+                next_state.last_result = .Some("confirmed pending activation")
                 next_state.last_error = .None
             }
             .Reverted => {
                 let target = match action.current {
                     .Set { generation } => generation.as_str(),
-                    _ => "".clone(),
+                    _ => "",
                 }
                 next_state.last_result = .Some("recovered ${target}".clone())
                 next_state.last_error = .None
             }
             .StoppedWithoutGeneration => {
                 no_good = true
-                next_state.last_result = .Some("stopped without a good generation".clone())
-                next_state.last_error = .Some("no healthy previous generation is available; managed service left stopped".clone())
+                next_state.last_result = .Some("stopped without a good generation")
+                next_state.last_error = .Some("no healthy previous generation is available; managed service left stopped")
             }
             .NoOp => {}
         }
-        match write_state(root.clone(), next_state.clone()) {
+        match write_state(root.clone(), next_state) {
             .Ok(()) => {}
             .Err(err) => return .Err(op_fail(StoreError.message(err))),
         }
@@ -329,14 +337,14 @@ fn entry_recover_result(
         summary = next_state.last_result.clone() ?? summary
         match action.start_service {
             .Some(generation_id) => {
-                match read_generation_release(root.clone(), generation_id.clone()) {
+                match read_generation_release(root.clone(), generation_id) {
                     .Some(info) => {
                         let _ = host_fs.daemon_reload(systemctl.clone())
-                        match host_fs.start(systemctl.clone(), "zerodeck.service".clone()) {
+                        match host_fs.start(systemctl.clone(), "zerodeck.service") {
                             .Ok(()) => {}
                             .Err(err) => return .Err(op_fail("cannot restart recovered generation: ${host_fs.HostFsError.message(err)}")),
                         }
-                        match ops_wait_for_ready(systemctl.clone(), info.version.clone(), info.build_id.clone(), "".clone()) {
+                        match ops_wait_for_ready(systemctl.clone(), info.version.clone(), info.build_id.clone(), "") {
                             .Ok(()) => {}
                             .Err(err) => return .Err(err),
                         }
@@ -367,14 +375,20 @@ fn entry_recover_result(
 /// the pure activation decision model (optionally stopping/starting `zerodeck.service`), then
 /// records the boot recovery marker when `boot_mode` is set. With `discard_request`, only removes
 /// a stale apply request and refuses while a pending activation exists.
-pub fn op_recover(
+priv fn op_recover(
     root: str,
     mode: activation.RecoveryMode,
     discard_request: bool,
     boot_mode: bool,
 ) -> OpOutcome needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env,
-    std.sys.Net, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Poll,
+    gateway_fetch.HostResolver,
+    tls_native.TlsClient
 } {
     op_from_result(entry_recover_result(root, mode, discard_request, boot_mode))
 }

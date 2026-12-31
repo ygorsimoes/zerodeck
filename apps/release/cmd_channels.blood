@@ -1,0 +1,154 @@
+/// CLI handlers for channel signing/update/verification and documentation-link commands.
+namespace release
+
+priv fn run_channels_command(
+    cmd: str,
+    globals: GlobalOpts,
+    token: str,
+    args: [str],
+) needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    gateway_fetch.HostResolver,
+    tls_native.TlsClient,
+    trust_crypto.SodiumHost,
+    std.sys.Random,
+} {
+    if cmd == "docs-links" {
+        if args.len() < 2u64 || args[0u64] != "check" {
+            usage_and_exit("usage: zerodeck-release docs-links check <ROOT> [--require <PATH>]...")
+        }
+        let root: str = args[1u64].clone()
+        let required: Vec<str> = []
+        let i: u64 = 2u64
+        while i < args.len() {
+            let a: str = args[i].clone()
+            if a == "--require" {
+                if i + 1u64 >= args.len() {
+                    usage_and_exit("a value is required for '--require'")
+                }
+                required.push(args[i + 1u64].clone())
+                i = i + 2u64
+                continue
+            }
+            if a.starts_with("--require=") {
+                required.push(a[10u64..a.len].clone())
+                i = i + 1u64
+                continue
+            }
+            usage_and_exit("unexpected docs-links argument: ${a}")
+        }
+        let root_exists: bool = try { std.sys.Fs.exists(root.clone())? } catch { std.sys.IoError { .. } => false }
+        if !root_exists {
+            std.sys.Stdio.eprintln("root is not a directory: ${root}")
+            std.sys.Process.exit(2u8)
+        }
+        let root_st_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.lstat(root.clone())?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match root_st_opt {
+            .Some(st) => {
+                if !(st.kind is .Dir) {
+                    std.sys.Stdio.eprintln("root is not a directory: ${root}")
+                    std.sys.Process.exit(2u8)
+                }
+            }
+            .None => {
+                std.sys.Stdio.eprintln("root is not a directory: ${root}")
+                std.sys.Process.exit(2u8)
+            }
+        }
+        match check_docs_links(root.clone(), required.view_of()) {
+            .Ok(report) => {
+                if report.failures.len() == 0u64 {
+                    let resolved_opt: Option<str> = try {
+                        .Some(std.sys.Fs.resolve(root.clone())?)
+                    } catch {
+                        std.sys.IoError { .. } => .None,
+                    }
+                    let resolved: str = match resolved_opt {
+                        .Some(p) => p,
+                        .None => root.clone(),
+                    }
+                    write_stdout("documentation links ok: ${resolved}")
+                } else {
+                    for failure in report.failures {
+                        std.sys.Stdio.eprintln(failure)
+                    }
+                    std.sys.Stdio.eprintln("documentation check failed: ${report.failures.len()} problem(s)")
+                    std.sys.Process.exit(1u8)
+                }
+            }
+            .Err(err) => fail_and_exit("docs-links failed: ${err}"),
+        }
+    } else if cmd == "verify-channel" {
+        let channel: str = require_arg(args, "--channel")
+        let directory: str = require_arg(args, "--directory")
+        let trusted_root: str = optional_arg(args, "--trusted-root").unwrap_or("deploy/update/trusted-root.json")
+        let expected_tag: Option<str> = optional_arg(args, "--expected-tag")
+        let remote: bool = arg_present(args, "--remote")
+        if remote {
+            let cfg = make_api_config(globals.clone(), token)
+            require_api_token(cfg.clone(), "channel verification")
+            match verify_channel_remote_checked(cfg, channel.clone(), trusted_root, expected_tag) {
+                .Ok(.Some(document)) => write_stdout("zerodeck-release: verified ${channel} channel ${document.version} (sequence ${document.sequence}, expires ${document.expires})"),
+                .Ok(.None) => fail_and_exit("verify-channel failed: ${channel} channel is missing"),
+                .Err(err) => fail_and_exit("verify-channel failed: ${err}"),
+            }
+        } else {
+            match verify_channel_directory(directory, channel.clone(), trusted_root, expected_tag) {
+                .Ok(document) => write_stdout("zerodeck-release: verified ${channel} channel ${document.version} (sequence ${document.sequence}, expires ${document.expires})"),
+                .Err(err) => fail_and_exit("verify-channel failed: ${ProvenanceError.message(err)}"),
+            }
+        }
+    } else if cmd == "sign-channel" {
+        let min_updater: str = optional_arg(args, "--min-updater").unwrap_or(CHANNEL_MIN_UPDATER.clone())
+        if !is_valid_semver(min_updater.clone()) {
+            fail_and_exit("sign-channel failed: --min-updater must be a SemVer")
+        }
+        let expires_days: u64 = match parse_optional_u64_flag(args, "--expires-days") {
+            .Some(n) => n,
+            .None => 90u64,
+        }
+        let gh_bin: str = env_first(["GH_BIN", "ZERODECK_GH_BIN"], globals.gh_bin.clone())
+        let opts = SignChannelOptions {
+            archive: require_arg(args, "--archive"),
+            manual: require_arg(args, "--manual"),
+            tag: require_arg(args, "--tag"),
+            channel: require_arg(args, "--channel"),
+            repository: require_arg(args, "--repository"),
+            source_sha: require_arg(args, "--source-sha"),
+            sequence: parse_u64_flag(args, "--sequence"),
+            key: require_arg(args, "--key"),
+            out: require_arg(args, "--out"),
+            min_updater,
+            expires_days,
+        }
+        match sign_release_channel(gh_bin, opts, .None, false) {
+            .Ok(outcome) => write_stdout("zerodeck-release: signed ${outcome.document} and ${outcome.install}"),
+            .Err(err) => fail_and_exit("sign-channel failed: ${ProvenanceError.message(err)}"),
+        }
+    } else if cmd == "update-channels" {
+        let cfg = make_api_config(globals.clone(), token)
+        require_api_token(cfg.clone(), "channel update")
+        let gh_bin: str = env_first(["GH_BIN", "ZERODECK_GH_BIN"], globals.gh_bin.clone())
+        let opts = UpdateChannelsOptions {
+            repository: globals.repo.clone(),
+            directory: require_arg(args, "--directory"),
+            key: require_arg(args, "--key"),
+            allowlist: optional_arg(args, "--allowlist").unwrap_or("deploy/update/qualification-allowlist.json"),
+            trusted_root: optional_arg(args, "--trusted-root").unwrap_or("deploy/update/trusted-root.json"),
+        }
+        match update_channels(cfg, gh_bin, opts) {
+            .Ok(outcome) => write_stdout("update-channels: stable=${format_option(outcome.stable)} beta=${format_option(outcome.beta)} testing=${format_option(outcome.testing)} changed=${outcome.changed}"),
+            .Err(err) => fail_and_exit("update-channels failed: ${ProvenanceError.message(err)}"),
+        }
+    }
+}

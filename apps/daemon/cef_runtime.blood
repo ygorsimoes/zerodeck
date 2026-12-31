@@ -1,43 +1,43 @@
 /// Live CEF supervisor adapter over `packages/runtime/cef_cdp` and the pure `steam` state machine.
 namespace daemon
 
-fn cef_opt_str_json(value: Option<str>) -> str {
+priv fn cef_opt_str_json(value: Option<str>) -> str {
     match value {
         .Some(s) => std.json.encode(s),
-        .None => "null".clone(),
+        .None => "null",
     }
 }
 
-fn cef_qam_json(qam: steam.QamStatus) -> str {
+priv fn cef_qam_json(qam: steam.QamStatus) -> str {
     let surface = match qam.surface {
-        .None => "none".clone(),
-        .Native => "native".clone(),
-        .Overlay => "overlay".clone(),
+        .None => "none",
+        .Native => "native",
+        .Overlay => "overlay",
     }
     let phase = match qam.phase {
-        .Waiting => "waiting".clone(),
-        .Prepared => "prepared".clone(),
-        .Ready => "ready".clone(),
-        .Degraded => "degraded".clone(),
-        .Failed => "failed".clone(),
+        .Waiting => "waiting",
+        .Prepared => "prepared",
+        .Ready => "ready",
+        .Degraded => "degraded",
+        .Failed => "failed",
     }
     "{\"surface\":${std.json.encode(surface)},\"phase\":${std.json.encode(phase)},\"registered\":${json_bool(qam.registered)},\"mounted\":${json_bool(qam.mounted)},\"visible\":${json_bool(qam.visible)},\"reason\":${cef_opt_str_json(qam.reason)}}"
 }
 
-fn cef_status_json_from(status: steam.CefStatus) -> str {
+priv fn cef_status_json_from(status: steam.CefStatus) -> str {
     let retry: str = match status.retry_in_ms {
         .Some(ms) => "${ms}",
-        .None => "null".clone(),
+        .None => "null",
     }
     let last_failure: str = match status.last_failure {
         .Some(f) => "{\"code\":${std.json.encode(f.code)},\"reason\":${cef_opt_str_json(f.reason)},\"count\":${f.count},\"at_s\":${f.at_s}}",
-        .None => "null".clone(),
+        .None => "null",
     }
     "{\"state\":${std.json.encode(status.state)},\"reason\":${cef_opt_str_json(status.reason)},\"reason_code\":${cef_opt_str_json(status.reason_code)},\"attempt\":${cef_opt_str_json(status.attempt)},\"context\":${cef_opt_str_json(status.context)},\"qam_ready\":${json_bool(status.qam_ready)},\"qam\":${cef_qam_json(status.qam)},\"consecutive_failures\":${status.consecutive_failures},\"retry_in_ms\":${retry},\"client\":{\"runtime\":${std.json.encode(status.client.runtime)},\"strategy\":${cef_opt_str_json(status.client.strategy)},\"reason\":${cef_opt_str_json(status.client.reason)}},\"last_failure\":${last_failure}}"
 }
 
 /// Returns the current CEF status as JSON, or `None` when no supervisor is wired.
-pub fn cef_status_json(coord: CallCoordinator, now_ns: u64) -> Option<str> {
+priv fn cef_status_json(coord: CallCoordinator, now_ns: u64) -> Option<str> {
     if !coord.cef_available {
         return .None
     }
@@ -63,7 +63,7 @@ priv fn cef_initial_qam_mode(cfg: DaemonConfig) -> steam.QamMode needs { std.sys
     let text: str = try {
         std.sys.Fs.read_text(path)?
     } catch {
-        _ => return .Auto
+        std.sys.IoError { .. } | std.Malformed { .. } => return .Auto
     }
     let parsed = match (try std.json.Value.parse(text)) {
         .Ok(v) => v,
@@ -79,7 +79,7 @@ priv fn cef_initial_qam_mode(cfg: DaemonConfig) -> steam.QamMode needs { std.sys
 }
 
 /// Starts the CEF supervisor state machine for the daemon listener.
-pub fn init_cef(mut coord: CallCoordinator, cfg: DaemonConfig, bound_port: u16) needs {
+priv fn init_cef(mut coord: CallCoordinator, cfg: DaemonConfig, bound_port: u16) needs {
     std.sys.Random,
     std.sys.Clock,
     std.sys.Env,
@@ -109,7 +109,7 @@ pub fn init_cef(mut coord: CallCoordinator, cfg: DaemonConfig, bound_port: u16) 
         max_response_bytes: cef_cdp.DEFAULT_MAX_RESPONSE_BYTES,
         max_ws_message_bytes: cef_cdp.DEFAULT_MAX_WS_MESSAGE_BYTES,
     }
-    match cef_cdp.CdpConfig.validate(cdp_cfg.clone()) {
+    match cef_cdp.CdpConfig.validate(cdp_cfg) {
         .Ok(()) => {}
         .Err(_) => {
             coord.cef_available = false
@@ -130,7 +130,7 @@ pub fn init_cef(mut coord: CallCoordinator, cfg: DaemonConfig, bound_port: u16) 
             return
         }
     }
-    let qam_mode = cef_initial_qam_mode(cfg.clone())
+    let qam_mode = cef_initial_qam_mode(cfg)
     let now_ns = std.sys.Clock.now()
     let machine = steam.CefMachine.new(instance.clone(), steam.CefTiming.default(), true, qam_mode, now_ns)
     coord.cef_cfg = cdp_cfg
@@ -195,7 +195,7 @@ priv fn process_cef_decisions(
             }
             .Inject { attempt } => {
                 let snapshot = m.qam_mode_snapshot()
-                let qam_mode = snapshot.desired.clone()
+                let qam_mode = snapshot.desired
                 let spec = steam_bundle.InjectionSpec {
                     frontend_base_url: coord.cef_cfg.frontend_base_url.clone(),
                     qam_mode,
@@ -206,7 +206,7 @@ priv fn process_cef_decisions(
                         let cmd_id = coord.cef_next_cmd_id
                         coord.cef_next_cmd_id = coord.cef_next_cmd_id + 1u64
                         let opened = cef_cdp.WsCdpClient.open(
-                            coord.cef_cfg.clone(),
+                            coord.cef_cfg,
                             attempt.websocket_url.clone(),
                             cmd_id,
                             steam_bundle.CDP_ALLOWED_METHOD,
@@ -247,7 +247,7 @@ priv fn process_cef_decisions(
 
 /// Advances the CEF supervisor machine by one monotonic tick and drives at most one bounded
 /// non-blocking CDP transport step per tick without blocking the reactor.
-pub fn step_cef(mut coord: CallCoordinator, now_ns: u64) needs {
+priv fn step_cef(mut coord: CallCoordinator, now_ns: u64) needs {
     std.sys.Net,
     std.sys.Clock,
     std.sys.Random,
@@ -325,14 +325,14 @@ pub fn step_cef(mut coord: CallCoordinator, now_ns: u64) needs {
 
 /// Handles `zerodeck/cef/confirm` or `zerodeck/cef/heartbeat` with exact instance/context/attempt
 /// binding and Rust contract errors.
-pub fn cef_confirmation_route(
+priv fn cef_confirmation_route(
     mut coord: CallCoordinator,
     args_json: str,
     confirm: bool,
     now_ns: u64,
 ) -> Result<str, (str, str)> {
     if !coord.cef_available || coord.cef_machine is .None {
-        return .Err(("CefUnavailableError", "the CEF supervisor is not running".clone()))
+        return .Err(("CefUnavailableError", "the CEF supervisor is not running"))
     }
     let label = if confirm { "confirmation" } else { "heartbeat" }
     let args = match parse_args_array(args_json) {
@@ -355,23 +355,23 @@ pub fn cef_confirmation_route(
         }
     }
     let .Some(machine) = std.mem.replace<Option<steam.CefMachine>>(mut coord.cef_machine, .None) else {
-        return .Err(("CefUnavailableError", "the CEF supervisor is not running".clone()))
+        return .Err(("CefUnavailableError", "the CEF supervisor is not running"))
     }
     let result = if confirm {
-        match machine.confirm(parsed.confirmation.clone(), now_ns) {
-            .Ok(()) => .Ok("true".clone()),
+        match machine.confirm(parsed.confirmation, now_ns) {
+            .Ok(()) => .Ok("true"),
             .Err(.StaleConfirmation) => .Err((
                 "StaleCefConfirmation",
-                "confirmation does not match the current daemon instance, context and attempt".clone(),
+                "confirmation does not match the current daemon instance, context and attempt",
             )),
             .Err(err) => .Err(("CefError", cef_cdp.cef_error_detail(err))),
         }
     } else {
-        match machine.heartbeat(parsed.confirmation.clone(), now_ns) {
-            .Ok(()) => .Ok("true".clone()),
+        match machine.heartbeat(parsed.confirmation, now_ns) {
+            .Ok(()) => .Ok("true"),
             .Err(.StaleConfirmation) => .Err((
                 "StaleCefConfirmation",
-                "heartbeat does not match the current daemon instance, context and attempt".clone(),
+                "heartbeat does not match the current daemon instance, context and attempt",
             )),
             .Err(err) => .Err(("CefError", cef_cdp.cef_error_detail(err))),
         }
@@ -381,13 +381,13 @@ pub fn cef_confirmation_route(
 }
 
 /// Records a `/cef/bootstrap` runtime report and maps stale reports to HTTP 409.
-pub fn cef_bootstrap_route(
+priv fn cef_bootstrap_route(
     mut coord: CallCoordinator,
     body: str,
     now_ns: u64,
 ) -> Result<str, (u16, str)> {
     if !coord.cef_available || coord.cef_machine is .None {
-        return .Err((503u16, "CEF supervisor is not running".clone()))
+        return .Err((503u16, "CEF supervisor is not running"))
     }
     let bytes = std.bytes.of_str(body)
     let report = match steam_bundle.parse_bootstrap_report_json(bytes.view_of()) {
@@ -401,27 +401,27 @@ pub fn cef_bootstrap_route(
         }
     }
     let .Some(machine) = std.mem.replace<Option<steam.CefMachine>>(mut coord.cef_machine, .None) else {
-        return .Err((503u16, "CEF supervisor is not running".clone()))
+        return .Err((503u16, "CEF supervisor is not running"))
     }
     let res: Result<(), (u16, str)> = match machine.report_bootstrap(report, now_ns) {
         .Ok(()) => .Ok(()),
-        .Err(.StaleConfirmation) => .Err((409u16, "bootstrap report does not match the current daemon instance, context and attempt".clone())),
+        .Err(.StaleConfirmation) => .Err((409u16, "bootstrap report does not match the current daemon instance, context and attempt")),
         .Err(err) => .Err((400u16, cef_cdp.cef_error_detail(err))),
     }
     coord.cef_machine = .Some(machine)
     match res {
-        .Ok(()) => .Ok("{\"accepted\":true}".clone()),
+        .Ok(()) => .Ok("{\"accepted\":true}"),
         .Err(e) => .Err(e),
     }
 }
 
 /// Clears safe mode for `/cef/reset`.
-pub fn cef_reset_route(mut coord: CallCoordinator, now_ns: u64) -> Result<str, (u16, str)> {
+priv fn cef_reset_route(mut coord: CallCoordinator, now_ns: u64) -> Result<str, (u16, str)> {
     if !coord.cef_available || coord.cef_machine is .None {
-        return .Err((503u16, "CEF supervisor is not running".clone()))
+        return .Err((503u16, "CEF supervisor is not running"))
     }
     let .Some(machine) = std.mem.replace<Option<steam.CefMachine>>(mut coord.cef_machine, .None) else {
-        return .Err((503u16, "CEF supervisor is not running".clone()))
+        return .Err((503u16, "CEF supervisor is not running"))
     }
     let reset = machine.reset_safe_mode(now_ns)
     let status_json = cef_status_json_from(machine.status(now_ns))

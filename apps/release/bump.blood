@@ -3,14 +3,10 @@ namespace release
 
 /// Updates `version = "..." # x-zerodeck-version` and `# x-zerodeck-start-version` ..
 /// `# x-zerodeck-end` inside `Cargo.toml` text. Aborts if markers are missing or malformed.
-pub fn bump_cargo_toml_text(text: str, version: str) -> Result<str, str> {
+priv fn bump_cargo_toml_text(text: str, version: str) -> Result<str, str> {
     let lines: Vec<str> = split_lines(text)
     if text.ends_with("\n") && lines.len() > 0u64 && lines[lines.len() - 1u64].len == 0u64 {
-        try {
-            let _ = lines.pop()?
-        } catch {
-            std.NotFound { .. } => {}
-        }
+        let _ = lines.pop() ?? ""
     }
     let bumped_marker: bool = false
     let saw_start: bool = false
@@ -71,14 +67,10 @@ pub fn bump_cargo_toml_text(text: str, version: str) -> Result<str, str> {
 }
 
 /// Updates `ARG VERSION=...` in `Dockerfile` text. Aborts if the marker is missing.
-pub fn bump_dockerfile_text(text: str, version: str) -> Result<str, str> {
+priv fn bump_dockerfile_text(text: str, version: str) -> Result<str, str> {
     let lines: Vec<str> = split_lines(text)
     if text.ends_with("\n") && lines.len() > 0u64 && lines[lines.len() - 1u64].len == 0u64 {
-        try {
-            let _ = lines.pop()?
-        } catch {
-            std.NotFound { .. } => {}
-        }
+        let _ = lines.pop() ?? ""
     }
     let replaced: bool = false
     let out: Vec<str> = []
@@ -99,15 +91,11 @@ pub fn bump_dockerfile_text(text: str, version: str) -> Result<str, str> {
 }
 
 /// Updates `[project].version` in `hosts/python/pyproject.toml` text using PEP 440 translation.
-pub fn bump_pyproject_text(text: str, version: str) -> Result<str, str> {
+priv fn bump_pyproject_text(text: str, version: str) -> Result<str, str> {
     let py_ver: str = python_version(version)
     let lines: Vec<str> = split_lines(text)
     if text.ends_with("\n") && lines.len() > 0u64 && lines[lines.len() - 1u64].len == 0u64 {
-        try {
-            let _ = lines.pop()?
-        } catch {
-            std.NotFound { .. } => {}
-        }
+        let _ = lines.pop() ?? ""
     }
     let in_project: bool = false
     let replaced: bool = false
@@ -135,9 +123,9 @@ pub fn bump_pyproject_text(text: str, version: str) -> Result<str, str> {
 }
 
 /// Updates `"version": "..."` in `frontend/package.json` text, preserving formatting.
-pub fn bump_package_json_text(text: str, version: str) -> Result<str, str> {
+priv fn bump_package_json_text(text: str, version: str) -> Result<str, str> {
     // Validate JSON first so invalid input always aborts cleanly.
-    let _ = parse_package_json_version(text)?
+    let _ = try { parse_package_json_version(text)? } catch { e => return .Err(VersionError.message(e)) }
     let needle: str = "\"version\": \""
     let .Some(pos) = find_substr(text, needle, 0u64) else {
         // Fallback for compact JSON (`"version":"..."`).

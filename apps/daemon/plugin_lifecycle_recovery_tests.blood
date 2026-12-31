@@ -21,17 +21,13 @@ priv fn lcr_write_journal(plugins_dir: str, journal: plugins.InstallJournal) nee
 }
 
 priv fn lcr_version_of(dir: str) -> str needs { std.sys.Fs } {
-    try {
-        let raw = std.sys.Fs.read_text("${dir}/package.json")?.clone()
-        match (try std.json.Value.parse(raw)) {
-            .Ok(v) => match v.get_view("version") {
-                .Some(x) => x.as_str() ?? "".clone(),
-                .None => "".clone(),
-            }
-            .Err(_) => "".clone(),
+    let raw = std.sys.Fs.read_text("${dir}/package.json") ?? ""
+    match (try std.json.Value.parse(raw)) {
+        .Ok(v) => match v.get_view("version") {
+            .Some(x) => x.as_str() ?? "",
+            .None => "",
         }
-    } catch {
-        _ => "".clone(),
+        .Err(_) => "",
     }
 }
 
@@ -54,7 +50,7 @@ test "P1-07 recovery converges for each crash point of a replacement journal" {
         let pd1 = "${s1}/plugins"
         let backup1 = "${pd1}/.CaseOne.previous-0001"
         lcr_plugin_tree(backup1.clone(), "CaseOne", "1.0.0", "old-id")?
-        let j1 = match plugins.begin("CaseOne".clone(), "cand-rev".clone(), "new-id".clone(), .Some(".CaseOne.previous-0001".clone()), true) {
+        let j1 = match plugins.begin("CaseOne", "cand-rev", "new-id", .Some(".CaseOne.previous-0001"), true) {
             .Ok(j) => j,
             .Err(_) => { assert false; return }
         }
@@ -64,7 +60,7 @@ test "P1-07 recovery converges for each crash point of a replacement journal" {
             .Err(err) => { std.test.fail_msg("prepared parked recovery failed: ${err}"); return }
         }
         assert lcr_version_of("${pd1}/CaseOne") == "1.0.0"
-        assert !lcr_exists("${pd1}/${plugins.journal_file_name("CaseOne".clone())}")
+        assert !lcr_exists("${pd1}/${plugins.journal_file_name("CaseOne")}")
         assert !lcr_exists(backup1.clone())
 
         // Scenario 2: published candidate in place beside parked previous tree.
@@ -74,7 +70,7 @@ test "P1-07 recovery converges for each crash point of a replacement journal" {
         let backup2 = "${pd2}/.CaseTwo.previous-0002"
         lcr_plugin_tree(target2.clone(), "CaseTwo", "2.0.0", "new-id")?
         lcr_plugin_tree(backup2.clone(), "CaseTwo", "1.0.0", "old-id")?
-        let j2prep = match plugins.begin("CaseTwo".clone(), "cand-rev".clone(), "new-id".clone(), .Some(".CaseTwo.previous-0002".clone()), true) {
+        let j2prep = match plugins.begin("CaseTwo", "cand-rev", "new-id", .Some(".CaseTwo.previous-0002"), true) {
             .Ok(j) => j,
             .Err(_) => { assert false; return }
         }
@@ -89,14 +85,14 @@ test "P1-07 recovery converges for each crash point of a replacement journal" {
         }
         assert lcr_version_of(target2.clone()) == "1.0.0"
         assert !lcr_exists(backup2.clone())
-        assert !lcr_exists("${pd2}/${plugins.journal_file_name("CaseTwo".clone())}")
+        assert !lcr_exists("${pd2}/${plugins.journal_file_name("CaseTwo")}")
 
         // Scenario 3: published journal, candidate already removed, parked tree still present.
         let s3 = "${root}/s3"
         let pd3 = "${s3}/plugins"
         let backup3 = "${pd3}/.CaseThree.previous-0003"
         lcr_plugin_tree(backup3.clone(), "CaseThree", "1.0.0", "old-id")?
-        let j3prep = match plugins.begin("CaseThree".clone(), "cand-rev".clone(), "new-id".clone(), .Some(".CaseThree.previous-0003".clone()), true) {
+        let j3prep = match plugins.begin("CaseThree", "cand-rev", "new-id", .Some(".CaseThree.previous-0003"), true) {
             .Ok(j) => j,
             .Err(_) => { assert false; return }
         }
@@ -117,7 +113,7 @@ test "P1-07 recovery converges for each crash point of a replacement journal" {
         let pd4 = "${s4}/plugins"
         let target4 = "${pd4}/CaseFour"
         lcr_plugin_tree(target4.clone(), "CaseFour", "1.0.0", "old-id")?
-        let j4prep = match plugins.begin("CaseFour".clone(), "cand-rev".clone(), "new-id".clone(), .Some(".CaseFour.previous-0004".clone()), true) {
+        let j4prep = match plugins.begin("CaseFour", "cand-rev", "new-id", .Some(".CaseFour.previous-0004"), true) {
             .Ok(j) => j,
             .Err(_) => { assert false; return }
         }
@@ -131,7 +127,7 @@ test "P1-07 recovery converges for each crash point of a replacement journal" {
             .Err(err) => { std.test.fail_msg("stale published restored recovery failed: ${err}"); return }
         }
         assert lcr_version_of(target4.clone()) == "1.0.0"
-        assert !lcr_exists("${pd4}/${plugins.journal_file_name("CaseFour".clone())}")
+        assert !lcr_exists("${pd4}/${plugins.journal_file_name("CaseFour")}")
 
         // Scenario 5: confirmed journal with leftover backup tree cleans up without touching target.
         let s5 = "${root}/s5"
@@ -140,7 +136,7 @@ test "P1-07 recovery converges for each crash point of a replacement journal" {
         let backup5 = "${pd5}/.CaseFive.previous-0005"
         lcr_plugin_tree(target5.clone(), "CaseFive", "2.0.0", "new-id")?
         lcr_plugin_tree(backup5.clone(), "CaseFive", "1.0.0", "old-id")?
-        let j5prep = match plugins.begin("CaseFive".clone(), "cand-rev".clone(), "new-id".clone(), .Some(".CaseFive.previous-0005".clone()), true) {
+        let j5prep = match plugins.begin("CaseFive", "cand-rev", "new-id", .Some(".CaseFive.previous-0005"), true) {
             .Ok(j) => j,
             .Err(_) => { assert false; return }
         }
@@ -159,7 +155,7 @@ test "P1-07 recovery converges for each crash point of a replacement journal" {
         }
         assert lcr_version_of(target5.clone()) == "2.0.0"
         assert !lcr_exists(backup5.clone())
-        assert !lcr_exists("${pd5}/${plugins.journal_file_name("CaseFive".clone())}")
+        assert !lcr_exists("${pd5}/${plugins.journal_file_name("CaseFive")}")
     }
 }
 
@@ -198,15 +194,15 @@ test "P1-07 restore_pending_trees reports failure when parked backup vanished an
         let plugins_dir = "${root}/plugins"
         let target = "${plugins_dir}/FailPlug"
         let backup = "${plugins_dir}/.FailPlug.previous-missing"
-        let journal_path = "${plugins_dir}/${plugins.journal_file_name("FailPlug".clone())}"
+        let journal_path = "${plugins_dir}/${plugins.journal_file_name("FailPlug")}"
         lcr_plugin_tree(target.clone(), "FailPlug", "2.0.0", "new-id")?
-        let j = match plugins.begin("FailPlug".clone(), "cand-rev".clone(), "new-id".clone(), .Some(".FailPlug.previous-missing".clone()), true) {
+        let j = match plugins.begin("FailPlug", "cand-rev", "new-id", .Some(".FailPlug.previous-missing"), true) {
             .Ok(j) => j,
             .Err(_) => { assert false; return }
         }
         lcr_write_journal(plugins_dir.clone(), j.clone())?
         let pending = PendingReplacement {
-            directory: "FailPlug".clone(),
+            directory: "FailPlug",
             target_path: target.clone(),
             backup_path: backup.clone(),
             journal_path: journal_path.clone(),

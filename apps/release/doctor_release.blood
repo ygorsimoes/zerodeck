@@ -2,6 +2,19 @@
 /// consistency and detached signature checks.
 namespace release
 
+/// Why `zerodeck-release doctor` could not complete its input checks.
+@derive(Eq, Show)
+pub enum DoctorError {
+    Invalid { message: str },
+}
+
+/// Human-readable message for a release-doctor failure.
+pub fn DoctorError.message(e: DoctorError) -> str {
+    match e {
+        .Invalid { message } => message.clone(),
+    }
+}
+
 /// Inputs for `run_release_doctor`: dist layout checks and optional descriptor signature checks.
 pub struct ReleaseDoctorOptions {
     pub dist: Option<str>,
@@ -14,21 +27,24 @@ pub struct ReleaseDoctorOptions {
 
 /// Runs release diagnostics; `dist` requires `tag`, and any signature option requires all three
 /// of descriptor, signature and trusted root.
-pub fn run_release_doctor(opts: ReleaseDoctorOptions) -> Result<DoctorReport, str>
-    needs { std.sys.Fs, trust_crypto.SodiumHost }
+priv fn run_release_doctor(opts: ReleaseDoctorOptions) -> DoctorReport
+    needs { std.sys.Fs, trust_crypto.SodiumHost } fails { DoctorError }
 {
     let checks: Vec<Check> = []
     match opts.dist {
         .Some(dist) => {
             let tag: str = match opts.tag {
                 .Some(t) => t,
-                .None => return .Err("doctor --dist requires --tag"),
+                .None => fail DoctorError.Invalid { message: "doctor --dist requires --tag" },
             }
-            let _ = ReleaseTag.parse(tag.clone())?
+            match ReleaseTag.parse(tag.clone()) {
+                .Ok(_) => {}
+                .Err(e) => fail DoctorError.Invalid { message: e },
+            }
             let entries = try {
                 std.sys.Fs.list(dist.clone())?
             } catch {
-                err => return .Err("cannot list ${dist}: ${err.kind}"),
+                err => fail DoctorError.Invalid { message: "cannot list ${dist}: ${err.kind}" },
             }
             let names: Vec<str> = []
             for entry in entries {
@@ -42,10 +58,12 @@ pub fn run_release_doctor(opts: ReleaseDoctorOptions) -> Result<DoctorReport, st
 
             // SHA256SUMS.txt entries and exact set.
             let sums_path: str = path_join(dist.clone(), SUMS.clone())
-            let sums_check: Check = match read_small_text(sums_path) {
+            let sums_text_res: Result<str, str> = try { .Ok(read_small_text(sums_path)?) } catch { e => .Err(DoctorError.message(e)) }
+            let sums_check: Check = match sums_text_res {
                 .Ok(text) => {
-                    let manual_name: str = manual_asset_name(tag.clone(), "x86_64".clone())
-                    match parse_checksums_text(text, manual_name) {
+                    let manual_name: str = manual_asset_name(tag.clone(), "x86_64")
+                    let parsed_res: Result<Vec<ChecksumEntry>, str> = try { .Ok(parse_checksums_text(text, manual_name)?) } catch { e => .Err(ManifestError.message(e)) }
+                    match parsed_res {
                         .Ok(entries) => {
                             let listed: Vec<str> = []
                             for e in entries {
@@ -58,7 +76,7 @@ pub fn run_release_doctor(opts: ReleaseDoctorOptions) -> Result<DoctorReport, st
                                 let mismatch: str = ""
                                 let verified: u64 = 0u64
                                 for e in entries {
-                                    let p: str = path_join(dist.clone(), e.name.clone())
+                                    let p: str = path_join(dist, e.name.clone())
                                     match sha256_file(p.clone()) {
                                         .Ok(actual) => {
                                             if actual != e.digest {
@@ -91,7 +109,8 @@ pub fn run_release_doctor(opts: ReleaseDoctorOptions) -> Result<DoctorReport, st
             checks.push(sums_check)
 
             // install.sh.sha256 digest.
-            let install_check: Check = match read_small_text(path_join(dist.clone(), INSTALL_CHECKSUM.clone())) {
+            let install_text_res: Result<str, str> = try { .Ok(read_small_text(path_join(dist.clone(), INSTALL_CHECKSUM.clone()))?) } catch { e => .Err(DoctorError.message(e)) }
+            let install_check: Check = match install_text_res {
                 .Ok(text) => {
                     let trimmed: str = text.trim().clone()
                     let ws: u64 = 0u64
@@ -115,14 +134,18 @@ pub fn run_release_doctor(opts: ReleaseDoctorOptions) -> Result<DoctorReport, st
             checks.push(install_check)
 
             // Candidate manifest consistency (tag, releaseId, exact table, digests and sizes).
-            let candidate_check: Check = match read_small_text(path_join(dist.clone(), CANDIDATE.clone())) {
-                .Ok(text) => match parse_candidate_release_id(text) {
-                    .Ok(release_id) => match validate_dist(dist.clone(), tag.clone(), release_id) {
-                        .Ok(_) => check_candidate_manifest(true, "schema 1, tag ${tag}, ${release_id}"),
+            let candidate_text_res: Result<str, str> = try { .Ok(read_small_text(path_join(dist.clone(), CANDIDATE.clone()))?) } catch { e => .Err(DoctorError.message(e)) }
+            let candidate_check: Check = match candidate_text_res {
+                .Ok(text) => {
+                    let release_id_res: Result<u64, str> = try { Result.Ok(parse_candidate_release_id(text)?) } catch { e => Result.Err(DoctorError.message(e)) }
+                    match release_id_res {
+                        .Ok(release_id) => match validate_dist(dist.clone(), tag.clone(), release_id) {
+                            .Ok(_) => check_candidate_manifest(true, "schema 1, tag ${tag}, ${release_id}"),
+                            .Err(err) => check_candidate_manifest(false, err),
+                        },
                         .Err(err) => check_candidate_manifest(false, err),
-                    },
-                    .Err(err) => check_candidate_manifest(false, err),
-                },
+                    }
+                }
                 .Err(err) => check_candidate_manifest(false, err),
             }
             checks.push(candidate_check)
@@ -135,20 +158,21 @@ pub fn run_release_doctor(opts: ReleaseDoctorOptions) -> Result<DoctorReport, st
     if have_sig {
         let desc: str = match opts.descriptor {
             .Some(p) => p,
-            .None => return .Err("doctor signature check requires --descriptor <PATH>"),
+            .None => fail DoctorError.Invalid { message: "doctor signature check requires --descriptor <PATH>" },
         }
         let sig: str = match opts.signature {
             .Some(p) => p,
-            .None => return .Err("doctor signature check requires --signature <PATH>"),
+            .None => fail DoctorError.Invalid { message: "doctor signature check requires --signature <PATH>" },
         }
         let root: str = match opts.trusted_root {
             .Some(p) => p,
-            .None => return .Err("doctor signature check requires --trusted-root <PATH>"),
+            .None => fail DoctorError.Invalid { message: "doctor signature check requires --trusted-root <PATH>" },
         }
         let sig_check: Check = match verify_document_file(desc.clone(), sig, root) {
             .Ok(()) => {
                 // When the document is a ReleaseDescriptor, also apply the consumer identity checks.
-                match read_small_text(desc.clone()) {
+                let desc_text_res: Result<str, str> = try { .Ok(read_small_text(desc.clone())?) } catch { e => .Err(DoctorError.message(e)) }
+                match desc_text_res {
                     .Ok(text) => match parse_release_descriptor(text.clone()) {
                         .Ok(d) => {
                             let bytes_len: u64 = text.len
@@ -167,40 +191,40 @@ pub fn run_release_doctor(opts: ReleaseDoctorOptions) -> Result<DoctorReport, st
         checks.push(sig_check)
     }
 
-    .Ok(DoctorReport { checks })
+    DoctorReport { checks }
 }
 
-priv fn read_small_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+priv fn read_small_text(path: str) -> str needs { std.sys.Fs } fails { DoctorError } {
     let bytes: std.bytes.Bytes = try {
         std.sys.Fs.read_regular_bounded_nofollow(path.clone(), 4_194_304u64)?
     } catch {
-        err => return .Err("cannot read ${path}: ${err.kind}"),
+        err => fail DoctorError.Invalid { message: "cannot read ${path}: ${err.kind}" },
     }
     try {
-        .Ok(std.bytes.to_str(bytes.view_of())?)
+        std.bytes.to_str(bytes.view_of())?
     } catch {
-        std.Malformed { .. } => .Err("${path} is not UTF-8"),
+        std.Malformed { .. } => fail DoctorError.Invalid { message: "${path} is not UTF-8" },
     }
 }
 
-priv fn parse_candidate_release_id(text: str) -> Result<u64, str> {
+priv fn parse_candidate_release_id(text: str) -> u64 fails { DoctorError } {
     let doc: std.json.Value = try {
         std.json.Value.parse_bytes(text)?
     } catch {
-        std.json.Bad { .. } => return .Err("candidate.json is not valid JSON"),
+        std.json.Bad { .. } => fail DoctorError.Invalid { message: "candidate.json is not valid JSON" },
     }
     match doc.get_view("releaseId") {
         .Some(std.json.Value.Number { value }) => {
             let parsed: Option<u64> = try {
                 .Some(std.num.parse_u64(value.text.clone())?)
             } catch {
-                _ => .None,
+                std.Overflow { .. } | std.Malformed { .. } => .None,
             }
             match parsed {
-                .Some(n) => .Ok(n),
-                .None => .Err("candidate.json has no numeric releaseId"),
+                .Some(n) => n,
+                .None => fail DoctorError.Invalid { message: "candidate.json has no numeric releaseId" },
             }
         }
-        _ => .Err("candidate.json has no numeric releaseId"),
+        _ => fail DoctorError.Invalid { message: "candidate.json has no numeric releaseId" },
     }
 }

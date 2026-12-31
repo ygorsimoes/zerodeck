@@ -146,7 +146,7 @@ test "dashboard qam tab Enter loads QAM via the controller and returns to the fr
 }
 
 test "dashboard --json returns the status snapshot before or after subcommand" {
-    let allowed = match parse(["--root".clone(), "/tmp/zd-root".clone(), "dashboard".clone(), "--json".clone()]) {
+    let allowed = match parse(["--root", "/tmp/zd-root", "dashboard", "--json"]) {
         .Ok(cmd) => cmd,
         .Err(_) => {
             assert false
@@ -157,14 +157,14 @@ test "dashboard --json returns the status snapshot before or after subcommand" {
         .Dashboard { flags } => assert flags.json && !flags.json_before,
         _ => assert false,
     }
-    match parse(["--json".clone(), "dashboard".clone()]) {
+    match parse(["--json", "dashboard"]) {
         .Ok(cmd) => match cmd {
             .Dashboard { flags } => assert flags.json && flags.json_before,
             _ => assert false,
         },
         .Err(_) => assert false,
     }
-    match parse(["dashboard".clone(), "--json".clone()]) {
+    match parse(["dashboard", "--json"]) {
         .Ok(cmd) => match cmd {
             .Dashboard { flags } => assert flags.json,
             _ => assert false,
@@ -180,7 +180,7 @@ test "dashboard --json delegates the snapshot to the controller status query" {
         let root = std.r#test.TempDir.path(td).clone()
         let script = std.path.join(root.clone(), "zerodeckctl")
         dash_write_exec(script.clone(), DASH_SCRIPT.clone())?
-        let cmd = match parse(["--root".clone(), root.clone(), "--controller".clone(), script.clone(), "dashboard".clone(), "--json".clone()]) {
+        let cmd = match parse(["--root", root.clone(), "--controller", script.clone(), "dashboard", "--json"]) {
             .Ok(c) => c,
             .Err(_) => {
                 assert false
@@ -204,7 +204,7 @@ test "dashboard --json delegates the snapshot to the controller status query" {
 
 test "dashboard without a terminal is rejected before raw mode or controller access" {
     provide { std.sys.Stdio.Null, std.sys.Process.Test, std.sys.SystemEnv, TtyFake } {
-    let flags = dash_flags("/tmp/zd-dash-noroot".clone(), "/tmp/zd-dash-noctl".clone())
+    let flags = dash_flags("/tmp/zd-dash-noroot", "/tmp/zd-dash-noctl")
     let env = TargetEnv {
         euid: 0u32,
         ready_url: DEFAULT_READY_URL.clone(),

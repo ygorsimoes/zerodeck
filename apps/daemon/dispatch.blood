@@ -8,23 +8,45 @@
 /// with `RouteNotFoundError`.
 namespace daemon
 
+priv fn dispatch_bytes_str(move out: std.bytes.Bytes) -> str {
+    (out.into_str() ?? "")
+}
+
 /// Encodes a `REPLY` (`type: 1`) envelope using the exact Rust wire format.
-pub fn encode_ws_reply(id: u64, result_json: str) -> str {
-    "{\"type\":${replay.WS_CODE_REPLY},\"id\":${id},\"result\":${result_json}}"
+priv fn encode_ws_reply(id: u64, result_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(result_json.len() + 48u64)
+    out.push_str("{\"type\":${replay.WS_CODE_REPLY},\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"result\":")
+    out.push_str(result_json)
+    out.push_byte(125u8)
+    dispatch_bytes_str(move out)
 }
 
 /// Encodes an `ERROR` (`type: -1`) envelope matching `WsErrorDetail` (`{name,error,traceback}`).
-pub fn encode_ws_error(id: u64, name: str, message: str) -> str {
-    "{\"type\":${replay.WS_CODE_ERROR},\"id\":${id},\"error\":{\"name\":${std.json.encode(name)},\"error\":${std.json.encode(message)},\"traceback\":null}}"
+priv fn encode_ws_error(id: u64, name: str, message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64 + name.len() + message.len())
+    out.push_str("{\"type\":${replay.WS_CODE_ERROR},\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"error\":{\"name\":")
+    std.json.push_str(mut out, name)
+    out.push_str(",\"error\":")
+    std.json.push_str(mut out, message)
+    out.push_str(",\"traceback\":null}}")
+    dispatch_bytes_str(move out)
 }
 
 /// Encodes a `DISCARD` (`type: 2`) envelope.
-pub fn encode_ws_discard(id: u64) -> str {
-    "{\"type\":${replay.WS_CODE_DISCARD},\"id\":${id}}"
+priv fn encode_ws_discard(id: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    out.push_str("{\"type\":${replay.WS_CODE_DISCARD},\"id\":")
+    out.push_u64(id)
+    out.push_byte(125u8)
+    dispatch_bytes_str(move out)
 }
 
 /// Renders a `replay.ReplyFrame` back into a wire JSON envelope.
-pub fn encode_reply_frame(frame: replay.ReplyFrame) -> str {
+priv fn encode_reply_frame(frame: replay.ReplyFrame) -> str {
     match frame {
         .Reply { id, result_json } => encode_ws_reply(id, result_json),
         .Error { id, name, message } => encode_ws_error(id, name, message),
@@ -42,7 +64,7 @@ pub struct ParsedCall {
 
 /// One decoded inbound WebSocket message.
 @derive(Eq)
-pub enum ParsedInbound {
+priv enum ParsedInbound {
     Call { call: ParsedCall },
     Ack { id: u64 },
     FullSync { calls: Vec<ParsedCall> },
@@ -50,51 +72,31 @@ pub enum ParsedInbound {
 }
 
 /// Parses one inbound `/ws` text frame into a typed `ParsedInbound` message using
-/// `contracts.wire.parse_client_message` as the single wire-contract authority.
-pub fn parse_ws_inbound(text: str) -> ParsedInbound {
-    match contracts.wire.parse_client_message(text) {
-        .Ok(.Call { id, route, args }) => {
+/// `contracts.wire.parse_client_message_raw` as the single-pass wire authority; `args` are
+/// forwarded as raw JSON slices without re-encoding.
+priv fn parse_ws_inbound(text: str) -> ParsedInbound {
+    match contracts.wire.parse_client_message_raw(text) {
+        .Ok(.Call { id, route, args_json }) => {
             if route.len() == 0u64 {
                 return .Invalid { id, code: 0i16, message: "CALL missing route" }
             }
-            let args_json = std.json.encode(args)
             .Call { call: ParsedCall { id, route, args_json } }
         }
         .Ok(.ReceivedResponse { id }) => .Ack { id },
-        .Ok(.FullSync { messages }) => {
-            let calls = Vec.with_capacity<ParsedCall>(messages.len())
-            for item in messages {
+        .Ok(.FullSync { calls }) => {
+            let out = Vec.with_capacity<ParsedCall>(calls.len())
+            for item in move calls {
                 if item.route.len() == 0u64 {
                     return .Invalid { id: item.id, code: 4i16, message: "call payload missing route" }
                 }
-                calls.push(ParsedCall {
+                out.push(ParsedCall {
                     id: item.id,
-                    route: item.route.clone(),
-                    args_json: std.json.encode(item.args),
+                    route: item.route,
+                    args_json: item.args_json,
                 })
             }
-            .FullSync { calls }
+            .FullSync { calls: out }
         }
-        .Ok(.Error { id, .. }) => .Invalid {
-            id,
-            code: replay.WS_CODE_ERROR,
-            message: "unexpected message direction for type code: -1",
-        },
-        .Ok(.Reply { id, .. }) => .Invalid {
-            id,
-            code: replay.WS_CODE_REPLY,
-            message: "unexpected message direction for type code: 1",
-        },
-        .Ok(.Discard { id }) => .Invalid {
-            id,
-            code: replay.WS_CODE_DISCARD,
-            message: "unexpected message direction for type code: 2",
-        },
-        .Ok(.Event { .. }) => .Invalid {
-            id: 0u64,
-            code: replay.WS_CODE_EVENT,
-            message: "unexpected message direction for type code: 5",
-        },
         .Err(.InvalidJson(detail)) => .Invalid { id: 0u64, code: -1i16, message: detail },
         .Err(.MissingMessageType) => .Invalid { id: 0u64, code: -1i16, message: "missing or non-integer type" },
         .Err(.UnknownMessageType(code)) => .Invalid {
@@ -123,18 +125,24 @@ pub struct OutboundWs {
 
 /// Explicit delivery origin/destination for an admitted RPC call.
 @derive(Eq)
-pub enum CallOrigin {
+priv enum CallOrigin {
     Ws { token_raw: u64 },
     Http { call_id: u64 },
 }
 
 /// Converts a `replay.ReplyFrame` into the legacy HTTP JSON status/body pair.
-pub fn backend_frame_reply(frame: replay.ReplyFrame) -> gateway_http.PluginCallHttpReply {
+priv fn backend_frame_reply(frame: replay.ReplyFrame) -> gateway_http.PluginCallHttpReply {
     match frame {
-        .Reply { id: _, result_json } => gateway_http.PluginCallHttpReply {
-            status: 200u16,
-            body: "{\"success\":true,\"result\":${result_json}}",
-        },
+        .Reply { id: _, result_json } => {
+            let out = std.bytes.Bytes.with_capacity(result_json.len() + 32u64)
+            out.push_str("{\"success\":true,\"result\":")
+            out.push_str(result_json)
+            out.push_byte(125u8)
+            gateway_http.PluginCallHttpReply {
+                status: 200u16,
+                body: dispatch_bytes_str(move out),
+            }
+        }
         .Error { id: _, name, message } => backend_error_reply(name, message),
         .Discard { id: _ } => gateway_http.PluginCallHttpReply {
             status: 503u16,
@@ -143,32 +151,38 @@ pub fn backend_frame_reply(frame: replay.ReplyFrame) -> gateway_http.PluginCallH
     }
 }
 
+priv fn backend_error_body(message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(message.len() + 40u64)
+    out.push_str("{\"success\":false,\"result\":")
+    std.json.push_str(mut out, message)
+    out.push_byte(125u8)
+    dispatch_bytes_str(move out)
+}
+
 /// Maps a typed RPC error `(name, message)` into the legacy HTTP status/body contract.
-pub fn backend_error_reply(name: str, message: str) -> gateway_http.PluginCallHttpReply {
-    let msg_json = std.json.encode(message.clone())
-    let name_json = std.json.encode(name.clone())
+priv fn backend_error_reply(name: str, message: str) -> gateway_http.PluginCallHttpReply {
     if name == "CallTimeoutError" {
         return gateway_http.PluginCallHttpReply {
             status: 504u16,
-            body: "{\"success\":false,\"result\":${msg_json}}",
+            body: backend_error_body(message),
         }
     }
     if name == "PluginNotFoundError" {
         return gateway_http.PluginCallHttpReply {
             status: 404u16,
-            body: "{\"success\":false,\"result\":${msg_json}}",
+            body: backend_error_body(message),
         }
     }
     if name == "ValueError" {
         return gateway_http.PluginCallHttpReply {
             status: 400u16,
-            body: "{\"success\":false,\"result\":${msg_json}}",
+            body: backend_error_body(message),
         }
     }
     if name == "TooManyPendingCalls" {
         return gateway_http.PluginCallHttpReply {
             status: 413u16,
-            body: "{\"success\":false,\"result\":${msg_json}}",
+            body: backend_error_body(message),
         }
     }
     if name == "PluginDisabledError"
@@ -181,13 +195,19 @@ pub fn backend_error_reply(name: str, message: str) -> gateway_http.PluginCallHt
     {
         return gateway_http.PluginCallHttpReply {
             status: 503u16,
-            body: "{\"success\":false,\"result\":${msg_json}}",
+            body: backend_error_body(message),
         }
     }
     // Python plugin exception from the worker: Rust returns 200 with a typed failure object.
+    let out = std.bytes.Bytes.with_capacity(64u64 + name.len() + message.len())
+    out.push_str("{\"success\":false,\"result\":{\"name\":")
+    std.json.push_str(mut out, name)
+    out.push_str(",\"error\":")
+    std.json.push_str(mut out, message)
+    out.push_str(",\"traceback\":null}}")
     gateway_http.PluginCallHttpReply {
         status: 200u16,
-        body: "{\"success\":false,\"result\":{\"name\":${name_json},\"error\":${msg_json},\"traceback\":null}}",
+        body: dispatch_bytes_str(move out),
     }
 }
 
@@ -223,7 +243,7 @@ pub fn CallCoordinator.live_client_calls(coord: CallCoordinator, plugin_name: st
 }
 
 /// Server-side call deadline budget for `route` (60 s for plugin RPC, 30 min for install/uninstall).
-pub fn call_timeout_ns_for_route(route: str) -> u64 {
+priv fn call_timeout_ns_for_route(route: str) -> u64 {
     if route == "loader/install_plugin"
         || route == "utilities/install_plugin"
         || route == "loader/uninstall_plugin"
@@ -238,7 +258,7 @@ pub fn call_timeout_ns_for_route(route: str) -> u64 {
 /// Saturating-adds `encoded_bytes` per plugin, and either increments the active count plus
 /// `pending_ipc_index` when `ipc_id` is non-empty or the waiting count for calls without an IPC
 /// id yet.
-pub fn pending_index_add_entry(
+priv fn pending_index_add_entry(
     mut coord: CallCoordinator,
     idx: u64,
     ipc_id: str,
@@ -325,7 +345,7 @@ priv fn find_pending_by_ipc(
     let n = coord.pending.len()
     for i in 0u64..n {
         if coord.pending[i].ipc_id == ipc_id {
-            match plugin_name_opt.clone() {
+            match plugin_name_opt {
                 .Some(pname) => if coord.pending[i].plugin_name == pname { return .Some(i) },
                 .None => return .Some(i),
             }
@@ -343,7 +363,7 @@ priv fn emit_completion(
     if entry.http_call_id is .Some(cid) {
         coord.completed_http_rpcs.push(gateway_http.CompletedHttpRpc {
             call_id: cid,
-            reply: backend_frame_reply(frame.clone()),
+            reply: backend_frame_reply(frame),
         })
     }
     if !entry.subscribers.is_empty() {
@@ -359,7 +379,7 @@ priv fn estimate_ipc_line_bytes(method_name: str, args_json: str) -> u64 {
 }
 
 /// One promoted call ready to be written to its plugin worker.
-pub struct PluginInvocation {
+priv struct PluginInvocation {
     pub ipc_id: str,
     pub plugin_name: str,
     pub method_name: str,
@@ -377,9 +397,9 @@ pub struct PluginInstallReservation {
 }
 
 /// Stable structured log event and schema for the daemon counters snapshot (F37).
-pub const EVENT_COUNTERS_SNAPSHOT: str = "counters.snapshot"
+priv const EVENT_COUNTERS_SNAPSHOT: str = "counters.snapshot"
 /// Version of the counters snapshot log schema; bump when fields change.
-pub const COUNTERS_SNAPSHOT_SCHEMA: u64 = 1u64
+priv const COUNTERS_SNAPSHOT_SCHEMA: u64 = 1u64
 
 /// Minimal daemon failure/saturation counters for paths changed in this review pass.
 ///
@@ -431,7 +451,7 @@ pub fn DaemonCounters.record_settings_persist_failure(mut c: DaemonCounters, det
 }
 
 /// Records a mutating route failure carrying the stable uninstall/settings telemetry codes.
-pub fn DaemonCounters.record_route_error(mut c: DaemonCounters, route: str, message: str) {
+priv fn DaemonCounters.record_route_error(mut c: DaemonCounters, route: str, message: str) {
     if route == "loader/uninstall_plugin" && message.contains(CODE_UNINSTALL_PARTIAL_PURGE) {
         c.uninstall_partial_purge = c.uninstall_partial_purge + 1u64
     }
@@ -466,8 +486,17 @@ pub fn DaemonCounters.record_reactor_fatal(mut c: DaemonCounters, component: str
 }
 
 /// Pure formatter for the shutdown counters snapshot (stable keys, bounded numeric values only).
-pub fn format_counters_snapshot(c: DaemonCounters) -> str {
+priv fn format_counters_snapshot(c: DaemonCounters) -> str {
     "zerodeckd event=${EVENT_COUNTERS_SNAPSHOT} schema=${COUNTERS_SNAPSHOT_SCHEMA} uninstall_partial_purge=${c.uninstall_partial_purge} settings_persist_failed=${c.settings_persist_failed} settings_persist_indeterminate=${c.settings_persist_indeterminate} reactor_fatal_http=${c.reactor_fatal_http} reactor_fatal_ws=${c.reactor_fatal_ws} ws_connection_rejected=${c.ws_connection_rejected} ws_detach_item_rejected=${c.ws_detach_item_rejected} ws_rejected_bytes=${c.ws_rejected_bytes} ws_frame_rejected=${c.ws_frame_rejected} worker_call_timeouts=${c.worker_call_timeouts} worker_degraded_transitions=${c.worker_degraded_transitions} worker_degraded_current=${c.worker_degraded_current} worker_orphaned_calls=${c.worker_orphaned_calls}"
+}
+
+/// A `loader/set_setting` call whose reply waits for the durable background flush of the
+/// snapshot that covers `revision`.
+priv struct PendingSettingsAck {
+    pub id: u64,
+    pub key: replay.DedupKey,
+    pub subscribers: Vec<u64>,
+    pub revision: u64,
 }
 
 /// Daemon-side replay cache + pending IPC call table.
@@ -481,6 +510,10 @@ pub struct CallCoordinator {
     /// In-memory `loader.json` settings object (JSON text, root object).
     pub settings_json: str,
     pub settings_dirty: bool,
+    /// Monotonic token bumped on every settings mutation so stale async writes cannot win.
+    pub settings_revision: u64,
+    /// Deferred `loader/set_setting` replies awaiting durable writer confirmation.
+    pub pending_settings_acks: Vec<PendingSettingsAck>,
     pub disabled_plugins: Vec<str>,
     pub plugin_order: Vec<str>,
     pub version: str,
@@ -568,6 +601,8 @@ pub struct CallCoordinator {
     pub pending_waiting_count: u64,
     /// Minimal failure/saturation counters snapshot holder (F37).
     pub counters: DaemonCounters,
+    /// Monotonic timestamp of the latest reactor turn (updated by worker degradation tracking).
+    pub last_reactor_now_ns: u64,
 }
 
 /// Creates a new `CallCoordinator` with default replay limits.
@@ -581,6 +616,8 @@ pub fn CallCoordinator.new() -> CallCoordinator {
         inventory_revision: 1u64,
         settings_json: "{}",
         settings_dirty: false,
+        settings_revision: 0u64,
+        pending_settings_acks: Vec.new<PendingSettingsAck>(),
         disabled_plugins: Vec.new<str>(),
         plugin_order: Vec.new<str>(),
         version: contracts.version.DECLARED_VERSION,
@@ -617,7 +654,7 @@ pub fn CallCoordinator.new() -> CallCoordinator {
         admin_authorization: "cli-only",
         admin_capabilities: Vec.new<str>(),
         admin_last_plan_ns: 0u64,
-        systemctl_path: "systemctl".clone(),
+        systemctl_path: "systemctl",
         fetch_config_override: Option<gateway_fetch.FetchConfig>.None,
         cef_instance: "",
         cef_machine: .None,
@@ -639,6 +676,7 @@ pub fn CallCoordinator.new() -> CallCoordinator {
         pending_ipc_index: std.Map.new<str, u64>(),
         pending_waiting_count: 0u64,
         counters: DaemonCounters.new(),
+        last_reactor_now_ns: 0u64,
     }
 }
 
@@ -659,6 +697,8 @@ pub fn CallCoordinator.with_limits(
         inventory_revision: 1u64,
         settings_json: "{}",
         settings_dirty: false,
+        settings_revision: 0u64,
+        pending_settings_acks: Vec.new<PendingSettingsAck>(),
         disabled_plugins: Vec.new<str>(),
         plugin_order: Vec.new<str>(),
         version: contracts.version.DECLARED_VERSION,
@@ -695,7 +735,7 @@ pub fn CallCoordinator.with_limits(
         admin_authorization: "cli-only",
         admin_capabilities: Vec.new<str>(),
         admin_last_plan_ns: 0u64,
-        systemctl_path: "systemctl".clone(),
+        systemctl_path: "systemctl",
         fetch_config_override: Option<gateway_fetch.FetchConfig>.None,
         cef_instance: "",
         cef_machine: .None,
@@ -717,6 +757,7 @@ pub fn CallCoordinator.with_limits(
         pending_ipc_index: std.Map.new<str, u64>(),
         pending_waiting_count: 0u64,
         counters: DaemonCounters.new(),
+        last_reactor_now_ns: 0u64,
     }
 }
 
@@ -744,6 +785,9 @@ pub enum DispatchAction {
         req: InstallRequest,
         key: replay.DedupKey,
     },
+    /// `loader/set_setting` was applied in memory; its reply is deferred until the background
+    /// writer confirms the durable flush (or reports terminal failure).
+    DeferredSettingsAck,
 }
 
 priv fn add_subscriber(mut pending: Vec<PendingCall>, key: replay.DedupKey, token_raw: u64) {
@@ -763,6 +807,56 @@ priv fn add_subscriber(mut pending: Vec<PendingCall>, key: replay.DedupKey, toke
             return
         }
     }
+}
+
+priv fn add_settings_ack_subscriber(mut coord: CallCoordinator, key: replay.DedupKey, token_raw: u64) {
+    let n = coord.pending_settings_acks.len()
+    for i in 0u64..n {
+        if coord.pending_settings_acks[i].key == key {
+            let exists = false
+            for s in coord.pending_settings_acks[i].subscribers.clone() {
+                if s == token_raw {
+                    exists = true
+                }
+            }
+            if !exists {
+                coord.pending_settings_acks[i].subscribers.push(token_raw)
+            }
+            return
+        }
+    }
+}
+
+/// Completes deferred `loader/set_setting` replies whose revision is covered by `up_to_revision`,
+/// caching the frame and queueing outbound WS replies on `coord.deferred_ws_outputs`.
+pub fn CallCoordinator.complete_pending_settings_acks(
+    mut coord: CallCoordinator,
+    now_ns: u64,
+    up_to_revision: u64,
+    ok: bool,
+    err_msg: str,
+) {
+    let kept = Vec.new<PendingSettingsAck>()
+    let done = std.mem.replace<Vec<PendingSettingsAck>>(mut coord.pending_settings_acks, Vec.new<PendingSettingsAck>())
+    for ack in move done {
+        if ack.revision <= up_to_revision {
+            let frame = if ok {
+                replay.ReplyFrame.Reply { id: ack.id, result_json: "true" }
+            } else {
+                replay.ReplyFrame.Error { id: ack.id, name: "BackendError", message: err_msg.clone() }
+            }
+            let _ = coord.cache.complete(now_ns, ack.key, frame)
+            if !ack.subscribers.is_empty() {
+                let wire = encode_reply_frame(frame)
+                for tok in ack.subscribers {
+                    coord.deferred_ws_outputs.push(OutboundWs { token_raw: tok, text: wire.clone() })
+                }
+            }
+        } else {
+            kept.push(ack)
+        }
+    }
+    coord.pending_settings_acks = kept
 }
 
 /// Checks whether `loader/get_plugins` requested `{ "include_revision": true }`.
@@ -789,58 +883,141 @@ priv fn wants_include_revision(args_json: str) -> bool {
 
 /// Parses plugin RPC arguments for both `loader/call_plugin_method` (positional args array) and
 /// `loader/call_legacy_plugin_method` (optional kwargs object). Returns
-/// `(plugin_name, method_name, forwarded_args_json, legacy)`.
-pub fn parse_plugin_rpc_args(legacy_call: bool, args_json: str) -> Result<(str, str, str, bool), (str, str)> {
-    let parsed = match (try std.json.Value.parse(args_json)) {
-        .Ok(v) => v,
+/// `(plugin_name, method_name, forwarded_args_json, legacy)`. Uses a single-pass `Pull` parser
+/// and forwards the remaining argument values as raw JSON slices without re-encoding.
+priv fn parse_plugin_rpc_args(legacy_call: bool, args_json: str) -> Result<(str, str, str, bool), (str, str)> {
+    let p = std.json.Pull.new(args_json)
+    let root_kind = match (try p.peek_kind()) {
+        .Ok(k) => k,
         .Err(_) => return .Err(("ValueError", "invalid args JSON")),
     }
-    let .List(items) = parsed else {
+    if !(root_kind is .Array) {
+        match (try p.skip_value()) {
+            .Ok(()) => {}
+            .Err(_) => return .Err(("ValueError", "invalid args JSON")),
+        }
+        if !p.at_end() {
+            return .Err(("ValueError", "invalid args JSON"))
+        }
         return .Err(("ValueError", "args must be a JSON array"))
     }
-    if items.len() < 1u64 {
+    match (try p.enter_array()) {
+        .Ok(()) => {}
+        .Err(_) => return .Err(("ValueError", "invalid args JSON")),
+    }
+    let plugin_name = ""
+    let plugin_ok = false
+    let method_name = ""
+    let method_ok = false
+    let legacy_args = "{}"
+    let legacy_bad = false
+    let rest = std.bytes.Bytes.with_capacity(args_json.len() + 2u64)
+    if !legacy_call {
+        rest.push_byte(91u8)
+    }
+    let rest_count = 0u64
+    let index = 0u64
+    loop {
+        let next = match (try p.next_elem_kind()) {
+            .Ok(n) => n,
+            .Err(_) => return .Err(("ValueError", "invalid args JSON")),
+        }
+        let .Some(kind) = next else {
+            break
+        }
+        if index == 0u64 {
+            if kind is .Str {
+                match (try p.read_str()) {
+                    .Ok(s) => {
+                        plugin_name = s
+                        plugin_ok = true
+                    }
+                    .Err(_) => return .Err(("ValueError", "invalid args JSON")),
+                }
+            } else {
+                match (try p.skip_value()) {
+                    .Ok(()) => {}
+                    .Err(_) => return .Err(("ValueError", "invalid args JSON")),
+                }
+            }
+        } else if index == 1u64 {
+            if kind is .Str {
+                match (try p.read_str()) {
+                    .Ok(s) => {
+                        method_name = s
+                        method_ok = true
+                    }
+                    .Err(_) => return .Err(("ValueError", "invalid args JSON")),
+                }
+            } else {
+                match (try p.skip_value()) {
+                    .Ok(()) => {}
+                    .Err(_) => return .Err(("ValueError", "invalid args JSON")),
+                }
+            }
+        } else if legacy_call {
+            if index == 2u64 {
+                if kind is .Null {
+                    match (try p.skip_value()) {
+                        .Ok(()) => {}
+                        .Err(_) => return .Err(("ValueError", "invalid args JSON")),
+                    }
+                } else if kind is .Object {
+                    let raw = match (try p.read_raw()) {
+                        .Ok(r) => r,
+                        .Err(_) => return .Err(("ValueError", "invalid args JSON")),
+                    }
+                    legacy_args = std.text.from_utf8_lossy(raw)
+                } else {
+                    legacy_bad = true
+                    match (try p.skip_value()) {
+                        .Ok(()) => {}
+                        .Err(_) => return .Err(("ValueError", "invalid args JSON")),
+                    }
+                }
+            } else {
+                match (try p.skip_value()) {
+                    .Ok(()) => {}
+                    .Err(_) => return .Err(("ValueError", "invalid args JSON")),
+                }
+            }
+        } else {
+            let raw = match (try p.read_raw()) {
+                .Ok(r) => r,
+                .Err(_) => return .Err(("ValueError", "invalid args JSON")),
+            }
+            if rest_count > 0u64 {
+                rest.push_byte(44u8)
+            }
+            rest.push_bytes(raw)
+            rest_count = rest_count + 1u64
+        }
+        index = index + 1u64
+    }
+    if !p.at_end() {
+        return .Err(("ValueError", "invalid args JSON"))
+    }
+    if !plugin_ok {
         return .Err(("ValueError", "missing plugin_name argument"))
     }
-    let .Some(plugin_name) = items[0u64].as_str() else {
-        return .Err(("ValueError", "missing plugin_name argument"))
-    }
-    if items.len() < 2u64 {
-        return .Err(("ValueError", "missing method_name argument"))
-    }
-    let .Some(method_name) = items[1u64].as_str() else {
+    if !method_ok {
         return .Err(("ValueError", "missing method_name argument"))
     }
     if plugin_name.len() == 0u64 || method_name.len() == 0u64 || method_name.byte(0u64) == 95u8 {
         return .Err(("PermissionError", "cannot call private or empty plugin method `${method_name}`"))
     }
     if legacy_call {
-        if items.len() < 3u64 {
-            return .Ok((plugin_name.clone(), method_name.clone(), "{}".clone(), true))
+        if legacy_bad {
+            return .Err(("ValueError", "legacy plugin call kwargs must be a JSON object"))
         }
-        let third = items[2u64].clone()
-        if third is .Null {
-            return .Ok((plugin_name.clone(), method_name.clone(), "{}".clone(), true))
-        }
-        if third is .Object { .. } {
-            return .Ok((plugin_name.clone(), method_name.clone(), std.json.encode(third), true))
-        }
-        return .Err(("ValueError", "legacy plugin call kwargs must be a JSON object"))
+        return .Ok((plugin_name, method_name, legacy_args, true))
     }
-    let rest = std.bytes.Bytes.new()
-    rest.push_byte(91u8) // '['
-    for i in 2u64..items.len() {
-        if i > 2u64 {
-            rest.push_byte(44u8) // ','
-        }
-        rest.push_str(std.json.encode(items[i]))
+    rest.push_byte(93u8)
+    let rest_json = match (try rest.into_str()) {
+        .Ok(s) => s,
+        .Err(_) => return .Err(("ValueError", "invalid UTF-8 in args")),
     }
-    rest.push_byte(93u8) // ']'
-    let rest_json = try {
-        rest.into_str()?
-    } catch {
-        std.Malformed { .. } => return .Err(("ValueError", "invalid UTF-8 in args")),
-    }
-    .Ok((plugin_name.clone(), method_name.clone(), rest_json, false))
+    .Ok((plugin_name, method_name, rest_json, false))
 }
 
 /// Shared plugin-RPC admission for a replay-cache leader. Used by both WebSocket calls and the
@@ -908,7 +1085,7 @@ priv fn admit_plugin_rpc_leader(
                     encoded_bytes: call_bytes,
                     http_call_id,
                 })
-                pending_index_add_entry(mut coord, new_idx, "".clone(), plugin_name, call_bytes)
+                pending_index_add_entry(mut coord, new_idx, "", plugin_name, call_bytes)
                 return .Queued
             }
             let ipc_id = "${coord.next_ipc_id}"
@@ -960,7 +1137,7 @@ pub fn CallCoordinator.handle_http_plugin_rpc(
     let outcome = replay.admit(
         mut coord.cache,
         now_ns,
-        replay.SyncScope.Session("legacy-http-session".clone()),
+        replay.SyncScope.Session("legacy-http-session"),
         replay.WS_CODE_CALL,
         call_id,
         route.clone(),
@@ -972,14 +1149,14 @@ pub fn CallCoordinator.handle_http_plugin_rpc(
             frame: replay.ReplyFrame.Error {
                 id: call_id,
                 name: "IndeterminateCallOutcome",
-                message: "legacy HTTP call collided with an in-flight call".clone(),
+                message: "legacy HTTP call collided with an in-flight call",
             },
         },
         .Acked { .. } => .SendNow {
             frame: replay.ReplyFrame.Error {
                 id: call_id,
                 name: "IndeterminateCallOutcome",
-                message: "legacy HTTP call was already acknowledged".clone(),
+                message: "legacy HTTP call was already acknowledged",
             },
         },
         .Indeterminate { reason } => .SendNow {
@@ -1007,13 +1184,8 @@ pub fn CallCoordinator.handle_call(
     health_json: str,
 ) -> DispatchAction needs {
     std.sys.Fs,
-    std.sys.Random,
     std.sys.Clock,
-    std.sys.Poll,
-    std.sys.Net,
     std.sys.Process,
-    std.sys.Env,
-    gateway_fetch.HostResolver,
     gateway_fetch.FetchTls,
 } {
     coord.handle_call_with(
@@ -1043,13 +1215,8 @@ pub fn CallCoordinator.handle_call_with(
     filepicker_error: Option<(str, str)>,
 ) -> DispatchAction needs {
     std.sys.Fs,
-    std.sys.Random,
     std.sys.Clock,
-    std.sys.Poll,
-    std.sys.Net,
     std.sys.Process,
-    std.sys.Env,
-    gateway_fetch.HostResolver,
     gateway_fetch.FetchTls,
 } {
     if coord.shutting_down {
@@ -1073,6 +1240,7 @@ pub fn CallCoordinator.handle_call_with(
     match outcome {
         .Replay { reply } => .SendNow { frame: reply },
         .Join { key } => {
+            add_settings_ack_subscriber(mut coord, key.clone(), token_raw)
             add_subscriber(mut coord.pending, key, token_raw)
             .Joined
         }
@@ -1140,7 +1308,7 @@ pub fn CallCoordinator.handle_call_with(
                 ) {
                     .Ok(.Some(result_json)) => {
                         let frame = replay.ReplyFrame.Reply { id: call.id, result_json }
-                        let _ = coord.cache.complete(now_ns, key, frame.clone())
+                        let _ = coord.cache.complete(now_ns, key, frame)
                         return .SendNow { frame }
                     }
                     .Ok(.None) => {
@@ -1151,7 +1319,7 @@ pub fn CallCoordinator.handle_call_with(
                             ipc_id: ipc_id.clone(),
                             plugin_name: ADMIN_PLUGIN_NAME.clone(),
                             method_name: call.route.clone(),
-                            args_json: "[]".clone(),
+                            args_json: "[]",
                             key: key.clone(),
                             subscribers: subs,
                             legacy: false,
@@ -1161,7 +1329,7 @@ pub fn CallCoordinator.handle_call_with(
                     }
                     .Err((ename, emsg)) => {
                         let frame = replay.ReplyFrame.Error { id: call.id, name: ename, message: emsg }
-                        let _ = coord.cache.complete(now_ns, key, frame.clone())
+                        let _ = coord.cache.complete(now_ns, key, frame)
                         return .SendNow { frame }
                     }
                 }
@@ -1177,8 +1345,29 @@ pub fn CallCoordinator.handle_call_with(
                 filepicker_error,
                 now_ns,
             )
+            if route_name == "loader/set_setting" {
+                match route_result {
+                    .Ok(_) => {
+                        let subs = Vec.new<u64>()
+                        subs.push(token_raw)
+                        coord.pending_settings_acks.push(PendingSettingsAck {
+                            id: call.id,
+                            key: key.clone(),
+                            subscribers: subs,
+                            revision: coord.settings_revision,
+                        })
+                        return .DeferredSettingsAck
+                    }
+                    .Err((ename, emsg)) => {
+                        coord.counters.record_route_error(route_name, emsg.clone())
+                        let frame = replay.ReplyFrame.Error { id: call.id, name: ename, message: emsg }
+                        let _ = coord.cache.complete(now_ns, key, frame)
+                        return .SendNow { frame }
+                    }
+                }
+            }
             let frame = match route_result {
-                .Ok(result_json) => replay.ReplyFrame.Reply { id: call.id, result_json }
+                .Ok(result_json) => replay.ReplyFrame.Reply { id: call.id, result_json },
                 .Err((ename, emsg)) => {
                     coord.counters.record_route_error(route_name, emsg.clone())
                     replay.ReplyFrame.Error { id: call.id, name: ename, message: emsg }
@@ -1321,6 +1510,14 @@ pub fn CallCoordinator.on_disconnect(mut coord: CallCoordinator, token_raw: u64)
         coord.pending[i].subscribers.retain(|s: u64| -> bool { s != token_raw })
         if coord.pending[i].subscribers.len() < before {
             let _ = coord.cache.detach_waiter(coord.pending[i].key, false)
+        }
+    }
+    let a = coord.pending_settings_acks.len()
+    for i in 0u64..a {
+        let before = coord.pending_settings_acks[i].subscribers.len()
+        coord.pending_settings_acks[i].subscribers.retain(|s: u64| -> bool { s != token_raw })
+        if coord.pending_settings_acks[i].subscribers.len() < before {
+            let _ = coord.cache.detach_waiter(coord.pending_settings_acks[i].key.clone(), false)
         }
     }
 }

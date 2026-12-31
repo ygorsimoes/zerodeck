@@ -1,0 +1,267 @@
+/// Multi-token tests for `WsLoop` stable slots, O(E) readiness dispatch, adoption-order
+/// parity across prune + slot reuse, broadcast lag coalescing, and direct `encode_text_into`.
+namespace gateway_http
+
+priv const WL_WAIT_NS: u64 = 5_000_000_000u64
+
+priv fn wl_send_all(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    let off: u64 = 0u64
+    while off < data.len() {
+        match (try std.sys.Net.send_vectored2(fd, data[off..data.len()], b"")) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return false
+                }
+                off = off + n
+            }
+            .Err(_) => return false,
+        }
+    }
+    true
+}
+
+priv fn wl_recv_available(fd: std.os.Fd, mut buf: std.bytes.Bytes, max_bytes: u64) -> u64 needs { std.sys.Net } {
+    let total: u64 = 0u64
+    loop {
+        match (try std.sys.Net.recv_upto(fd, mut buf, max_bytes)) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                total = total + n
+            }
+            .Err(_) => break,
+        }
+    }
+    total
+}
+
+priv fn wl_eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn wl_close_frame(code: u16) -> Vec<u8> {
+    let mask = [0x12u8, 0x34u8, 0x56u8, 0x78u8]
+    let payload = std.bytes.Bytes.new()
+    payload.push_u16_be(code)
+    let .Ok(frame) = ws_session.encode_masked_frame(.Close, true, mask, payload.view_of()) else {
+        return Vec.new<u8>()
+    }
+    frame
+}
+
+test "WsLoop preserves adoption order across prune, slot reuse, idle skip, broadcast lag, and direct encode" {
+    provide { std.sys.Host, tls.Disabled } {
+        let cfg = ws_session.Config {
+            max_message_bytes: ws_session.DEFAULT_MAX_MESSAGE_BYTES,
+            max_frame_payload: ws_session.DEFAULT_MAX_MESSAGE_BYTES,
+            max_executing: 4u64,
+            max_awaiting: 4u64,
+            ping_interval_ns: 60_000_000_000u64,
+            pong_timeout_ns: 60_000_000_000u64,
+            awaiting_timeout_ns: 60_000_000_000u64,
+            max_queued_bytes: ws_session.DEFAULT_MAX_QUEUED_BYTES,
+            require_mask: true,
+        }
+        let queue = WsDetachQueue.new()
+        defer queue.release()
+        let ws_loop = WsLoop.open(cfg, DEFAULT_WS_READ_BYTES)?
+        defer ws_loop.close()
+        ws_loop_bind_quota(mut ws_loop, move ws_quota_from_queue(queue))
+
+        let count: u64 = 48u64
+        let clients = Vec.new_linear<std.os.Fd>()
+        defer {
+            for fd in move clients {
+                std.sys.Net.close_quiet(move fd)
+            }
+        }
+        let tokens = Vec.with_capacity<std.sys.Token>(count)
+        let base_ns: u64 = 1_000u64
+
+        for i in 0u64..count {
+            let (client_fd, server_fd) = std.sys.Unix.pair_nonblocking()?
+            clients.push_linear(move client_fd)
+            let duplex = http.Duplex.from_fd(
+                http.ConnId { slot: i.to_u32(), gen: 1u32 },
+                move server_fd,
+                std.bytes.Bytes.new(),
+            )
+            let tok = ws_loop.adopt_duplex_with_session(move duplex, base_ns, .Some("sess-${i}"))?
+            tokens.push(tok)
+        }
+
+        assert ws_loop.active_count() == count
+        assert queue.active_connections() == count
+
+        // Exact adoption order and O(1) session lookup.
+        let initial_raws = ws_loop.active_token_raws()
+        assert initial_raws.len() == count
+        for i in 0u64..count {
+            assert initial_raws[i] == tokens[i].raw
+            assert ws_loop.session_of(tokens[i]) == .Some("sess-${i}")
+        }
+
+        // Idle turn before any deadline with zero ready sockets skips processing cleanly.
+        let idle = ws_loop.step_at(base_ns + 500u64, .Some(0u64))?
+        assert idle.polled_events == 0u64
+        assert idle.events.is_empty()
+        assert idle.closed.is_empty()
+        assert idle.pings_sent == 0u64
+
+        // Prune head (0), middle (15, 23), and tail (47) with peer Close frames.
+        let close_bytes = wl_close_frame(ws_session.CLOSE_NORMAL)
+        let prune_indices: [u64; 4] = [0u64, 15u64, 23u64, 47u64]
+        for pi in prune_indices {
+            assert wl_send_all(clients.items[pi], close_bytes.view_of())
+        }
+        let prune_deadline = std.sys.Clock.now() + WL_WAIT_NS
+        while ws_loop.active_count() > count - 4u64 && std.sys.Clock.now() < prune_deadline {
+            let _ = ws_loop.step_at(base_ns + 1_000u64, .Some(1_000_000u64))?
+        }
+        assert ws_loop.active_count() == count - 4u64
+        assert ws_loop.total_closed() == 4u64
+        assert queue.active_connections() == count - 4u64
+
+        let expected_after_prune = Vec.new<u64>()
+        for i in 0u64..count {
+            if i != 0u64 && i != 15u64 && i != 23u64 && i != 47u64 {
+                expected_after_prune.push(tokens[i].raw)
+            }
+        }
+        let after_prune = ws_loop.active_token_raws()
+        assert after_prune.len() == expected_after_prune.len()
+        for i in 0u64..expected_after_prune.len() {
+            assert after_prune[i] == expected_after_prune[i]
+        }
+
+        // Adopt 4 new connections; freed slots are reused without changing adoption order.
+        for j in 0u64..4u64 {
+            let (cfd, sfd) = std.sys.Unix.pair_nonblocking()?
+            clients.push_linear(move cfd)
+            let duplex = http.Duplex.from_fd(
+                http.ConnId { slot: (100u64 + j).to_u32(), gen: 2u32 },
+                move sfd,
+                std.bytes.Bytes.new(),
+            )
+            let tok = ws_loop.adopt_duplex_with_session(move duplex, base_ns + 2_000u64, .Some("new-${j}"))?
+            expected_after_prune.push(tok.raw)
+        }
+        assert ws_loop.active_count() == count
+        assert queue.active_connections() == count
+        let after_reuse = ws_loop.active_token_raws()
+        assert after_reuse.len() == count
+        for i in 0u64..count {
+            assert after_reuse[i] == expected_after_prune[i]
+        }
+
+        // Direct enqueue_text appends byte-identically to encode_text.
+        let direct_msg = "{\"ok\":true,\"n\":123}"
+        assert ws_loop.enqueue_text(tokens[1u64], "first")
+        assert ws_loop.enqueue_text(tokens[1u64], direct_msg)
+        let exp_first = ws_session.encode_text("first")
+        let exp_second = ws_session.encode_text(direct_msg)
+        let rx_one = std.bytes.Bytes.new()
+        let d_rx = std.sys.Clock.now() + WL_WAIT_NS
+        while rx_one.len() < exp_first.len() + exp_second.len() && std.sys.Clock.now() < d_rx {
+            let _ = ws_loop.step_at(base_ns + 3_000u64, .Some(1_000_000u64))?
+            let _ = wl_recv_available(clients.items[1u64], mut rx_one, 1024u64)
+        }
+        assert wl_eq_bytes(rx_one.view_range(0u64, exp_first.len()), exp_first.view_of())
+        assert wl_eq_bytes(
+            rx_one.view_range(exp_first.len(), exp_first.len() + exp_second.len()),
+            exp_second.view_of(),
+        )
+
+        // Broadcast lag coalescing preserves adoption order across multiple lagged tokens.
+        let pad_frame = ws_session.encode_text("0123456789abcdef")
+        assert ws_loop.enqueue_frame(tokens[5u64], pad_frame.view_of())
+        assert ws_loop.enqueue_frame(tokens[20u64], pad_frame.view_of())
+        let lag1 = ws_loop.broadcast_plugin_event("ev1", 8u64)
+        assert lag1.is_empty()
+
+        // Flush the pending buffers so the next broadcast reports both lagged tokens in order.
+        let flush_deadline = std.sys.Clock.now() + WL_WAIT_NS
+        while ws_loop.has_pending_outbound() && std.sys.Clock.now() < flush_deadline {
+            let _ = ws_loop.step_at(base_ns + 4_000u64, .Some(1_000_000u64))?
+        }
+        let lag2 = ws_loop.broadcast_plugin_event("ev2", 1024u64)
+        assert lag2.len() == 2u64
+        assert lag2[0u64].0 == tokens[5u64].raw
+        assert lag2[0u64].1 == 1u64
+        assert lag2[1u64].0 == tokens[20u64].raw
+        assert lag2[1u64].1 == 1u64
+
+        // Healthy token 2 received both ev1 and ev2 in order.
+        let exp_ev1 = ws_session.encode_text("ev1")
+        let exp_ev2 = ws_session.encode_text("ev2")
+        let rx_two = std.bytes.Bytes.new()
+        let ev_deadline = std.sys.Clock.now() + WL_WAIT_NS
+        while rx_two.len() < exp_ev1.len() + exp_ev2.len() && std.sys.Clock.now() < ev_deadline {
+            let _ = ws_loop.step_at(base_ns + 5_000u64, .Some(1_000_000u64))?
+            let _ = wl_recv_available(clients.items[2u64], mut rx_two, 1024u64)
+        }
+        assert wl_eq_bytes(rx_two.view_range(0u64, exp_ev1.len()), exp_ev1.view_of())
+        assert wl_eq_bytes(
+            rx_two.view_range(exp_ev1.len(), exp_ev1.len() + exp_ev2.len()),
+            exp_ev2.view_of(),
+        )
+
+        // Graceful shutdown closes every active connection and returns quota active count to 0.
+        let sent_closes = ws_loop.begin_shutdown(base_ns + 6_000u64, ws_session.CLOSE_NORMAL, "bye")
+        assert sent_closes == count
+        let sd_deadline = std.sys.Clock.now() + WL_WAIT_NS
+        while ws_loop.active_count() > 0u64 && std.sys.Clock.now() < sd_deadline {
+            let _ = ws_loop.step_at(base_ns + 6_000u64, .Some(1_000_000u64))?
+        }
+        assert ws_loop.active_count() == 0u64
+        assert queue.active_connections() == 0u64
+    }
+}
+
+test "WsDetachQueue maps pending session ids in O(1) across overwrite and removal" {
+    provide { std.sys.Host } {
+        let q = WsDetachQueue.new()
+        defer q.release()
+        let id1 = http.ConnId { slot: 3u32, gen: 7u32 }
+        let id2 = http.ConnId { slot: 3u32, gen: 8u32 }
+        q.record_session(id1, .Some("alpha"))
+        q.record_session(id2, .Some("beta"))
+        q.record_session(id1, .Some("gamma"))
+        let got1 = std.sync.Shared.with<std.sync.Mutex<DetachState>, Option<str>>(
+            q.inner,
+            |m: std.sync.Mutex<DetachState>| -> Option<str> {
+                std.sync.Mutex.with<DetachState, Option<str>>(m, |mut st: DetachState| -> Option<str> {
+                    take_pending_session(mut st.sessions, id1)
+                })
+            },
+        )
+        let got2 = std.sync.Shared.with<std.sync.Mutex<DetachState>, Option<str>>(
+            q.inner,
+            |m: std.sync.Mutex<DetachState>| -> Option<str> {
+                std.sync.Mutex.with<DetachState, Option<str>>(m, |mut st: DetachState| -> Option<str> {
+                    take_pending_session(mut st.sessions, id2)
+                })
+            },
+        )
+        let got_missing = std.sync.Shared.with<std.sync.Mutex<DetachState>, Option<str>>(
+            q.inner,
+            |m: std.sync.Mutex<DetachState>| -> Option<str> {
+                std.sync.Mutex.with<DetachState, Option<str>>(m, |mut st: DetachState| -> Option<str> {
+                    take_pending_session(mut st.sessions, id1)
+                })
+            },
+        )
+        assert got1 == .Some("gamma")
+        assert got2 == .Some("beta")
+        assert got_missing is .None
+    }
+}

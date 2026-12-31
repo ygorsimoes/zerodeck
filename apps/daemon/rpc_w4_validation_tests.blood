@@ -123,43 +123,7 @@ priv fn w4_write_plugin(
 }
 
 priv fn w4r_config(root: str, port: u16) -> DaemonConfig needs { std.sys.Fs } {
-    let euid = match std.os.current_euid() {
-        .Some(uid) => uid,
-        .None => 0u32,
-    }
-    let is_root = euid == 0u32
-    let host_uid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
-    let host_gid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
-    DaemonConfig {
-        host: "127.0.0.1",
-        port,
-        unprivileged_path: root.clone(),
-        privileged_path: root.clone(),
-        user_home: root.clone(),
-        plugins_dir: "${root}/plugins",
-        settings_dir: "${root}/settings",
-        runtime_dir: "${root}/data",
-        log_dir: "${root}/logs",
-        python_bin: resolve_python_bin(.None),
-        python_host_dir: resolve_python_host_dir(.None),
-        version: "0.1.7",
-        build_id: "w4-validation",
-        invocation_id: "w4-invocation",
-        safe_mode: false,
-        check_config: false,
-        healthcheck: false,
-        frontend_dir: .None,
-        update_status_path: .None,
-        host_user: .None,
-        host_uid,
-        host_gid,
-        host_groups: Vec.new<u32>(),
-        update_root: root.clone(),
-        controller_path: "${root}/bin/zerodeckctl",
-        cef_debugger_base_url: "http://127.0.0.1:18080",
-        cef_frontend_base_url: "http://127.0.0.1:1337",
-        disable_cef: false,
-    }
+    test_daemon_config(root, port, "w4-validation", "w4-invocation")
 }
 
 priv fn w4r_free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
@@ -581,11 +545,13 @@ priv fn w4_run_daemon_case(
     std.sys.Random,
     std.sys.Signals,
     std.sys.Stdio,
+    std.tasks.Tasks,
     processes.SpawnHost,
     notify.NotifyHost,
     storage.SafeFs,
     gateway_fetch.HostResolver,
     tls_native.TlsClient,
+    tls.Tls,
 } fails { std.sys.IoError, std.Malformed } {
     let result_path = "${root}/result.json"
     let (ready_tx, ready_rx) = std.sys.Unix.pair()?
@@ -613,7 +579,7 @@ priv fn w4_run_daemon_case(
     let result_text = if exists {
         std.sys.Fs.read_text(result_path.clone())?
     } else {
-        "".clone()
+        ""
     }
     (exit_code, result_text)
 }
@@ -692,9 +658,9 @@ priv fn w4_frame_has(frames: std.json.Value, wanted: str) -> bool {
             for i in 0u64..items.len() {
                 let text = match items[i] {
                     .Str(s) => s.clone(),
-                    _ => "".clone(),
+                    _ => "",
                 }
-                if text.contains(wanted.clone()) {
+                if text.contains(wanted) {
                     return true
                 }
             }
@@ -705,14 +671,14 @@ priv fn w4_frame_has(frames: std.json.Value, wanted: str) -> bool {
 }
 
 test "W4 P1-01 legacy HTTP RPC blocks /healthz and WS ping until the plugin responds" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestDaemonRuntime } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-w4-p101")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
         w4_write_plugin(root.clone(), "slow-http", "SlowHttp", "[]", W4_SLOW_HTTP_SOURCE)?
         let port = w4r_free_port()?
         let cfg = w4r_config(root.clone(), port)
-        let (code, text) = w4_run_daemon_case(root.clone(), port, "p1_01".clone(), cfg)?
+        let (code, text) = w4_run_daemon_case(root.clone(), port, "p1_01", cfg)?
         assert code == 0i32
         let parsed = w4r_json_parse(text.clone())
         w4_assert_no_fatal(text, parsed.clone())
@@ -740,23 +706,23 @@ test "W4 P1-01 legacy HTTP RPC blocks /healthz and WS ping until the plugin resp
 }
 
 test "W4 P1-02 concurrent WS reply is lost while legacy HTTP RPC completes" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestDaemonRuntime } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-w4-p102")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
         w4_write_plugin(root.clone(), "race-plug", "RacePlug", "[]", W4_RACE_SOURCE)?
         let port = w4r_free_port()?
         let cfg = w4r_config(root.clone(), port)
-        let (code, text) = w4_run_daemon_case(root.clone(), port, "p1_02".clone(), cfg)?
+        let (code, text) = w4_run_daemon_case(root.clone(), port, "p1_02", cfg)?
         assert code == 0i32
         let parsed = w4r_json_parse(text.clone())
         w4_assert_no_fatal(text, parsed.clone())
         let scenarios = w4_json_get(parsed.clone(), "scenarios")
         let summary = ""
         let failures = ""
-        let names: [str; 3] = ["ws_first".clone(), "both".clone(), "http_first".clone()]
+        let names: [str; 3] = ["ws_first", "both", "http_first"]
         for name in names {
-            let one = w4_json_get(scenarios.clone(), name.clone())
+            let one = w4_json_get(scenarios, name.clone())
             let err = w4r_json_str(one.clone(), "error")
             if err.len() > 0u64 {
                 failures = "${failures} ${name}=start_error:${err};"
@@ -767,10 +733,10 @@ test "W4 P1-02 concurrent WS reply is lost while legacy HTTP RPC completes" {
             let expected_id = if name == "ws_first" { 100u64 } else if name == "both" { 101u64 } else { 102u64 }
             let found = false
             for i in 0u64..frames_len {
-                let frame = w4_json_arr_item(one.clone(), "frames", i)
+                let frame = w4_json_arr_item(one, "frames", i)
                 let frame_text = match frame {
                     .Str(s) => s.clone(),
-                    _ => "".clone(),
+                    _ => "",
                 }
                 if frame_text.contains("\"id\":${expected_id}") && frame_text.contains("\"type\":1") {
                     found = true
@@ -795,7 +761,7 @@ test "W4 P1-02 concurrent WS reply is lost while legacy HTTP RPC completes" {
 }
 
 test "W4 P1-03 worker in_flight_calls stays at 16 after coordinator timeout and rejects the 17th call" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestDaemonRuntime } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-w4-p103")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
@@ -815,15 +781,15 @@ test "W4 P1-03 worker in_flight_calls stays at 16 after coordinator timeout and 
         let port = w4r_free_port()?
         let cfg = w4r_config(root.clone(), port)
         let plugin = DiscoveredPlugin {
-            name: "HangPlug".clone(),
+            name: "HangPlug",
             dir: plugin_dir.clone(),
             entrypoint: "${plugin_dir}/main.py".clone(),
-            version: .Some("1.0.0".clone()),
+            version: .Some("1.0.0"),
             api_version: 1i64,
             passive: false,
             root_flag: false,
-            directory: "hang-plug".clone(),
-            revision: .Some("rev-hang".clone()),
+            directory: "hang-plug",
+            revision: .Some("rev-hang"),
         }
         let spawned = spawn_plugin_worker(cfg.clone(), plugin, 1u64)
         let worker = match spawned {
@@ -847,11 +813,11 @@ test "W4 P1-03 worker in_flight_calls stays at 16 after coordinator timeout and 
             let act = coord.handle_call_with(
                 t0,
                 7u64,
-                scope.clone(),
+                scope,
                 replay.WS_CODE_CALL,
                 ParsedCall {
                     id: i,
-                    route: "loader/call_plugin_method".clone(),
+                    route: "loader/call_plugin_method",
                     args_json: args_json.clone(),
                 },
                 "[]",
@@ -866,7 +832,7 @@ test "W4 P1-03 worker in_flight_calls stays at 16 after coordinator timeout and 
                     return
                 }
             }
-            let errs = dispatch_invoke_plugin(mut workers, mut coord, t0, ipc_id, "HangPlug".clone(), "hang".clone(), "[\"${release}\"]".clone(), false)
+            let errs = dispatch_invoke_plugin(mut workers, mut coord, t0, ipc_id, "HangPlug", "hang", "[\"${release}\"]".clone(), false)
             assert errs.len() == 0u64
             i = i + 1u64
         }
@@ -890,7 +856,7 @@ test "W4 P1-03 worker in_flight_calls stays at 16 after coordinator timeout and 
             replay.WS_CODE_CALL,
             ParsedCall {
                 id: 17u64,
-                route: "loader/call_plugin_method".clone(),
+                route: "loader/call_plugin_method",
                 args_json: args_json.clone(),
             },
             "[]",
@@ -905,8 +871,8 @@ test "W4 P1-03 worker in_flight_calls stays at 16 after coordinator timeout and 
                 return
             }
         }
-        let errs17 = dispatch_invoke_plugin(mut workers, mut coord, after_timeout, ipc17, "HangPlug".clone(), "hang".clone(), "[\"${release}\"]".clone(), false)
-        let err17_text = if errs17.len() > 0u64 { errs17[0u64].text.clone() } else { "".clone() }
+        let errs17 = dispatch_invoke_plugin(mut workers, mut coord, after_timeout, ipc17, "HangPlug", "hang", "[\"${release}\"]".clone(), false)
+        let err17_text = if errs17.len() > 0u64 { errs17[0u64].text.clone() } else { "" }
         let worker_alive_after_17 = !workers.items[0u64].dead
         let refused_17 = errs17.len() > 0u64 && err17_text.contains("WorkerStopped")
 
@@ -922,7 +888,7 @@ test "W4 P1-03 worker in_flight_calls stays at 16 after coordinator timeout and 
             let replies = workers.items[0u64].poll()
             for rep in replies {
                 late_replies = late_replies + 1u64
-                let outs = coord.complete_ipc(std.sys.Clock.now(), "HangPlug".clone(), rep)
+                let outs = coord.complete_ipc(std.sys.Clock.now(), "HangPlug", rep)
                 for item in outs {
                     if item.text.contains("\"id\":17") {
                         call17_seen = true
@@ -949,7 +915,7 @@ test "W4 P1-03 worker in_flight_calls stays at 16 after coordinator timeout and 
 }
 
 test "W4 P1-08 plugin upgrade drops the DISCARD frame of a pending call" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestDaemonRuntime } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-w4-p108-up")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
@@ -960,7 +926,7 @@ test "W4 P1-08 plugin upgrade drops the DISCARD frame of a pending call" {
         vl_make_zip(cfg.python_bin.clone(), zip_path.clone(), "RpcUpgrade", "2.0.0", W4_UPGRADE_V2_SOURCE)?
         let zip_sha = vl_sha256(zip_path.clone())?
         std.sys.Fs.write("${root}/upgrade.sha", std.bytes.of_str(zip_sha))?
-        let (code, text) = w4_run_daemon_case(root.clone(), port, "p1_08_upgrade".clone(), cfg)?
+        let (code, text) = w4_run_daemon_case(root.clone(), port, "p1_08_upgrade", cfg)?
         assert code == 0i32
         let parsed = w4r_json_parse(text.clone())
         w4_assert_no_fatal(text, parsed.clone())
@@ -973,10 +939,10 @@ test "W4 P1-08 plugin upgrade drops the DISCARD frame of a pending call" {
         let discard_seen = w4_frame_has(frames.clone(), "\"id\":10")
         let summary = ""
         for i in 0u64..frames_len {
-            let f = w4_json_arr_item(parsed.clone(), "frames", i)
+            let f = w4_json_arr_item(parsed, "frames", i)
             let ftext = match f {
                 .Str(s) => s.clone(),
-                _ => "".clone(),
+                _ => "",
             }
             summary = "${summary} | ${ftext}"
         }
@@ -993,7 +959,7 @@ test "W4 P1-08 plugin upgrade drops the DISCARD frame of a pending call" {
 }
 
 test "W4 P1-08 disable, uninstall and reload leave pending calls hanging without DISCARD" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestDaemonRuntime } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-w4-p108-lc")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
@@ -1002,16 +968,16 @@ test "W4 P1-08 disable, uninstall and reload leave pending calls hanging without
         w4_write_plugin(root.clone(), "rpc-reload", "RpcReload", "[]", W4_HANG_SOURCE)?
         let port = w4r_free_port()?
         let cfg = w4r_config(root.clone(), port)
-        let (code, text) = w4_run_daemon_case(root.clone(), port, "p1_08_lifecycle".clone(), cfg)?
+        let (code, text) = w4_run_daemon_case(root.clone(), port, "p1_08_lifecycle", cfg)?
         assert code == 0i32
         let parsed = w4r_json_parse(text.clone())
         w4_assert_no_fatal(text.clone(), parsed.clone())
         let scenarios = w4_json_get(parsed.clone(), "scenarios")
-        let names: [str; 3] = ["disable".clone(), "uninstall".clone(), "reload".clone()]
+        let names: [str; 3] = ["disable", "uninstall", "reload"]
         let summary = ""
         let failures = ""
         for name in names {
-            let one = w4_json_get(scenarios.clone(), name.clone())
+            let one = w4_json_get(scenarios, name.clone())
             let err = w4r_json_str(one.clone(), "error")
             if err.len() > 0u64 {
                 failures = "${failures} ${name}=start_error:${err};"
@@ -1021,10 +987,10 @@ test "W4 P1-08 disable, uninstall and reload leave pending calls hanging without
             let frames_len = w4_json_arr_len(one.clone(), "frames")
             let discard = false
             for i in 0u64..frames_len {
-                let frame = w4_json_arr_item(one.clone(), "frames", i)
+                let frame = w4_json_arr_item(one, "frames", i)
                 let ft = match frame {
                     .Str(s) => s.clone(),
-                    _ => "".clone(),
+                    _ => "",
                 }
                 if !ft.contains("\"route\"") && !ft.contains("\"ping\"") {
                     // non-admin frames: inspect for DISCARD type 2
@@ -1052,7 +1018,7 @@ test "W4 P1-08 disable, uninstall and reload leave pending calls hanging without
 }
 
 test "W4 §5.4 CallCoordinator promotes 240 waiting calls FIFO with indexed O(1) lookup" {
-    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+    provide { TestHostResolver } {
         let coord = CallCoordinator.with_limits(512u64, 60_000_000_000u64, 64u64, 256u64, 256u64)
         let scope = replay.SyncScope.Session("w4-perf-54")
         let t0: u64 = 1_000_000_000_000u64
@@ -1061,11 +1027,11 @@ test "W4 §5.4 CallCoordinator promotes 240 waiting calls FIFO with indexed O(1)
             let act = coord.handle_call_with(
                 t0,
                 1u64,
-                scope.clone(),
+                scope,
                 replay.WS_CODE_CALL,
                 ParsedCall {
                     id: i,
-                    route: "loader/call_plugin_method".clone(),
+                    route: "loader/call_plugin_method",
                     args_json: "[\"BenchPlug\",\"op\",${i}]",
                 },
                 "[]",
@@ -1087,7 +1053,7 @@ test "W4 §5.4 CallCoordinator promotes 240 waiting calls FIFO with indexed O(1)
         assert active_ipc_ids.len() == 16u64
         assert coord.pending.len() == 256u64
         assert coord.pending_waiting_count == 240u64
-        assert (coord.pending_active_by_plugin.get_cloned("BenchPlug".clone()) ?? 0u64) == 16u64
+        assert (coord.pending_active_by_plugin.get_cloned("BenchPlug") ?? 0u64) == 16u64
 
         let start_ns = std.sys.Clock.now()
         // Calling promote_waiting while saturated does one linear pass with zero CallCoordinator clones.
@@ -1098,13 +1064,13 @@ test "W4 §5.4 CallCoordinator promotes 240 waiting calls FIFO with indexed O(1)
         let first_ipc = active_ipc_ids[0u64].clone()
         let outs = coord.complete_ipc(
             t0 + 1_000_000u64,
-            "BenchPlug".clone(),
+            "BenchPlug",
             IpcReply {
                 ipc_id: first_ipc,
                 success: true,
-                res_json: "1".clone(),
-                error_name: "".clone(),
-                error_message: "".clone(),
+                res_json: "1",
+                error_name: "",
+                error_message: "",
             },
         )
         assert outs.len() == 1u64
@@ -1112,7 +1078,7 @@ test "W4 §5.4 CallCoordinator promotes 240 waiting calls FIFO with indexed O(1)
         assert promoted.len() == 1u64
         assert promoted[0u64].args_json == "[17]"
         assert coord.pending_waiting_count == 239u64
-        assert (coord.pending_active_by_plugin.get_cloned("BenchPlug".clone()) ?? 0u64) == 16u64
+        assert (coord.pending_active_by_plugin.get_cloned("BenchPlug") ?? 0u64) == 16u64
         let elapsed_us = (std.sys.Clock.now() - start_ns) / 1000u64
         std.sys.Stdio.eprintln("W4 §5.4 16 active + 240 waiting promote+complete elapsed_us=${elapsed_us}")
     }

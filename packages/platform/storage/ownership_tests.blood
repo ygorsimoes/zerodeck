@@ -88,7 +88,7 @@ test "entry_meta_from_stat adapts std.sys.Stat with caller-supplied uid and gid"
     }
 }
 
-fn tree_entry(
+priv fn tree_entry(
     path: str,
     uid: u32,
     mode: u32,
@@ -210,7 +210,7 @@ test "check_secure_ancestors checks root-owned chain, symlinked ancestor, unread
     let unreadable_ancestor: Vec<PathFact> = [
         path_entry("/", 0u32, 0o040_755u32, false),
         path_entry("/usr", 0u32, 0o040_755u32, false),
-        PathFact.Unreadable { path: "/usr/lib".clone(), detail: "Permission denied".clone() },
+        PathFact.Unreadable { path: "/usr/lib", detail: "Permission denied" },
         path_entry("/usr/lib/app", 0u32, 0o040_755u32, false),
     ].to_vec()
     match check_secure_ancestors("/usr/lib/app", unreadable_ancestor) {
@@ -292,7 +292,7 @@ test "non_root_writable_ancestors lists user-owned or writable ancestors and ski
     let writable: Vec<PathFact> = [
         path_entry("/", 0u32, 0o040_755u32, false),
         path_entry("/home", 0u32, 0o040_775u32, false),
-        PathFact.Unreadable { path: "/home/deck".clone(), detail: "Permission denied".clone() },
+        PathFact.Unreadable { path: "/home/deck", detail: "Permission denied" },
         path_entry("/home/deck/homebrew", 0u32, 0o040_755u32, false),
     ].to_vec()
     let flagged2 = non_root_writable_ancestors("/home/deck/homebrew", writable)

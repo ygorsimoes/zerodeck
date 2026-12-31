@@ -5,7 +5,7 @@ namespace host
 
 /// Provenance class for a path observed on disk.
 @derive(Copy, Eq)
-pub enum FileOrigin {
+priv enum FileOrigin {
     /// Installed and owned by ZeroDeck (listed in the host install manifest).
     Managed,
     /// Not recorded in ZeroDeck's manifest; belongs to the user or OS.
@@ -40,7 +40,7 @@ pub struct FileFact {
 
 /// Result of verifying one installed file against its manifest entry.
 @derive(Copy, Eq)
-pub enum ManifestFileStatus {
+priv enum ManifestFileStatus {
     Match,
     Missing,
     ForbiddenPath,
@@ -53,7 +53,7 @@ pub enum ManifestFileStatus {
 
 /// Decision for removing a path during uninstall or cleanup.
 @derive(Copy, Eq)
-pub enum FileRemovalDecision {
+priv enum FileRemovalDecision {
     Remove,
     AlreadyAbsent,
     PreserveForeign,
@@ -64,7 +64,7 @@ pub enum FileRemovalDecision {
 }
 
 /// Verifies that an observed `FileFact` matches its manifest entry's owner, mode, and SHA-256.
-pub fn validate_installed_file(entry: InstalledFileEntry, fact: FileFact) -> ManifestFileStatus {
+priv fn validate_installed_file(entry: InstalledFileEntry, fact: FileFact) -> ManifestFileStatus {
     if is_forbidden_host_path(entry.path) || is_forbidden_host_path(fact.path) {
         return .ForbiddenPath
     }
@@ -96,7 +96,7 @@ pub fn validate_installed_file(entry: InstalledFileEntry, fact: FileFact) -> Man
 ///
 /// Invariant: foreign files, untracked files, user data, symlinks, forbidden trust files, and
 /// managed files modified since install are NEVER removed.
-pub fn decide_file_removal(entry_opt: Option<InstalledFileEntry>, fact: FileFact) -> FileRemovalDecision {
+priv fn decide_file_removal(entry_opt: Option<InstalledFileEntry>, fact: FileFact) -> FileRemovalDecision {
     if is_forbidden_host_path(fact.path) {
         return .PreserveForbidden
     }
@@ -126,7 +126,7 @@ pub fn decide_file_removal(entry_opt: Option<InstalledFileEntry>, fact: FileFact
 
 /// Filters a list of `(manifest entry, file fact)` candidates into removable vs preserved paths.
 @derive(Eq)
-pub struct ManifestRemovalPlan {
+priv struct ManifestRemovalPlan {
     pub remove: Vec<str>,
     pub preserved: Vec<str>,
 }
@@ -135,7 +135,7 @@ pub struct ManifestRemovalPlan {
 ///
 /// Only managed files matching their recorded owner, mode and digest are removed; every other
 /// path is collected in `preserved` for reporting.
-pub fn plan_manifest_removal(
+priv fn plan_manifest_removal(
     entries: Vec<InstalledFileEntry>,
     facts: Vec<FileFact>,
 ) -> ManifestRemovalPlan {

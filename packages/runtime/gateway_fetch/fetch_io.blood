@@ -1,0 +1,294 @@
+/// Low-level deadline, poll, socket, TLS I/O, and connection-close helpers for `/fetch`.
+namespace gateway_fetch
+
+priv const MAX_INTERIM_RESPONSES: u64 = 8u64
+priv const UPSTREAM_POLL_TOKEN: u64 = 1u64
+
+priv fn is_retryable_io(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other { code } => code == std.os.EAGAIN || code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn remaining_ns(deadline_ns: u64) -> Option<u64> needs { std.sys.Clock } {
+    if deadline_ns == 0u64 {
+        return .None
+    }
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns {
+        .Some(0u64)
+    } else {
+        .Some(deadline_ns - now)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum FetchPhase {
+    Resolve,
+    Connect,
+    Handshake,
+    RequestSend,
+    RequestBodySend,
+    ResponseHeaders,
+    BodyRead,
+}
+
+priv fn fetch_phase_str(phase: FetchPhase) -> str {
+    match phase {
+        .Resolve => "resolve",
+        .Connect => "connect",
+        .Handshake => "handshake",
+        .RequestSend => "request send",
+        .RequestBodySend => "request body send",
+        .ResponseHeaders => "response headers",
+        .BodyRead => "body read",
+    }
+}
+
+priv fn remaining_ms(deadline_ns: u64, phase: FetchPhase) -> u64 needs { std.sys.Clock } fails { FetchError } {
+    if deadline_ns == 0u64 {
+        return 0u64
+    }
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns {
+        fail FetchError.Timeout { phase: fetch_phase_str(phase) }
+    }
+    ((deadline_ns - now) + 999_999u64) / 1_000_000u64
+}
+
+priv fn tls_err_to_fetch(err: tls_native.TlsError) -> FetchError {
+    match err {
+        .Timeout { phase } => FetchError.Timeout { phase: phase.clone() },
+        other => FetchError.Upstream { detail: tls_native.tls_error_message(other) },
+    }
+}
+
+priv fn write_tls_all_with_deadline(
+    tls: tls_native.TlsStream,
+    data: [u8],
+    deadline_ns: u64,
+    phase: FetchPhase,
+) needs { FetchTls, std.sys.Clock } fails { FetchError } {
+    let tmo_ms = remaining_ms(deadline_ns, phase)?
+    let _ = try {
+        tls_native.TlsClient.write(tls, data, tmo_ms)?
+    } catch {
+        err => fail tls_err_to_fetch(err),
+    }
+}
+
+priv fn read_tls_some_with_deadline(
+    tls: tls_native.TlsStream,
+    mut out: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: u64,
+    phase: FetchPhase,
+) -> u64 needs { FetchTls, std.sys.Clock } fails { FetchError } {
+    if max_bytes == 0u64 {
+        return 0u64
+    }
+    let tmo_ms = remaining_ms(deadline_ns, phase)?
+    match (try tls_native.TlsClient.read(tls, max_bytes, tmo_ms)) {
+        .Ok(.Data { bytes }) => {
+            let n = bytes.len()
+            if n > 0u64 {
+                out.push_bytes(bytes.view_of())
+            }
+            n
+        }
+        .Ok(.Eof) => 0u64,
+        .Err(err) => fail tls_err_to_fetch(err),
+    }
+}
+
+priv fn sat_add_ns(now_ns: u64, delta_ns: u64) -> u64 {
+    if delta_ns >= u64.MAX || now_ns > u64.MAX - delta_ns {
+        u64.MAX
+    } else {
+        now_ns + delta_ns
+    }
+}
+
+priv fn deadline_from_ms(ms: u64) -> u64 needs { std.sys.Clock } {
+    if ms == 0u64 {
+        0u64
+    } else {
+        let delta = if ms > u64.MAX / 1_000_000u64 { u64.MAX } else { ms * 1_000_000u64 }
+        sat_add_ns(std.sys.Clock.now(), delta)
+    }
+}
+
+priv fn wait_fd_ready(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    flag: std.sys.InterestFlag,
+    deadline_ns: u64,
+    phase: FetchPhase,
+) needs { std.sys.Poll, std.sys.Clock } fails { FetchError } {
+    let rem = remaining_ns(deadline_ns)
+    if rem is .Some(0u64) {
+        fail FetchError.Timeout { phase: fetch_phase_str(phase) }
+    }
+    let interest = std.sys.Interest.of(flag)
+    let raw_fd = fd.borrow().raw_fd()
+    let tok = std.sys.Token { raw: UPSTREAM_POLL_TOKEN }
+    let mod_res = try std.sys.Poll.modify(mut poller, raw_fd, tok, interest)
+    if mod_res is .Err(err) {
+        fail FetchError.Upstream { detail: "poll modify failed: ${err.path}" }
+    }
+    let n = try {
+        std.sys.Poll.wait(mut poller, mut events, rem)?
+    } catch {
+        err => {
+            if is_retryable_io(err) {
+                return
+            }
+            fail FetchError.Upstream { detail: "poll wait failed" }
+        }
+    }
+    if n == 0u64 {
+        fail FetchError.Timeout { phase: fetch_phase_str(phase) }
+    }
+}
+
+priv fn write_all_with_deadline(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    data: [u8],
+    deadline_ns: u64,
+    phase: FetchPhase,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError } {
+    let off: u64 = 0u64
+    while off < data.len() {
+        let step: Option<u64> = try {
+            .Some(std.sys.Net.send_vectored2(fd, data[off..data.len()], b"")?)
+        } catch {
+            err => {
+                if is_retryable_io(err) {
+                    wait_fd_ready(fd, mut poller, mut events, .Writable, deadline_ns, phase)?
+                    .None
+                } else {
+                    fail FetchError.Upstream { detail: "socket write failed" }
+                }
+            }
+        }
+        if step is .Some(n) {
+            if n == 0u64 {
+                fail FetchError.Upstream { detail: "peer closed connection during write" }
+            }
+            off = off + n
+        }
+    }
+}
+
+priv fn read_some_with_deadline(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    mut out: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: u64,
+    phase: FetchPhase,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError } {
+    if max_bytes == 0u64 {
+        return 0u64
+    }
+    // `recv_upto` appends into `out`'s spare tail directly (capped at `max_bytes`) and leaves it
+    // unchanged on EAGAIN, avoiding a temporary scratch buffer and extra copy per read.
+    loop {
+        let step: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(fd, mut out, max_bytes)?)
+        } catch {
+            err => {
+                if is_retryable_io(err) {
+                    wait_fd_ready(fd, mut poller, mut events, .Readable, deadline_ns, phase)?
+                    .None
+                } else {
+                    fail FetchError.Upstream { detail: "socket read failed" }
+                }
+            }
+        }
+        if step is .Some(n) {
+            return n
+        }
+    }
+}
+
+priv fn find_double_crlf(data: [u8]) -> Option<u64> {
+    if data.len() < 4u64 {
+        return .None
+    }
+    let lim = data.len() - 3u64
+    for i in 0u64..lim {
+        if data[i] == 13u8 && data[i + 1u64] == 10u8 && data[i + 2u64] == 13u8 && data[i + 3u64] == 10u8 {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+priv fn open_pinned_socket(
+    pin: network_policy.PinnedTarget,
+    connect_timeout_ms: u64,
+) -> std.os.Fd needs { std.sys.Net } fails { FetchError } {
+    let timeout = ms_to_timespec(connect_timeout_ms)
+    let last_detail: str = "no approved addresses"
+    for addr in pin.addrs {
+        // Defense in depth: re-verify candidate belongs strictly to the pinned target.
+        if !network_policy.is_addr_pinned(pin, addr, pin.port) {
+            continue
+        }
+        let sock_addr = to_socket_addr(addr, pin.port)
+        let res = try std.sys.Net.connect(sock_addr, timeout)
+        match move res {
+            .Ok(fd) => {
+                let nb = try std.sys.Net.set_nonblocking(fd, true)
+                if nb is .Err(_) {
+                    std.sys.Net.close_quiet(move fd)
+                    fail FetchError.Upstream { detail: "failed to set upstream socket non-blocking" }
+                }
+                return move fd
+            }
+            .Err(err) => {
+                if err.kind is .TimedOut {
+                    fail FetchError.Timeout { phase: "connect" }
+                }
+                last_detail = "connect to pinned address failed"
+            }
+        }
+    }
+    fail FetchError.Upstream { detail: last_detail }
+}
+
+priv fn close_pair(move fd: std.os.Fd, move poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let raw_fd = fd.borrow().raw_fd()
+    let _ = try std.sys.Poll.deregister(mut poller, raw_fd)
+    let _ = try std.sys.Poll.close(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn close_conn(
+    move tls: Option<tls_native.TlsStream>,
+    move fd: Option<std.os.Fd>,
+    move poller: Option<std.sys.Poller>,
+) needs { FetchTls, std.sys.Net, std.sys.Poll } {
+    match move tls {
+        .Some(t) => tls_native.TlsClient.close(move t),
+        .None => (),
+    }
+    match (move fd, move poller) {
+        (.Some(f), .Some(p)) => close_pair(move f, move p),
+        (.Some(f), .None) => std.sys.Net.close_quiet(move f),
+        (.None, .Some(p)) => { let _ = try std.sys.Poll.close(mut p) },
+        (.None, .None) => (),
+    }
+}
+
+priv fn ms_to_ns_sat(ms: u64) -> u64 {
+    if ms > u64.MAX / 1_000_000u64 { u64.MAX } else { ms * 1_000_000u64 }
+}
+

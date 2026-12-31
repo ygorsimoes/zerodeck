@@ -8,10 +8,10 @@
 namespace archives
 
 /// POSIX `NAME_MAX`: longest accepted single path component in bytes.
-pub const NAME_MAX: u64 = 255u64
+priv const NAME_MAX: u64 = 255u64
 
 /// POSIX `PATH_MAX`: longest accepted normalized entry path in bytes.
-pub const PATH_MAX: u64 = 4096u64
+priv const PATH_MAX: u64 = 4096u64
 
 /// Why an archive entry name was rejected before any filesystem use.
 @derive(Eq, Show, Copy)
@@ -24,11 +24,6 @@ pub enum PathFault {
     Nul,
     ComponentTooLong,
     PathTooLong,
-}
-
-@inline
-priv fn is_ascii_alpha(b: u8) -> bool {
-    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
 }
 
 /// Maps a rejected name to a typed archive fault for callers/tests; the decision to reject it
@@ -47,7 +42,7 @@ priv fn classify_rejected_name(name: str) -> PathFault {
     if name.byte(0u64) == 47u8 {
         return .Absolute
     }
-    if n >= 2u64 && is_ascii_alpha(name.byte(0u64)) && name.byte(1u64) == 58u8 {
+    if n >= 2u64 && std.text.is_ascii_alpha(name.byte(0u64)) && name.byte(1u64) == 58u8 {
         return .DrivePrefix
     }
     for seg in std.text.split(name, "/") {

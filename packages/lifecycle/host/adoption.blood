@@ -10,7 +10,7 @@ pub const MAX_ADOPTION_ARCHIVE_BYTES: u64 = 128u64 * 1024u64 * 1024u64 // 128 Mi
 
 /// Action for interrupted `.{dir}.previous-*` and `*.extract-staging` entries.
 @derive(Eq)
-pub enum PreviousReconcile {
+priv enum PreviousReconcile {
     Nothing,
     RestoreSingle { backup: str, remove_staging: Vec<str> },
     RemoveAll { remove_previous: Vec<str>, remove_staging: Vec<str> },
@@ -42,7 +42,7 @@ pub enum AdoptionRefusal {
 }
 
 /// Stable machine-readable code for an adoption refusal.
-pub fn AdoptionRefusal.code(r: AdoptionRefusal) -> str {
+priv fn AdoptionRefusal.code(r: AdoptionRefusal) -> str {
     match r {
         .NotRoot => "not_root",
         .ServiceActive => "service_active",
@@ -123,7 +123,7 @@ pub struct AdoptionFacts {
 }
 
 /// Validates that `name` is one plain directory component.
-pub fn validate_adoption_directory(name: str) -> Result<(), AdoptionRefusal> {
+priv fn validate_adoption_directory(name: str) -> Result<(), AdoptionRefusal> {
     if !is_plain_component(name) {
         return .Err(.InvalidDirectoryName { name: name.clone() })
     }
@@ -131,7 +131,7 @@ pub fn validate_adoption_directory(name: str) -> Result<(), AdoptionRefusal> {
 }
 
 /// Validates the privileged plugin root.
-pub fn validate_plugin_root(facts: AdoptionFacts) -> Result<(), AdoptionRefusal> {
+priv fn validate_plugin_root(facts: AdoptionFacts) -> Result<(), AdoptionRefusal> {
     if !facts.plugin_root.starts_with("/") {
         return .Err(.RootNotAbsolute)
     }
@@ -170,7 +170,7 @@ pub fn validate_plugin_root(facts: AdoptionFacts) -> Result<(), AdoptionRefusal>
 }
 
 /// Plans reconciliation of interrupted `.{directory}.previous-*` and `*.extract-staging` entries.
-pub fn reconcile_previous(
+priv fn reconcile_previous(
     target_exists: bool,
     previous_backups: Vec<str>,
     stale_staging: Vec<str>,

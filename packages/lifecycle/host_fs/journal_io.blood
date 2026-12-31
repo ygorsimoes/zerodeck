@@ -6,15 +6,15 @@
 namespace host_fs
 
 /// Relative path of the recovery journal under the update root.
-pub const JOURNAL_FILE: str = "state/recovery-journal.json"
+priv const JOURNAL_FILE: str = "state/recovery-journal.json"
 /// Relative path of the durable commit marker under the update root.
-pub const MARKER_FILE: str = "state/last-committed"
+priv const MARKER_FILE: str = "state/last-committed"
 /// Relative directory holding per-transaction backup snapshots.
-pub const RECOVERY_DIR: str = "state/recovery"
+priv const RECOVERY_DIR: str = "state/recovery"
 /// Maximum recovery journal size (1 MiB).
-pub const MAX_JOURNAL_BYTES: u64 = 1024u64 * 1024u64
+priv const MAX_JOURNAL_BYTES: u64 = 1024u64 * 1024u64
 /// Maximum update state file size accepted by the adapter (512 MiB).
-pub const MAX_UPDATE_FILE: u64 = 512u64 * 1024u64 * 1024u64
+priv const MAX_UPDATE_FILE: u64 = 512u64 * 1024u64 * 1024u64
 
 /// Returns the recovery journal path under `root`.
 pub fn journal_path(root: str) -> str {
@@ -27,11 +27,11 @@ pub fn marker_path(root: str) -> str {
 }
 
 /// Returns the backup directory for transaction `id` under `root`.
-pub fn recovery_dir(root: str, id: std.Uuid) -> str {
+priv fn recovery_dir(root: str, id: std.Uuid) -> str {
     host.path_join(host.path_join(root, RECOVERY_DIR), id.text())
 }
 
-fn remove_if_exists(path: str) -> Result<(), HostFsError> needs { std.sys.Fs } {
+priv fn remove_if_exists(path: str) -> Result<(), HostFsError> needs { std.sys.Fs } {
     let removed: Result<(), HostFsError> = try {
         std.sys.Fs.remove_tree(path.clone())?
         .Ok(())
@@ -47,7 +47,7 @@ fn remove_if_exists(path: str) -> Result<(), HostFsError> needs { std.sys.Fs } {
     removed
 }
 
-fn validate_root(root: str) -> Result<(), HostFsError> {
+priv fn validate_root(root: str) -> Result<(), HostFsError> {
     if !host.is_absolute_normalized(root.clone()) {
         return .Err(.InvalidPath { path: root.clone(), detail: "root must be absolute and normalized" })
     }
@@ -145,7 +145,7 @@ pub fn cleanup_journal(root: str, j: journal.Journal) -> Result<(), HostFsError>
 }
 
 /// Cleans a committed leftover journal or fails closed when an uncommitted/ambiguous one exists.
-pub fn ensure_no_active_journal(root: str) -> Result<(), HostFsError> needs { std.sys.Fs } {
+priv fn ensure_no_active_journal(root: str) -> Result<(), HostFsError> needs { std.sys.Fs } {
     let existing_res = read_journal(root.clone())
     let existing = match move existing_res {
         .Ok(.Some(j)) => j,
@@ -164,11 +164,11 @@ pub fn ensure_no_active_journal(root: str) -> Result<(), HostFsError> needs { st
     }
 }
 
-fn backup_path_for(root: str, id: std.Uuid, index: u64) -> str {
+priv fn backup_path_for(root: str, id: std.Uuid, index: u64) -> str {
     host.path_join(recovery_dir(root, id), "${index}.backup")
 }
 
-fn backup_modes_path(backup_path: str) -> str {
+priv fn backup_modes_path(backup_path: str) -> str {
     "${backup_path}.modes"
 }
 
@@ -178,7 +178,7 @@ struct SavedEntryMode {
     pub directory: bool,
 }
 
-fn collect_tree_modes(
+priv fn collect_tree_modes(
     root: str,
     rel: str,
     mut out: std.json.Writer,
@@ -220,9 +220,9 @@ fn collect_tree_modes(
             let child_rel = if rel.len() == 0u64 {
                 entry.name.clone()
             } else {
-                host.path_join(rel.clone(), entry.name.clone())
+                host.path_join(rel, entry.name.clone())
             }
-            match collect_tree_modes(root.clone(), child_rel, mut out) {
+            match collect_tree_modes(root, child_rel, mut out) {
                 .Ok(()) => {}
                 .Err(err) => return .Err(err.clone()),
             }
@@ -231,7 +231,7 @@ fn collect_tree_modes(
     .Ok(())
 }
 
-fn write_tree_modes(source: str, backup: str) -> Result<(), HostFsError> needs { std.sys.Fs } {
+priv fn write_tree_modes(source: str, backup: str) -> Result<(), HostFsError> needs { std.sys.Fs } {
     let w = std.json.Writer.new()
     w.begin_array()
     match collect_tree_modes(source, "", mut w) {
@@ -243,7 +243,7 @@ fn write_tree_modes(source: str, backup: str) -> Result<(), HostFsError> needs {
     write_secret(backup_modes_path(backup), std.bytes.of_str(text).view_of())
 }
 
-fn read_tree_modes(backup: str) -> Result<std.Map<str, u32>, HostFsError> needs { std.sys.Fs } {
+priv fn read_tree_modes(backup: str) -> Result<std.Map<str, u32>, HostFsError> needs { std.sys.Fs } {
     let mpath = backup_modes_path(backup)
     let out = std.Map.new<str, u32>()
     let observed = lstat_optional(mpath.clone())
@@ -310,7 +310,7 @@ fn read_tree_modes(backup: str) -> Result<std.Map<str, u32>, HostFsError> needs 
     .Ok(map)
 }
 
-fn lookup_saved_mode(modes: std.Map<str, u32>, rel: str, is_dir: bool) -> Option<u32> {
+priv fn lookup_saved_mode(modes: std.Map<str, u32>, rel: str, is_dir: bool) -> Option<u32> {
     let key = if is_dir { "d:${rel}" } else { "f:${rel}" }
     try {
         .Some(modes.get(key)?)
@@ -319,7 +319,7 @@ fn lookup_saved_mode(modes: std.Map<str, u32>, rel: str, is_dir: bool) -> Option
     }
 }
 
-fn restore_tree_with_modes(
+priv fn restore_tree_with_modes(
     source: str,
     destination: str,
     rel: str,
@@ -365,12 +365,12 @@ fn restore_tree_with_modes(
     }
     let total = 0u64
     for entry in entries {
-        let from = host.path_join(source.clone(), entry.name.clone())
-        let to = host.path_join(destination.clone(), entry.name.clone())
+        let from = host.path_join(source, entry.name.clone())
+        let to = host.path_join(destination, entry.name.clone())
         let child_rel = if rel.len() == 0u64 {
             entry.name.clone()
         } else {
-            host.path_join(rel.clone(), entry.name.clone())
+            host.path_join(rel, entry.name.clone())
         }
         match restore_tree_with_modes(from, to, child_rel, root_dir_mode, fallback_file_mode, modes) {
             .Ok(n) => total = total + n,
@@ -419,14 +419,14 @@ pub fn begin_journal(
         if !host.is_absolute_normalized(path.clone()) {
             return .Err(.InvalidPath { path: path.clone(), detail: "journal path is not normalized" })
         }
-        if host.is_forbidden_host_path_in_root(path.clone(), root.clone()) {
+        if host.is_forbidden_host_path_in_root(path.clone(), root) {
             return .Err(.ForbiddenPath { path: path.clone() })
         }
         if seen_paths.contains_str(path) {
             continue
         }
         let _ = seen_paths.insert_str_view(path)
-        let backup = backup_path_for(root.clone(), id, index)
+        let backup = backup_path_for(root, id, index)
         let existed = false
         let directory = false
         let mode_keep = 0o600u32
@@ -504,7 +504,7 @@ pub fn begin_journal(
 }
 
 /// Updates the journal phase to `committing` before writing the commit marker.
-pub fn publish_journal(root: str, j: journal.Journal) -> Result<journal.Journal, HostFsError> needs { std.sys.Fs } {
+priv fn publish_journal(root: str, j: journal.Journal) -> Result<journal.Journal, HostFsError> needs { std.sys.Fs } {
     let next = journal.Journal {
         id: j.id,
         schema: j.schema,
@@ -522,7 +522,7 @@ pub fn publish_journal(root: str, j: journal.Journal) -> Result<journal.Journal,
 }
 
 /// Writes `state/last-committed` containing the canonical transaction UUID and a newline.
-pub fn mark_committed(root: str, id: std.Uuid) -> Result<(), HostFsError> needs { std.sys.Fs } {
+priv fn mark_committed(root: str, id: std.Uuid) -> Result<(), HostFsError> needs { std.sys.Fs } {
     let text = "${id.text()}\n"
     write_secret(marker_path(root), std.bytes.of_str(text).view_of())
 }
@@ -552,7 +552,7 @@ pub fn restore_journal(root: str, j: journal.Journal) -> Result<(), HostFsError>
         .CleanupOnly => cleanup_journal(root, j),
         .RestoreBackups => {
             for backup in j.backups {
-                if !host.path_is_within(backup.backup.clone(), root.clone()) {
+                if !host.path_is_within(backup.backup.clone(), root) {
                     return .Err(.InvalidPath {
                         path: backup.backup.clone(),
                         detail: "journal backup lies outside root",

@@ -63,7 +63,7 @@ priv fn v_send_raw_and_read(port: u16, req: str) -> (u64, str) needs { std.sys.N
             std.sys.Net.close_quiet(move fd)
             text
         }
-        .Err(_) => "".clone(),
+        .Err(_) => "",
     }
     let elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000u64
     (elapsed_ms, body)
@@ -122,22 +122,9 @@ test "W3-2.7: slow /fetch upstream headers block GatewayServer.step and starve /
         fetch_cfg.idle_timeout_ms = 800u64
 
         let auth = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        let gw_cfg = gateway_http.GatewayConfig {
-            version: "0.1.7",
-            build_id: "w3-validation",
-            python_host_ready: false,
-            safe_mode: true,
-            invocation_id: "w3-2-7",
-            auth_token: auth.clone(),
-            fetch_config: .Some(fetch_cfg),
-        }
-        let srv_cfg = gateway_http.GatewayServerConfig {
-            host: "127.0.0.1",
-            port: 0u16,
-            max_conns: 32u64,
-            drain_ms: 1000u64,
-            tick_ms: 5u64,
-        }
+        let gw_cfg = test_gateway_cfg("w3-validation", "w3-2-7", auth.clone(), false, true)
+        gw_cfg.fetch_config = .Some(fetch_cfg)
+        let srv_cfg = test_server_cfg(32u64, 1000u64)
         let queue = gateway_http.WsDetachQueue.new()
         defer queue.release()
         let server = gateway_http.GatewayServer.open(srv_cfg, gw_cfg, queue)?
@@ -207,15 +194,7 @@ test "W3-2.7: admin_apply_json blocks calling thread with Clock.sleep(20ms) x 50
 }
 
 test "W3-3.x: daemon SIGTERM drops detached WS call still pending in coord.pending" {
-    provide {
-        storage.SafeFsHost,
-        std.sys.Host,
-        processes.SpawnHost,
-        notify.NotifyHost,
-        gateway_fetch.LiteralResolver,
-        tls_native.TlsHost,
-        tls_native.NativeTls,
-    } {
+    provide { TestDaemonRuntime } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w3-shutdown")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -275,7 +254,7 @@ test "W3-3.x: daemon SIGTERM drops detached WS call still pending in coord.pendi
 }
 
 test "W3-3.x: stop_all_workers stops stubborn workers sequentially (N * 2000ms)" {
-    provide { processes.SpawnHost, std.sys.Host } {
+    provide { TestHostSpawn } {
         let workers = Vec.new_linear<PluginWorker>()
         for i in 0u64..2u64 {
             let req = processes.SpawnRequest.new("/bin/sh")
@@ -316,7 +295,7 @@ test "W3-3.x: stop_all_workers stops stubborn workers sequentially (N * 2000ms)"
                 },
                 pid: spawned.pid,
                 generation: "gen-stubborn-${i}",
-                state: "running",
+                state: plugins.PluginState.Running,
                 sock: sock_a,
                 out_fd,
                 err_fd,

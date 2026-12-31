@@ -21,23 +21,23 @@
 namespace host
 
 /// Number of managed systemd units installed by a host installation.
-pub const HOST_UNIT_COUNT: u64 = 6u64
+priv const HOST_UNIT_COUNT: u64 = 6u64
 /// Maximum size of one extracted release archive entry (512 MiB).
-pub const MAX_TAR_ENTRY_BYTES: u64 = 512u64 * 1024u64 * 1024u64       // 512 MiB
+priv const MAX_TAR_ENTRY_BYTES: u64 = 512u64 * 1024u64 * 1024u64       // 512 MiB
 /// Maximum total extracted bytes across a release archive (2 GiB).
-pub const MAX_TAR_TOTAL_BYTES: u64 = 2u64 * 1024u64 * 1024u64 * 1024u64 // 2 GiB
+priv const MAX_TAR_TOTAL_BYTES: u64 = 2u64 * 1024u64 * 1024u64 * 1024u64 // 2 GiB
 /// Maximum number of entries allowed in a release archive.
-pub const MAX_TAR_ENTRIES: u64 = 50000u64
+priv const MAX_TAR_ENTRIES: u64 = 50000u64
 /// Maximum directory nesting depth allowed in a release archive.
-pub const MAX_TAR_DEPTH: u64 = 32u64
+priv const MAX_TAR_DEPTH: u64 = 32u64
 /// Disk-space safety margin reserved during install planning (16 MiB).
-pub const SPACE_SAFETY_MARGIN_BYTES: u64 = 16u64 * 1024u64 * 1024u64 // 16 MiB
+priv const SPACE_SAFETY_MARGIN_BYTES: u64 = 16u64 * 1024u64 * 1024u64 // 16 MiB
 /// Mode of the root-private staging directory (`0700`).
-pub const PRIVATE_WORK_DIR_MODE: u32 = 448u32
+priv const PRIVATE_WORK_DIR_MODE: u32 = 448u32
 /// Mode of installed executables (`0755`).
-pub const BIN_MODE: u32 = 493u32  // 0o755
+priv const BIN_MODE: u32 = 493u32  // 0o755
 /// Mode of installed configuration and data files (`0644`).
-pub const FILE_MODE: u32 = 420u32 // 0o644
+priv const FILE_MODE: u32 = 420u32 // 0o644
 
 /// Returns the canonical ordered list of systemd units managed by a host transaction.
 pub fn managed_units() -> Vec<str> {
@@ -68,7 +68,7 @@ pub enum InstallStage {
 }
 
 /// Canonical execution order of host installation stages.
-pub fn install_stage_order() -> Vec<InstallStage> {
+priv fn install_stage_order() -> Vec<InstallStage> {
     let s = Vec.with_capacity<InstallStage>(11u64)
     s.push(.Validating)
     s.push(.JournalPrepared)
@@ -102,12 +102,12 @@ pub fn InstallStage.rank(stage: InstallStage) -> u32 {
 }
 
 /// Returns `true` only when no protected path has been mutated yet.
-pub fn is_stage_before_first_mutation(stage: InstallStage) -> bool {
+priv fn is_stage_before_first_mutation(stage: InstallStage) -> bool {
     stage == .Validating || stage == .JournalPrepared
 }
 
 /// Returns `true` when the transaction has passed the durable commit marker.
-pub fn is_stage_committed(stage: InstallStage) -> bool {
+priv fn is_stage_committed(stage: InstallStage) -> bool {
     stage == .Committed || stage == .CleanedUp
 }
 

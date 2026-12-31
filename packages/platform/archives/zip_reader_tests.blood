@@ -107,16 +107,17 @@ priv fn build_zip(items: Vec<FixtureEntry>, comment: str) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn write_zip(td: std.r#test.TempDir, name: str, bytes: Vec<u8>) -> str
+priv fn write_zip(root: str, name: str, bytes: Vec<u8>) -> str
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    let path: str = std.r#test.TempDir.join(td, name)?
+    std.sys.Fs.make_dir_all(root)?
+    let path: str = std.path.join(root, name)
     std.sys.Fs.write(path.clone(), bytes)?
     path
 }
 
-priv fn open_zip_path(td: std.r#test.TempDir, name: str, bytes: Vec<u8>) -> ZipReader
+priv fn open_zip_path(root: str, name: str, bytes: Vec<u8>) -> ZipReader
     needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
-    let path: str = write_zip(td, name, bytes)?
+    let path: str = write_zip(root, name, bytes)?
     ZipReader.open(path)?
 }
 
@@ -134,14 +135,14 @@ priv fn read_entry_bytes(zr: ZipReader, index: u64, step: u64) -> Vec<u8>
     out
 }
 
-priv fn rejected_unsafe_path(path: str) -> bool needs { std.sys.Fs } {
+priv fn rejected_unsafe_path(path: str) -> bool needs { std.sys.Fs, std.test.Asserts } {
     try {
         let zr = ZipReader.open(path)?
         defer ZipReader.close(move zr)
         false
     } catch {
         ZipError.UnsafePath { .. } => true,
-        _ => false,
+        _ => { std.test.fail_msg("unexpected archive error"); false },
     }
 }
 
@@ -162,9 +163,8 @@ priv fn nul_name() -> str {
 }
 
 test "zip valid stored and deflated entries stream in small steps" {
-    provide { std.sys.SystemFs } {
-        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zc-zip-valid")?
-        defer std.r#test.TempDir.close_quiet(move td)
+    provide { std.sys.MemFs } {
+        let td: str = "/zc-zip-valid"
         let plain_big: Vec<u8> = []
         for i in 0u64..5000u64 { plain_big.push(((i * 17u64 + 3u64) & 0xffu64).to_u8()) }
         let bytes = build_zip(
@@ -193,9 +193,8 @@ test "zip valid stored and deflated entries stream in small steps" {
 }
 
 test "zip rejects a wrong CRC-32 on stored and deflated entries" {
-    provide { std.sys.SystemFs } {
-        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zc-zip-crc")?
-        defer std.r#test.TempDir.close_quiet(move td)
+    provide { std.sys.MemFs } {
+        let td: str = "/zc-zip-crc"
         let bad_stored = FixtureEntry {
             name: "bad.txt",
             payload: std.bytes.of_str("hello"),
@@ -212,7 +211,7 @@ test "zip rejects a wrong CRC-32 on stored and deflated entries" {
             false
         } catch {
             ZipError.CrcMismatch { .. } => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert saw_crc
 
@@ -226,16 +225,15 @@ test "zip rejects a wrong CRC-32 on stored and deflated entries" {
             false
         } catch {
             ZipError.CrcMismatch { .. } => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert saw_crc2
     }
 }
 
 test "zip reports truncated payload and oversized actual output" {
-    provide { std.sys.SystemFs } {
-        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zc-zip-trunc")?
-        defer std.r#test.TempDir.close_quiet(move td)
+    provide { std.sys.MemFs } {
+        let td: str = "/zc-zip-trunc"
         let truncated = FixtureEntry {
             name: "short.txt",
             payload: std.bytes.of_str("abc"),
@@ -251,7 +249,7 @@ test "zip reports truncated payload and oversized actual output" {
             false
         } catch {
             ZipError.Truncated => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert rejected
 
@@ -275,16 +273,15 @@ test "zip reports truncated payload and oversized actual output" {
             false
         } catch {
             ZipError.SizeMismatch { .. } => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert saw_size
     }
 }
 
 test "zip handles comments, zero entries, absent EOCD and duplicate names" {
-    provide { std.sys.SystemFs } {
-        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zc-zip-eocd")?
-        defer std.r#test.TempDir.close_quiet(move td)
+    provide { std.sys.MemFs } {
+        let td: str = "/zc-zip-eocd"
         let path = write_zip(
             td,
             "comment.zip",
@@ -303,7 +300,7 @@ test "zip handles comments, zero entries, absent EOCD and duplicate names" {
             false
         } catch {
             ZipError.EntryOutOfRange { .. } => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert bad_index
 
@@ -317,7 +314,7 @@ test "zip handles comments, zero entries, absent EOCD and duplicate names" {
             false
         } catch {
             ZipError.MissingEocd => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert missing
 
@@ -341,9 +338,8 @@ test "zip handles comments, zero entries, absent EOCD and duplicate names" {
 }
 
 test "zip rejects every Zip-Slip form and symlinks" {
-    provide { std.sys.SystemFs } {
-        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zc-zip-slip")?
-        defer std.r#test.TempDir.close_quiet(move td)
+    provide { std.sys.MemFs } {
+        let td: str = "/zc-zip-slip"
         let names: Vec<str> = [
             "../evil.txt",
             "a/../../evil.txt",
@@ -377,16 +373,15 @@ test "zip rejects every Zip-Slip form and symlinks" {
             false
         } catch {
             ZipError.SymlinkEntry { .. } => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert saw_symlink
     }
 }
 
 test "zip enforces archive, entry-count, entry-size and total-size limits" {
-    provide { std.sys.SystemFs } {
-        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zc-zip-limits")?
-        defer std.r#test.TempDir.close_quiet(move td)
+    provide { std.sys.MemFs } {
+        let td: str = "/zc-zip-limits"
         let bytes = build_zip(
             [
                 stored_fixture("a", std.bytes.of_str("1234")),
@@ -402,7 +397,7 @@ test "zip enforces archive, entry-count, entry-size and total-size limits" {
             false
         } catch {
             ZipError.TooManyEntries { .. } => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert too_many
 
@@ -412,7 +407,7 @@ test "zip enforces archive, entry-count, entry-size and total-size limits" {
             false
         } catch {
             ZipError.ArchiveTooLarge { .. } => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert too_large
 
@@ -422,7 +417,7 @@ test "zip enforces archive, entry-count, entry-size and total-size limits" {
             false
         } catch {
             ZipError.EntryTooLarge { .. } => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert entry_large
 
@@ -432,16 +427,15 @@ test "zip enforces archive, entry-count, entry-size and total-size limits" {
             false
         } catch {
             ZipError.TotalTooLarge { .. } => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert total_large
     }
 }
 
 test "zip reader never returns an entry path outside the jail for fuzzed names" (seed: u64) {
-    provide { std.sys.SystemFs } {
-        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zc-zip-path-fuzz")?
-        defer std.r#test.TempDir.close_quiet(move td)
+    provide { std.sys.MemFs } {
+        let td: str = "/zc-zip-path-fuzz"
         let tape = std.tape.fresh(seed)
         for i in 0u64..12u64 {
             let name = tape.ascii(80u64)
@@ -464,7 +458,8 @@ test "zip reader never returns an entry path outside the jail for fuzzed names" 
                 ZipReader.close(move zr)
                 all_ok
             } catch {
-                _ => true,
+                ZipError.MissingEocd | ZipError.Truncated | ZipError.Malformed | ZipError.UnsupportedZip64 | ZipError.UnsupportedMultiDisk | ZipError.Encrypted | ZipError.UnsupportedFlags { .. } | ZipError.UnsupportedCompression { .. } | ZipError.InvalidName | ZipError.UnsafePath { .. } | ZipError.SymlinkEntry { .. } | ZipError.TooManyEntries { .. } | ZipError.ArchiveTooLarge { .. } | ZipError.EntryTooLarge { .. } | ZipError.TotalTooLarge { .. } | ZipError.HeaderMismatch { .. } | ZipError.EntryOutOfRange { .. } | ZipError.CrcMismatch { .. } | ZipError.SizeMismatch { .. } | ZipError.CorruptDeflate | ZipError.DeflateLimit => true,
+                std.sys.IoError { .. } => { std.test.fail_msg("unexpected IoError while opening fuzzed ZIP"); false },
             }
             assert safe
         }
@@ -557,7 +552,7 @@ test "zip central-directory parser never exposes an entry outside the jail for t
             .Err(_) => true,
             .Ok(_) => false,
         },
-        _ => false,
+        _ => { std.test.fail_msg("unexpected archive error"); false },
     }
     assert safe
 }
@@ -567,7 +562,7 @@ test "zip open refuses symlinks to valid archives" {
         let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zc-zip-nofollow")?
         defer std.r#test.TempDir.close_quiet(move td)
         let bytes = build_zip([stored_fixture("hello.txt", std.bytes.of_str("world"))], "")
-        let target = write_zip(td, "real.zip", bytes)?
+        let target = write_zip(std.r#test.TempDir.path(td), "real.zip", bytes)?
         let link = std.path.join(std.r#test.TempDir.path(td), "link.zip")
         std.sys.Fs.symlink(target, link.clone())?
         let refused: bool = try {
@@ -575,7 +570,8 @@ test "zip open refuses symlinks to valid archives" {
             defer ZipReader.close(move zr)
             false
         } catch {
-            _ => true,
+            std.sys.IoError { .. } => true,
+            _ => { std.test.fail_msg("expected symlink open to fail with IoError"); false },
         }
         assert refused
     }

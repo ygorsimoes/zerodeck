@@ -1,0 +1,171 @@
+/// `workspace.blood` member and transitive grant policy validation for `zerodeck-policy graph`.
+namespace policy
+
+priv fn g_lookup_via(entries: [GraphViaGrant], via: [str]) -> Option<Vec<str>> {
+    for entry in entries {
+        if gp_same_strings(entry.via.view_of(), via) {
+            return .Some(entry.caps.clone())
+        }
+    }
+    .None
+}
+
+priv fn g_check_workspace(root: str, rules: GraphRuleSet, mut errors: Vec<str>) needs { std.sys.Fs } {
+    let ws_path: str = g_join(root.clone(), "workspace.blood")
+    let is_file: bool = match g_is_regular_file(ws_path.clone()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            errors.push(e)
+            false
+        }
+    }
+    if !is_file {
+        errors.push("workspace.blood is missing")
+        return
+    }
+    let text: str = match g_read_text(ws_path) {
+        .Ok(t) => t,
+        .Err(e) => {
+            errors.push(e)
+            return
+        }
+    }
+    let ws_raw: str = strip_comments(text)
+    let open_index: u64 = match gp_find_keyword_brace(ws_raw.clone(), "Workspace") {
+        .Some(idx) => idx,
+        .None => {
+            errors.push("workspace.blood: missing Workspace block")
+            return
+        }
+    }
+    let close_index: u64 = gp_find_matching(ws_raw.clone(), open_index, 123u8, 125u8)
+    if close_index >= ws_raw.len {
+        errors.push("workspace.blood: unclosed Workspace block")
+        return
+    }
+    let body: str = ws_raw[open_index + 1u64..close_index].clone()
+    let fields: Vec<ParsedField> = gp_parse_fields(body, "workspace.blood", mut errors)
+    match gp_field_index(fields.view_of(), "members") {
+        .None => errors.push("workspace.blood: field 'members' is missing or not a list"),
+        .Some(idx) => {
+            if !(fields[idx].kind is .List) {
+                errors.push("workspace.blood: field 'members' is missing or not a list")
+            } else {
+                let members: Vec<str> = gp_quoted_strings(fields[idx].value.clone())
+                if !gp_same_strings(members.view_of(), rules.workspace_members.view_of()) {
+                    errors.push("workspace.blood: members ${gp_list_repr(members.view_of())} diverge from expected ${gp_list_repr(rules.workspace_members.view_of())}")
+                }
+            }
+        }
+    }
+    match gp_field_index(fields.view_of(), "grants") {
+        .None => {}
+        .Some(idx) => {
+            if !(fields[idx].kind is .List) {
+                errors.push("workspace.blood: field 'grants' must be a list")
+            } else {
+                let graw: str = fields[idx].value.clone()
+                let gi_start: u64 = 0u64
+                let gn: u64 = graw.len
+                let seen_grants: Vec<Vec<str>> = []
+                let gi: u64 = gi_start
+                while gi < gn {
+                    while gi < gn && (
+                        is_ascii_ws(graw.byte(gi))
+                        || graw.byte(gi) == 44u8
+                        || graw.byte(gi) == 59u8
+                    ) {
+                        gi = gi + 1u64
+                    }
+                    if gi >= gn {
+                        break
+                    }
+                    let starts_grant: bool = gi + 5u64 <= gn && graw[gi..gi + 5u64] == "Grant"
+                    let grant_boundary_bad: bool = gi + 5u64 < gn
+                        && is_ident_char(graw.byte(gi + 5u64))
+                    if !starts_grant || grant_boundary_bad {
+                        errors.push("workspace.blood: unexpected item in grants")
+                        break
+                    }
+                    let gj: u64 = gi + 5u64
+                    while gj < gn && is_ascii_ws(graw.byte(gj)) {
+                        gj = gj + 1u64
+                    }
+                    if gj >= gn || graw.byte(gj) != 123u8 {
+                        errors.push("workspace.blood: Grant without a '{' block")
+                        break
+                    }
+                    let gend: u64 = gp_find_matching(graw, gj, 123u8, 125u8)
+                    if gend >= gn {
+                        errors.push("workspace.blood: unclosed Grant")
+                        break
+                    }
+                    let gbody: str = graw[gj + 1u64..gend].clone()
+                    let gfields: Vec<ParsedField> = gp_parse_fields(
+                        gbody,
+                        "workspace.blood.Grant",
+                        mut errors,
+                    )
+                    match gp_field_index(gfields.view_of(), "via") {
+                        .None => {
+                            errors.push("workspace.blood.Grant: field 'via' is missing or not a list")
+                            gi = gend + 1u64
+                            continue
+                        }
+                        .Some(vidx) => {
+                            if !(gfields[vidx].kind is .List) {
+                                errors.push("workspace.blood.Grant: field 'via' is missing or not a list")
+                                gi = gend + 1u64
+                                continue
+                            }
+                            let via: Vec<str> = gp_quoted_strings(gfields[vidx].value.clone())
+                            let via_display: str = gp_list_repr(via.view_of())
+                            let via_tuple: str = gp_tuple_repr(via.view_of())
+                            let _ = gp_parse_source(
+                                gfields.view_of(),
+                                "workspace.blood.Grant(${via_tuple})".clone(),
+                                false,
+                                mut errors,
+                            )
+                            let gcaps: Vec<str> = gp_parse_caps_field(
+                                gfields.view_of(),
+                                "caps",
+                                "workspace.blood.Grant(${via_tuple})",
+                                mut errors,
+                            )
+                            let unknown_gcaps: Vec<str> = gp_difference(
+                                gcaps.view_of(),
+                                rules.known_caps.view_of(),
+                            )
+                            if unknown_gcaps.len() > 0u64 {
+                                errors.push("workspace.blood.Grant(${via_display}): unknown caps ${gp_list_repr(unknown_gcaps.view_of())}")
+                            }
+                            let duplicate: bool = false
+                            for seen in seen_grants.clone() {
+                                if gp_same_strings(seen.view_of(), via.view_of()) {
+                                    duplicate = true
+                                }
+                            }
+                            if duplicate {
+                                errors.push("workspace.blood.Grant duplicate for via ${via_display}")
+                            }
+                            seen_grants.push(via.clone())
+                            match g_lookup_via(rules.allowed_workspace_grants.view_of(), via.view_of()) {
+                                .None => {
+                                    errors.push("workspace.blood.Grant not authorized for via ${via_display} with caps ${gp_list_repr(gcaps.view_of())}")
+                                }
+                                .Some(allowed_caps) => {
+                                    if !gp_subset(gcaps.view_of(), allowed_caps.view_of()) {
+                                        errors.push("workspace.blood.Grant(${via_display}) grants caps ${gp_list_repr(gcaps.view_of())} above the audited ${gp_list_repr(allowed_caps.view_of())}")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    gi = gend + 1u64
+                }
+            }
+        }
+    }
+}
+

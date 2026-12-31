@@ -1,0 +1,502 @@
+/// Asynchronous plugin install job state, resource ownership and reactor-driven step loop.
+namespace daemon
+
+// ---------------------------------------------------------------------------
+// Asynchronous plugin lifecycle jobs (Wave 4 P1-04/P1-06/P1-07)
+// ---------------------------------------------------------------------------
+
+/// Synthetic plugin name used to track asynchronous install calls in the pending-call coordinator.
+priv const PLUGIN_INSTALL_PLUGIN_NAME: str = "__install__";
+/// Install job phase: validate the install request, settings and source policy.
+priv const INSTALL_JOB_VALIDATE: u8 = 0u8;
+/// Install job phase: stream the remote archive into a private temp file.
+priv const INSTALL_JOB_DOWNLOAD: u8 = 1u8;
+/// Install job phase: copy a local archive into a private temp file.
+priv const INSTALL_JOB_COPY_LOCAL: u8 = 2u8;
+/// Install job phase: verify archive size and expected SHA-256, then create staging dirs.
+priv const INSTALL_JOB_VERIFY: u8 = 3u8;
+/// Install job phase: open the archive as bounded ZIP/TAR and prepare extraction.
+priv const INSTALL_JOB_EXTRACT_PREP: u8 = 4u8;
+/// Install job phase: extract archive entries into the staging tree under size limits.
+priv const INSTALL_JOB_EXTRACT: u8 = 5u8;
+/// Install job phase: locate the extracted plugin tree and validate its manifest.
+priv const INSTALL_JOB_STAGE: u8 = 6u8;
+/// Install job phase: fetch and SHA-256 verify declared remote binaries.
+priv const INSTALL_JOB_REMOTE_BINARIES: u8 = 7u8;
+/// Install job phase: swap the candidate tree into place and write the `published` journal.
+priv const INSTALL_JOB_ACTIVATE: u8 = 8u8;
+/// Install job phase: wait for the candidate worker startup readiness probe.
+priv const INSTALL_JOB_WAIT_WORKER: u8 = 9u8;
+/// Install job phase: durably write `confirmed` and remove the parked backup tree.
+priv const INSTALL_JOB_CONFIRM: u8 = 10u8;
+
+priv const INSTALL_COPY_CHUNK_BYTES: u64 = 262_144u64;
+priv const INSTALL_DOWNLOAD_BUDGET_BYTES: u64 = 262_144u64;
+priv const INSTALL_EXTRACT_CHUNK_BYTES: u64 = 65_536u64;
+priv const INSTALL_EXTRACT_BUDGET_BYTES: u64 = 262_144u64;
+
+/// One in-flight transactional plugin install driven by `step_plugin_install_jobs` on the reactor
+/// loop. All network/disk stages advance in bounded non-blocking turns.
+pub linear struct PluginInstallJob {
+    pub ipc_id: str,
+    pub req: InstallRequest,
+    pub phase: u8 = 0u8,
+    pub deadline_ns: u64 = 0u64,
+    pub token: str = "",
+    pub plugins_dir: str = "",
+    pub remote: bool = false,
+    pub allow_unverified: bool = false,
+    pub expected_sha: Option<str> = .None,
+    pub actual_sha: str = "",
+    pub temp_download: str = "",
+    pub verify_dir: str = "",
+    pub archive_path: str = "",
+    pub download_fd: Option<std.os.Fd> = .None,
+    pub src_fd: Option<std.os.Fd> = .None,
+    pub copied_bytes: u64 = 0u64,
+    pub hasher: hash.Sha256 = hash.Sha256.new(),
+    pub upstream_open: Option<gateway_fetch.UpstreamOpen> = .None,
+    pub upstream: Option<gateway_fetch.UpstreamStream> = .None,
+    pub staging_root: str = "",
+    pub raw_dir: str = "",
+    pub zip_reader: Option<archives.ZipReader> = .None,
+    pub tar_reader: Option<archives.TarReader> = .None,
+    pub extract_kind: u8 = 0u8,
+    pub extract_index: u64 = 0u64,
+    pub extract_total: u64 = 0u64,
+    pub extract_active: bool = false,
+    pub extract_mode: u32 = 0u32,
+    pub extract_entry_bytes: u64 = 0u64,
+    pub extract_fd: Option<std.os.Fd> = .None,
+    pub extract_src_fd: Option<std.os.Fd> = .None,
+    pub extract_zip_stream: Option<PluginInstallZipStream> = .None,
+    pub staged_plugin: Option<DiscoveredPlugin> = .None,
+    pub staged_dir: str = "",
+    pub wrapper_dir: Option<str> = .None,
+    pub existing_name: Option<str> = .None,
+    pub had_running_worker: bool = false,
+    pub replaced: bool = false,
+    pub pending: Option<PendingReplacement> = .None,
+    pub candidate_worker: Option<PluginWorker> = .None,
+    pub discovered: Option<DiscoveredPlugin> = .None,
+    pub keep_worker: bool = true,
+    pub remote_bin_index: u64 = 0u64,
+    pub remote_bin_stage: u8 = 0u8,
+    pub remote_bin_expected: Option<str> = .None,
+    pub remote_bin_actual: str = "",
+    pub remote_bin_temp: str = "",
+}
+
+/// Result of one bounded install-job step: keep advancing on a later turn, or finish with the
+/// encoded success payload to send to the waiting client.
+pub enum InstallJobDriver {
+    Continue,
+    Succeeded { outcome: str },
+}
+
+priv fn install_job_deadline(now_ns: u64) -> u64 {
+    let budget = contracts.limits.INSTALL_TIMEOUT_NS
+    if now_ns > u64.MAX - budget { u64.MAX } else { now_ns + budget }
+}
+
+/// Admits an install call as a pending WS call and schedules its asynchronous job.
+priv fn start_plugin_install_job(
+    mut jobs: Vec<PluginInstallJob>,
+    mut coord: CallCoordinator,
+    req: InstallRequest,
+    call_id: u64,
+    key: replay.DedupKey,
+    token_raw: u64,
+    now_ns: u64,
+) {
+    let _ = call_id
+    let ipc_id = "install-${coord.next_ipc_id}"
+    coord.next_ipc_id = coord.next_ipc_id + 1u64
+    let deadline = install_job_deadline(now_ns)
+    let subs = Vec.new<u64>()
+    subs.push(token_raw)
+    let new_idx = coord.pending.len()
+    coord.pending.push(PendingCall {
+        ipc_id: ipc_id.clone(),
+        plugin_name: PLUGIN_INSTALL_PLUGIN_NAME.clone(),
+        method_name: "loader/install_plugin",
+        args_json: "[]",
+        key: key.clone(),
+        subscribers: subs,
+        legacy: false,
+        admitted_at_ns: now_ns,
+        deadline_ns: deadline,
+        encoded_bytes: 0u64,
+    })
+    pending_index_add_entry(mut coord, new_idx, ipc_id.clone(), PLUGIN_INSTALL_PLUGIN_NAME.clone(), 0u64)
+    match req.expected_name.clone() {
+        .Some(expected) => {
+            match reserve_plugin_install_name(mut coord, expected.clone(), ipc_id.clone()) {
+                .Ok(()) => {}
+                .Err(err) => {
+                    let outs = coord.fail_ipc(now_ns, ipc_id.clone(), err.0, err.1)
+                    for item in outs {
+                        coord.deferred_ws_outputs.push(OutboundWs { token_raw: item.token_raw, text: item.text.clone() })
+                    }
+                    return
+                }
+            }
+        }
+        .None => {}
+    }
+    jobs.push_linear(PluginInstallJob {
+        ipc_id,
+        req: req.clone(),
+        deadline_ns: deadline,
+    })
+}
+
+priv fn put_job_upstream_open(mut job: PluginInstallJob, move v: gateway_fetch.UpstreamOpen) needs {
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+    std.sys.Net,
+} {
+    let old = std.mem.replace<Option<gateway_fetch.UpstreamOpen>>(mut job.upstream_open, .Some(move v))
+    match old {
+        .Some(o) => gateway_fetch.UpstreamOpen.close(move o),
+        .None => {}
+    }
+}
+
+priv fn put_job_upstream(mut job: PluginInstallJob, move v: gateway_fetch.UpstreamStream) needs {
+    gateway_fetch.FetchTls,
+    std.sys.Net,
+    std.sys.Poll,
+} {
+    let old = std.mem.replace<Option<gateway_fetch.UpstreamStream>>(mut job.upstream, .Some(move v))
+    match old {
+        .Some(s) => s.close(),
+        .None => {}
+    }
+}
+
+priv fn put_job_download_fd(mut job: PluginInstallJob, move fd: std.os.Fd) needs { std.sys.Fs } {
+    let old = std.mem.replace<Option<std.os.Fd>>(mut job.download_fd, .Some(move fd))
+    match old {
+        .Some(f) => std.sys.Fs.close_quiet(move f),
+        .None => {}
+    }
+}
+
+priv fn put_job_src_fd(mut job: PluginInstallJob, move fd: std.os.Fd) needs { std.sys.Fs } {
+    let old = std.mem.replace<Option<std.os.Fd>>(mut job.src_fd, .Some(move fd))
+    match old {
+        .Some(f) => std.sys.Fs.close_quiet(move f),
+        .None => {}
+    }
+}
+
+priv fn put_job_zip_reader(mut job: PluginInstallJob, move r: archives.ZipReader) needs { std.sys.Fs } {
+    let old = std.mem.replace<Option<archives.ZipReader>>(mut job.zip_reader, .Some(move r))
+    match old {
+        .Some(prev) => archives.ZipReader.close(move prev),
+        .None => {}
+    }
+}
+
+priv fn clear_job_zip_reader(mut job: PluginInstallJob) needs { std.sys.Fs } {
+    let old = std.mem.replace<Option<archives.ZipReader>>(mut job.zip_reader, .None)
+    match old {
+        .Some(prev) => archives.ZipReader.close(move prev),
+        .None => {}
+    }
+}
+
+priv fn put_job_tar_reader(mut job: PluginInstallJob, move r: archives.TarReader) needs { std.sys.Fs } {
+    let old = std.mem.replace<Option<archives.TarReader>>(mut job.tar_reader, .Some(move r))
+    match old {
+        .Some(prev) => archives.TarReader.close(move prev),
+        .None => {}
+    }
+}
+
+priv fn clear_job_tar_reader(mut job: PluginInstallJob) needs { std.sys.Fs } {
+    let old = std.mem.replace<Option<archives.TarReader>>(mut job.tar_reader, .None)
+    match old {
+        .Some(prev) => archives.TarReader.close(move prev),
+        .None => {}
+    }
+}
+
+priv fn put_job_extract_fd(mut job: PluginInstallJob, move fd: std.os.Fd) needs { std.sys.Fs } {
+    let old = std.mem.replace<Option<std.os.Fd>>(mut job.extract_fd, .Some(move fd))
+    match old {
+        .Some(prev) => std.sys.Fs.close_quiet(move prev),
+        .None => {}
+    }
+}
+
+priv fn clear_job_extract_fd(mut job: PluginInstallJob) needs { std.sys.Fs } {
+    let old = std.mem.replace<Option<std.os.Fd>>(mut job.extract_fd, .None)
+    match old {
+        .Some(prev) => std.sys.Fs.close_quiet(move prev),
+        .None => {}
+    }
+}
+
+priv fn put_job_extract_src_fd(mut job: PluginInstallJob, move fd: std.os.Fd) needs { std.sys.Fs } {
+    let old = std.mem.replace<Option<std.os.Fd>>(mut job.extract_src_fd, .Some(move fd))
+    match old {
+        .Some(prev) => std.sys.Fs.close_quiet(move prev),
+        .None => {}
+    }
+}
+
+priv fn clear_job_extract_src_fd(mut job: PluginInstallJob) needs { std.sys.Fs } {
+    let old = std.mem.replace<Option<std.os.Fd>>(mut job.extract_src_fd, .None)
+    match old {
+        .Some(prev) => std.sys.Fs.close_quiet(move prev),
+        .None => {}
+    }
+}
+
+priv fn put_job_extract_zip_stream(mut job: PluginInstallJob, move s: PluginInstallZipStream) {
+    let old = std.mem.replace<Option<PluginInstallZipStream>>(
+        mut job.extract_zip_stream,
+        .Some(move s),
+    )
+    match old {
+        .Some(_) => {}
+        .None => {}
+    }
+}
+
+priv fn clear_job_extract_zip_stream(mut job: PluginInstallJob) {
+    let old = std.mem.replace<Option<PluginInstallZipStream>>(mut job.extract_zip_stream, .None)
+    match old {
+        .Some(_) => {}
+        .None => {}
+    }
+}
+
+priv fn put_job_candidate_worker(mut job: PluginInstallJob, move w: PluginWorker) needs {
+    processes.SpawnHost,
+    std.sys.Net,
+    std.sys.Fs,
+    std.sys.Poll,
+} {
+    let old = std.mem.replace<Option<PluginWorker>>(mut job.candidate_worker, .Some(move w))
+    match old {
+        .Some(prev) => {
+            let _ = prev.stop()
+        }
+        .None => {}
+    }
+}
+
+priv fn close_install_job_resources(move job: PluginInstallJob) -> str needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    processes.SpawnHost,
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+} {
+    let PluginInstallJob {
+        ipc_id,
+        verify_dir,
+        temp_download,
+        staging_root,
+        remote_bin_temp,
+        download_fd,
+        src_fd,
+        upstream_open,
+        upstream,
+        zip_reader,
+        tar_reader,
+        extract_fd,
+        extract_src_fd,
+        candidate_worker,
+        ..
+    } = move job
+    match move upstream_open {
+        .Some(o) => gateway_fetch.UpstreamOpen.close(move o),
+        .None => {}
+    }
+    match move upstream {
+        .Some(s) => s.close(),
+        .None => {}
+    }
+    match move download_fd {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => {}
+    }
+    match move src_fd {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => {}
+    }
+    match move zip_reader {
+        .Some(r) => archives.ZipReader.close(move r),
+        .None => {}
+    }
+    match move tar_reader {
+        .Some(r) => archives.TarReader.close(move r),
+        .None => {}
+    }
+    match move extract_fd {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => {}
+    }
+    match move extract_src_fd {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => {}
+    }
+    match move candidate_worker {
+        .Some(w) => {
+            let _ = w.stop()
+        }
+        .None => {}
+    }
+    if verify_dir.len() > 0u64 {
+        remove_tree_quiet(verify_dir)
+    }
+    if temp_download.len() > 0u64 {
+        remove_path_quiet(temp_download)
+    }
+    if staging_root.len() > 0u64 {
+        remove_tree_quiet(staging_root)
+    }
+    if remote_bin_temp.len() > 0u64 && staging_root.len() == 0u64 {
+        remove_path_quiet(remote_bin_temp)
+    }
+    ipc_id
+}
+
+priv fn step_install_job(
+    mut job: PluginInstallJob,
+    mut coord: CallCoordinator,
+    mut workers: Vec<PluginWorker>,
+    now_ns: u64,
+) -> Result<InstallJobDriver, (str, str)> needs {
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Process,
+    processes.SpawnHost,
+    storage.SafeFs,
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+} {
+    if now_ns >= job.deadline_ns {
+        rollback_install_job_pending(mut job, mut coord, mut workers, now_ns)
+        return .Err(("CallTimeoutError", "plugin install timed out"))
+    }
+    if job.phase == INSTALL_JOB_VALIDATE {
+        return step_install_job_validate(mut job, mut coord)
+    } else if job.phase == INSTALL_JOB_DOWNLOAD {
+        return step_install_job_download(mut job, now_ns)
+    } else if job.phase == INSTALL_JOB_COPY_LOCAL {
+        return step_install_job_copy_local(mut job)
+    } else if job.phase == INSTALL_JOB_VERIFY {
+        return step_install_job_verify(mut job)
+    } else if job.phase == INSTALL_JOB_EXTRACT_PREP {
+        return step_install_job_extract_prep(mut job)
+    } else if job.phase == INSTALL_JOB_EXTRACT {
+        return step_install_job_extract(mut job)
+    } else if job.phase == INSTALL_JOB_STAGE {
+        return step_install_job_stage(mut job, mut coord)
+    } else if job.phase == INSTALL_JOB_REMOTE_BINARIES {
+        return step_install_job_remote_binaries(mut job, mut coord, now_ns)
+    } else if job.phase == INSTALL_JOB_ACTIVATE {
+        return step_install_job_activate(mut job, mut coord, mut workers, now_ns)
+    } else if job.phase == INSTALL_JOB_WAIT_WORKER {
+        return step_install_job_wait_worker(mut job, mut coord, mut workers, now_ns)
+    } else if job.phase == INSTALL_JOB_CONFIRM {
+        return step_install_job_confirm(mut job, mut coord, mut workers, now_ns)
+    } else {
+        return .Err(("BackendError", "unknown plugin install job phase"))
+    }
+}
+
+/// Advances all scheduled plugin install jobs by one bounded reactor turn and completes any
+/// finished WS pending call (or fails/cleans it on timeout/errors).
+priv fn step_plugin_install_jobs(
+    mut jobs: Vec<PluginInstallJob>,
+    mut coord: CallCoordinator,
+    mut workers: Vec<PluginWorker>,
+    now_ns: u64,
+) -> Vec<OutboundWs> needs {
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Process,
+    processes.SpawnHost,
+    storage.SafeFs,
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+} {
+    let out = Vec.new<OutboundWs>()
+    if jobs.len_linear() == 0u64 {
+        return out
+    }
+    let old = std.mem.replace<Vec<PluginInstallJob>>(mut jobs, Vec.new_linear<PluginInstallJob>())
+    for job in move old {
+        match step_install_job(mut job, mut coord, mut workers, now_ns) {
+            .Ok(.Continue) => {
+                jobs.push_linear(move job)
+            }
+            .Ok(.Succeeded { outcome }) => {
+                let ipc_id = close_install_job_resources(move job)
+                release_plugin_install_reservation(mut coord, ipc_id.clone())
+                let outs = coord.complete_ipc(
+                    now_ns,
+                    PLUGIN_INSTALL_PLUGIN_NAME.clone(),
+                    IpcReply {
+                        ipc_id,
+                        success: true,
+                        res_json: outcome,
+                        error_name: "",
+                        error_message: "",
+                    },
+                )
+                for item in outs {
+                    out.push(item.clone())
+                }
+            }
+            .Err((ename, emsg)) => {
+                let ipc_id = close_install_job_resources(move job)
+                release_plugin_install_reservation(mut coord, ipc_id.clone())
+                let outs = coord.complete_ipc(
+                    now_ns,
+                    PLUGIN_INSTALL_PLUGIN_NAME.clone(),
+                    IpcReply {
+                        ipc_id,
+                        success: false,
+                        res_json: "null",
+                        error_name: ename,
+                        error_message: emsg,
+                    },
+                )
+                for item in outs {
+                    out.push(item.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Closes any in-flight install job sockets/readers and removes staging state during shutdown.
+priv fn dispose_plugin_install_jobs(move jobs: Vec<PluginInstallJob>) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    processes.SpawnHost,
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+} {
+    for job in move jobs {
+        let _ = close_install_job_resources(move job)
+    }
+}

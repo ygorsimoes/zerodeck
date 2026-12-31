@@ -91,7 +91,7 @@ priv fn W4DnsTracker.release(move t: W4DnsTracker) {
 priv layer W4HangingResolver(tr: W4DnsTracker): gateway_fetch.HostResolver {
     fn resolve(host: str) -> Vec<network_policy.IpAddr> fails { gateway_fetch.ResolveError } {
         tr.inc_starts()
-        fail gateway_fetch.ResolveError { host: host.clone(), detail: "hanging".clone() }
+        fail gateway_fetch.ResolveError { host: host.clone(), detail: "hanging" }
     }
 
     fn resolve_start(host: str) -> gateway_fetch.ResolveStart {
@@ -192,7 +192,7 @@ test "P1-09 GatewayServer cancels pending_fetches and caps live DNS jobs past ma
             let s = GatewayServer.open(w4_server_cfg(4u64), w4_fetch_cfg(), queue)?
             .Some(move s)
         } catch {
-            _ => .None,
+            _ => { std.test.fail_msg("gateway server open failed"); .None },
         }
         let .Some(server) = move server_opt else {
             assert false

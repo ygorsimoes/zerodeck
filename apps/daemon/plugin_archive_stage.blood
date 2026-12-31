@@ -1,0 +1,448 @@
+/// Verified plugin archive staging, hashing, ZIP/TAR extraction and staged manifest discovery.
+namespace daemon
+
+priv fn hash_fd(fd: std.os.Fd, size: u64) -> Result<str, (str, str)> needs { std.sys.Fs } {
+    let hasher = hash.Sha256.new()
+    let off = 0u64
+    let chunk = std.bytes.Bytes.with_capacity(HASH_CHUNK_BYTES)
+    while off < size {
+        chunk.clear()
+        let rem = size - off
+        let want = if rem < HASH_CHUNK_BYTES { rem } else { HASH_CHUNK_BYTES }
+        let n: u64 = match (try std.sys.Fs.read_at(fd, off, want, mut chunk)) {
+            .Ok(got) => got,
+            .Err(err) => {
+                return .Err(("BackendError", "cannot hash archive: ${storage.io_error_detail(err)}"))
+            }
+        }
+        if n == 0u64 {
+            return .Err(("BackendError", "archive changed while hashing"))
+        }
+        hasher = hasher.update(chunk.view_of())
+        off = off + n
+    }
+    chunk.clear()
+    match (try std.sys.Fs.read_at(fd, size, 1u64, mut chunk)) {
+        .Ok(got) => if got > 0u64 {
+            return .Err(("BackendError", "archive changed while hashing"))
+        },
+        .Err(err) => return .Err(("BackendError", "cannot hash archive: ${storage.io_error_detail(err)}")),
+    }
+    .Ok(std.enc.hex_str(hasher.finish()))
+}
+
+/// One verified archive descriptor: hashing and extraction both use this same open file, so a
+/// path replacement after verification cannot change the bytes that are extracted.
+priv linear struct VerifiedArchive {
+    fd: std.os.Fd,
+    sha256: str,
+}
+
+priv fn VerifiedArchive.close(move archive: VerifiedArchive) needs { std.sys.Fs } {
+    let VerifiedArchive { fd, sha256: _ } = move archive
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn close_verified_archive(move archive: VerifiedArchive) needs { std.sys.Fs } {
+    VerifiedArchive.close(move archive)
+}
+
+priv fn open_archive_source(path: str, max_bytes: u64) -> Result<std.os.Fd, (str, str)> needs { std.sys.Fs } {
+    let fd = match (try std.sys.Fs.open(path.clone(), .ReadNonBlockNoFollow)) {
+        .Ok(f) => move f,
+        .Err(err) => {
+            if err.kind is .Other { code } && code == std.os.ELOOP {
+                return .Err(("ValueError", "install source must not be a symbolic link"))
+            }
+            return .Err(("BackendError", "cannot open archive: ${storage.io_error_detail(err)}"))
+        }
+    }
+    let st = match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(st) => st,
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(("BackendError", "cannot inspect archive: ${storage.io_error_detail(err)}"))
+        }
+    }
+    if st.kind is .Symlink {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(("ValueError", "install source must not be a symbolic link"))
+    }
+    if !(st.kind is .File) {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(("ValueError", "install source must be a regular file"))
+    }
+    if st.len > max_bytes {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(("BackendError", "archive exceeds the maximum size of ${max_bytes} bytes".clone()))
+    }
+    .Ok(move fd)
+}
+
+/// Opens `path` once without following symlinks, validates it through `fstat`, and hashes the
+/// exact descriptor. Only used by the standalone digest helper; installation descriptors are
+/// always copied to a private file first.
+priv fn open_verified_archive(path: str, max_bytes: u64) -> Result<VerifiedArchive, (str, str)> needs { std.sys.Fs } {
+    let fd = open_archive_source(path, max_bytes)?
+    let st = match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(st) => st,
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(("BackendError", "cannot inspect archive: ${storage.io_error_detail(err)}"))
+        }
+    }
+    match hash_fd(fd, st.len) {
+        .Ok(sha) => .Ok(VerifiedArchive { fd, sha256: sha }),
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            .Err(err)
+        }
+    }
+}
+
+/// Copies `source` in streaming 64 KiB chunks into a new private `0600` file
+/// `<copy_dir>/archive.bin` inside the caller-owned `0700` directory, hashing the bytes as they
+/// are written and syncing the copy before returning. Extraction uses only this private copy, so
+/// in-place mutation of the original writable inode after verification cannot change payloads.
+priv fn copy_verified_archive(
+    source: str,
+    copy_dir: str,
+    max_bytes: u64,
+) -> Result<VerifiedArchive, (str, str)> needs { std.sys.Fs } {
+    let src_fd = open_archive_source(source.clone(), max_bytes)?
+    let dest_path = "${copy_dir}/archive.bin"
+    let dest_fd = match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dest_path.clone()), .CreateNew, 0o600u32)) {
+        .Ok(f) => move f,
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move src_fd)
+            return .Err(("BackendError", "cannot create private archive copy: ${storage.io_error_detail(err)}"))
+        }
+    }
+    match (try std.sys.set_file_mode(dest_fd, 0o600u32)) {
+        .Ok(()) => {}
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move dest_fd)
+            std.sys.Fs.close_quiet(move src_fd)
+            return .Err(("BackendError", "cannot set private archive copy mode: ${storage.io_error_detail(err)}"))
+        }
+    }
+    let hasher = hash.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(HASH_CHUNK_BYTES)
+    let off = 0u64
+    let copy_err: Option<(str, str)> = .None
+    loop {
+        chunk.clear()
+        let read_res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.read_at(src_fd, off, HASH_CHUNK_BYTES, mut chunk)?)
+        } catch {
+            err => .Err(err)
+        }
+        let n = match read_res {
+            .Ok(n) => n,
+            .Err(err) => {
+                copy_err = .Some(("BackendError", "cannot read archive source: ${storage.io_error_detail(err)}"))
+                break
+            }
+        }
+        if n == 0u64 {
+            break
+        }
+        if n > max_bytes || off > max_bytes - n {
+            copy_err = .Some(("BackendError", "archive exceeds the maximum size of ${max_bytes} bytes".clone()))
+            break
+        }
+        hasher = hasher.update(chunk.view_of())
+        let mut_view = chunk.view_of()
+        let written_total = 0u64
+        while written_total < n {
+            let slice = mut_view[written_total..n]
+            let w_res: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.Fs.write_at(dest_fd, off + written_total, slice)?)
+            } catch {
+                err => .Err(err)
+            }
+            match w_res {
+                .Ok(written) => {
+                    if written == 0u64 {
+                        copy_err = .Some(("BackendError", "short write copying archive"))
+                        break
+                    }
+                    written_total = written_total + written
+                }
+                .Err(err) => {
+                    copy_err = .Some(("BackendError", "cannot write private archive copy: ${storage.io_error_detail(err)}"))
+                    break
+                }
+            }
+        }
+        if copy_err is .Some(_) {
+            break
+        }
+        off = off + n
+    }
+    if copy_err is .None {
+        match (try std.sys.Fs.sync(dest_fd, .Stable)) {
+            .Ok(()) => {}
+            .Err(err) => copy_err = .Some(("BackendError", "cannot sync private archive copy: ${storage.io_error_detail(err)}")),
+        }
+    }
+    std.sys.Fs.close_quiet(move dest_fd)
+    std.sys.Fs.close_quiet(move src_fd)
+    match copy_err {
+        .Some(err) => return .Err(err),
+        .None => {}
+    }
+    let fd = match (try std.sys.Fs.open(dest_path.clone(), .ReadNonBlockNoFollow)) {
+        .Ok(f) => move f,
+        .Err(err) => return .Err(("BackendError", "cannot open private archive copy: ${storage.io_error_detail(err)}")),
+    }
+    let st = match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(s) => s,
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(("BackendError", "cannot inspect private archive copy: ${storage.io_error_detail(err)}"))
+        }
+    }
+    if !(st.kind is .File) || st.len != off {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(("BackendError", "private archive copy is not a complete regular file"))
+    }
+    .Ok(VerifiedArchive { fd, sha256: hasher.hex() })
+}
+
+/// Takes ownership of a freshly created private download file as a verified archive descriptor.
+priv fn open_private_downloaded_archive(
+    path: str,
+    sha256: str,
+    max_bytes: u64,
+) -> Result<VerifiedArchive, (str, str)> needs { std.sys.Fs } {
+    let fd = match (try std.sys.Fs.open(path.clone(), .ReadNonBlockNoFollow)) {
+        .Ok(f) => move f,
+        .Err(err) => return .Err(("BackendError", "cannot open downloaded archive: ${storage.io_error_detail(err)}")),
+    }
+    let st = match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(s) => s,
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(("BackendError", "cannot inspect downloaded archive: ${storage.io_error_detail(err)}"))
+        }
+    }
+    if !(st.kind is .File) || st.len > max_bytes {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(("BackendError", "downloaded archive is not a bounded regular file"))
+    }
+    .Ok(VerifiedArchive { fd, sha256: sha256.clone() })
+}
+
+/// Computes the lowercase SHA-256 hex digest of a bounded regular file opened without following
+/// symlinks; returns a wire `(error_name, message)` on failure.
+priv fn sha256_file_hex(path: str, max_bytes: u64) -> Result<str, (str, str)> needs { std.sys.Fs } {
+    let verified = match open_verified_archive(path, max_bytes) {
+        .Ok(v) => move v,
+        .Err(err) => return .Err(err),
+    }
+    let VerifiedArchive { fd, sha256 } = move verified
+    std.sys.Fs.close_quiet(move fd)
+    .Ok(sha256)
+}
+
+priv fn normalize_zip_mode(entry: archives.ZipEntry) -> u32 {
+    let mode = entry.unix_mode ?? 0u32
+    if (mode & 0o111u32) != 0u32 { 0o755u32 } else { 0o644u32 }
+}
+
+priv fn extract_zip_archive(move fd: std.os.Fd, raw_dir: str) -> Result<(), (str, str)> needs { std.sys.Fs } {
+    let limits = archives.ZipLimits.default()
+    let opened: Result<archives.ZipReader, (str, str)> = try {
+        let r = archives.ZipReader.from_fd(move fd, limits)?
+        .Ok(r)
+    } catch {
+        _ => .Err(("ArchiveError", "invalid or unsafe ZIP archive")),
+    }
+    let reader = match move opened {
+        .Ok(r) => move r,
+        .Err(err) => return .Err(err),
+    }
+    defer archives.ZipReader.close(move reader)
+    let entries = archives.ZipReader.entries(reader)
+    let total: u64 = 0u64
+    for i in 0u64..entries.len() {
+        let entry = entries[i].clone()
+        match plugins.validate_safe_install_mode(entry.unix_mode ?? 0u32) {
+            .Ok(()) => {}
+            .Err(_) => return .Err(("ArchiveError", "archive entry has unsafe writable permissions")),
+        }
+        let dest = "${raw_dir}/${entry.path}"
+        if entry.is_dir {
+            match storage.create_dir_mode(dest.clone(), 0o755u32) {
+                .Ok(()) => {}
+                .Err(err) => return .Err(("ArchiveError", "cannot create archive directory: ${storage.platform_error_message(err)}")),
+            }
+            continue
+        }
+        let content = Vec.new<u8>()
+        let stream = match (try archives.ZipReader.open_entry(reader, i)) {
+            .Ok(s) => s,
+            .Err(_) => return .Err(("ArchiveError", "invalid ZIP entry")),
+        }
+        loop {
+            let part: Vec<u8> = []
+            let step_res: Result<Option<u64>, (str, str)> = try {
+                let n = stream.next(mut part, 65_536u64)?
+                .Ok(n)
+            } catch {
+                _ => .Err(("ArchiveError", "ZIP entry is corrupt or fails CRC verification")),
+            }
+            match move step_res {
+                .Ok(.Some(_)) => content.push_bytes(part.view_of()),
+                .Ok(.None) => break,
+                .Err(err) => return .Err(err.clone()),
+            }
+        }
+        total = total + content.len()
+        if total > MAX_PLUGIN_EXTRACT_BYTES {
+            return .Err(("ArchiveError", "archive exceeds the maximum extracted size"))
+        }
+        let mode = normalize_zip_mode(entry)
+        match write_extracted_file(dest, content.view_of(), mode) {
+            .Ok(()) => {}
+            .Err(msg) => return .Err(("ArchiveError", msg)),
+        }
+    }
+    .Ok(())
+}
+
+priv fn extract_tar_archive(move fd: std.os.Fd, raw_dir: str) -> Result<(), (str, str)> needs { std.sys.Fs } {
+    let limits = archives.TarLimits.default()
+    let opened: Result<archives.TarReader, (str, str)> = try {
+        let r = archives.TarReader.from_fd(move fd, limits)?
+        .Ok(r)
+    } catch {
+        _ => .Err(("ArchiveError", "invalid or unsafe TAR archive")),
+    }
+    let reader = match move opened {
+        .Ok(r) => move r,
+        .Err(err) => return .Err(err),
+    }
+    defer archives.TarReader.close(move reader)
+    let total: u64 = 0u64
+    loop {
+        let next_res: Result<Option<archives.TarEntry>, (str, str)> = try {
+            let n = reader.next_entry()?
+            .Ok(n)
+        } catch {
+            _ => .Err(("ArchiveError", "invalid or unsafe TAR entry")),
+        }
+        let next = match move next_res {
+            .Ok(v) => v,
+            .Err(err) => return .Err(err),
+        }
+        let .Some(entry) = next else {
+            break
+        }
+        match plugins.validate_safe_install_mode(entry.mode & 0o777u32) {
+            .Ok(()) => {}
+            .Err(_) => return .Err(("ArchiveError", "archive entry has unsafe writable permissions")),
+        }
+        let dest = "${raw_dir}/${entry.path}"
+        if entry.kind is .Directory {
+            match storage.create_dir_mode(dest.clone(), 0o755u32) {
+                .Ok(()) => {}
+                .Err(err) => return .Err(("ArchiveError", "cannot create archive directory: ${storage.platform_error_message(err)}")),
+            }
+            continue
+        }
+        let content = Vec.new<u8>()
+        loop {
+            let part: Vec<u8> = []
+            let step_res: Result<Option<u64>, (str, str)> = try {
+                let n = reader.next_data(mut part, 65_536u64)?
+                .Ok(n)
+            } catch {
+                _ => .Err(("ArchiveError", "truncated TAR entry")),
+            }
+            match move step_res {
+                .Ok(.Some(_)) => content.push_bytes(part.view_of()),
+                .Ok(.None) => break,
+                .Err(err) => return .Err(err.clone()),
+            }
+        }
+        total = total + content.len()
+        if total > MAX_PLUGIN_EXTRACT_BYTES {
+            return .Err(("ArchiveError", "archive exceeds the maximum extracted size"))
+        }
+        match write_extracted_file(dest, content.view_of(), entry.mode) {
+            .Ok(()) => {}
+            .Err(msg) => return .Err(("ArchiveError", msg)),
+        }
+    }
+    .Ok(())
+}
+
+priv fn extract_verified_archive(move archive: VerifiedArchive, raw_dir: str) -> Result<(), (str, str)> needs { std.sys.Fs } {
+    let VerifiedArchive { fd, sha256: _ } = move archive
+    let magic = std.bytes.Bytes.with_capacity(4u64)
+    let got: u64 = match (try std.sys.Fs.read_at(fd, 0u64, 4u64, mut magic)) {
+        .Ok(n) => n,
+        .Err(_) => 0u64,
+    }
+    let is_zip = got >= 2u64 && magic.byte(0u64) == 0x50u8 && magic.byte(1u64) == 0x4bu8
+    if is_zip {
+        return extract_zip_archive(move fd, raw_dir)
+    }
+    extract_tar_archive(move fd, raw_dir)
+}
+
+priv struct ExtractedStaging {
+    staging_root: str,
+    staged_dir: str,
+    wrapper_dir: Option<str>,
+}
+
+priv fn find_staged_plugin(move raw_dir: str, move staging_root: str) -> Result<ExtractedStaging, (str, str)> needs { std.sys.Fs } {
+    let root_manifest = "${raw_dir}/plugin.json"
+    match lstat_optional(root_manifest) {
+        .Ok(.Some(st)) => {
+            if !(st.kind is .File) {
+                return .Err(("ArchiveError", "archive root plugin.json is not a regular file"))
+            }
+            return .Ok(ExtractedStaging { staging_root, staged_dir: raw_dir.clone(), wrapper_dir: .None })
+        }
+        .Ok(.None) => {}
+        .Err(err) => return .Err(("ArchiveError", "cannot inspect extracted archive: ${storage.io_error_detail(err)}")),
+    }
+    let entries = match (try std.sys.Fs.list(raw_dir)) {
+        .Ok(l) => l,
+        .Err(_) => return .Err(("ArchiveError", "cannot list extracted archive")),
+    }
+    let kept = Vec.new<std.sys.DirEntry>()
+    for i in 0u64..entries.len() {
+        let entry = entries[i].clone()
+        if entry.name == "__MACOSX" || entry.name == ".DS_Store" {
+            continue
+        }
+        kept.push(entry)
+    }
+    if kept.len() != 1u64 {
+        return .Err(("ArchiveError", "archive does not contain a top-level plugin.json manifest"))
+    }
+    let wrapper = kept[0u64].clone()
+    if !(wrapper.kind is .Dir) || wrapper.name.starts_with(".") {
+        return .Err(("ArchiveError", "archive does not contain a top-level plugin.json manifest"))
+    }
+    let wrapper_path = "${raw_dir}/${wrapper.name}"
+    match lstat_optional("${wrapper_path}/plugin.json") {
+        .Ok(.Some(st)) => {
+            if !(st.kind is .File) {
+                return .Err(("ArchiveError", "archive does not contain a top-level plugin.json manifest"))
+            }
+        }
+        .Ok(.None) => return .Err(("ArchiveError", "archive does not contain a top-level plugin.json manifest")),
+        .Err(err) => return .Err(("ArchiveError", "cannot inspect extracted archive: ${storage.io_error_detail(err)}")),
+    }
+    .Ok(ExtractedStaging {
+        staging_root,
+        staged_dir: wrapper_path,
+        wrapper_dir: .Some(wrapper.name.clone()),
+    })
+}

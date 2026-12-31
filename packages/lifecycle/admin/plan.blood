@@ -20,7 +20,7 @@ pub enum Authorization {
 
 /// Exact destination selected by the operator.
 @derive(Eq)
-pub enum ReleaseTarget {
+priv enum ReleaseTarget {
     Stable,
     Beta,
     ExactVersion { version: str },
@@ -441,7 +441,7 @@ pub fn valid_plan_shape(
 /// binding, exact signed target and authorization availability. It deliberately rejects any
 /// backwards clock (`now_ns < created_at_ns`) as fail-closed; the pre-Blood protocol check
 /// only compared against `now + 300`.
-pub fn valid_plan(
+priv fn valid_plan(
     plan: Plan,
     now_ns: u64,
     current: CurrentState,

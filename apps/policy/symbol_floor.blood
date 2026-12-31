@@ -1,0 +1,323 @@
+/// ELF64 symbol-version ABI floor gate (`zerodeck-policy symbol-floor`).
+///
+/// Ports `tools/check-symbol-floor.sh`: enforces the runtime image floor on `GLIBC_*`,
+/// `OPENSSL_*` and `GLIBCXX_*` version needs plus `GLIBC_ABI_DT_RELR` by reading ELF64 with
+/// `pkg/binfmt` instead of `readelf -V`.
+namespace policy
+
+/// Parsed version floors applied by the symbol-floor gate.
+@derive(Eq)
+pub struct VersionFloors {
+    pub max_glibc: str,
+    pub max_openssl: str,
+    pub max_glibcxx: str,
+}
+
+/// Outcome of checking one labelled ELF image.
+pub struct SymbolFloorOutcome {
+    pub ok: bool,
+    pub success_line: str,
+    pub errors: Vec<str>,
+}
+
+/// True when `s` is a dotted decimal version (`^[0-9]+(\.[0-9]+)*$`).
+priv fn is_dotted_version(s: str) -> bool {
+    binfmt.parse_version(s) is .Some(_)
+}
+
+/// True when dotted version `a` is strictly greater than dotted version `b`.
+priv fn version_greater(a: str, b: str) -> bool {
+    match binfmt.compare_versions(a.clone(), b.clone()) {
+        .Some(std.Ordering.Greater) => true,
+        _ => false,
+    }
+}
+
+/// Parses the command-line floor values, defaulting from `ZERODECK_MAX_*` and the bookworm floor.
+priv fn resolve_floors(
+    max_glibc_in: Option<str>,
+    max_openssl_in: Option<str>,
+    max_glibcxx_in: Option<str>,
+) -> VersionFloors needs { std.sys.Env } {
+    let max_glibc: str = match max_glibc_in {
+        .Some(v) => v.clone(),
+        .None => env_or("ZERODECK_MAX_GLIBC", "2.36"),
+    }
+    let max_openssl: str = match max_openssl_in {
+        .Some(v) => v.clone(),
+        .None => env_or("ZERODECK_MAX_OPENSSL", "3.0.9"),
+    }
+    let max_glibcxx: str = match max_glibcxx_in {
+        .Some(v) => v.clone(),
+        .None => env_or("ZERODECK_MAX_GLIBCXX", "none"),
+    }
+    VersionFloors { max_glibc, max_openssl, max_glibcxx }
+}
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty(name.clone()) {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+/// Returns an error line when `val` is not a valid floor for `name`, or empty when valid.
+priv fn validate_floor(name: str, val: str, allow_none: bool) -> str {
+    if allow_none && val == "none" {
+        return ""
+    }
+    if !is_dotted_version(val.clone()) {
+        return "check-symbol-floor: invalid ${name}: '${val}'".clone()
+    }
+    ""
+}
+
+/// Evaluates a set of `.gnu.version_r` names against the floors, reproducing the shell gate's
+/// diagnostics and summary line.
+priv fn evaluate_symbol_names(
+    label: str,
+    names: [str],
+    has_dt_relr_dynamic: bool,
+    floors: VersionFloors,
+) -> SymbolFloorOutcome {
+    let errors: Vec<str> = []
+    let hi_glibc: str = ""
+    let hi_openssl: str = ""
+    let hi_glibcxx: str = ""
+    let saw_dt_relr: bool = has_dt_relr_dynamic
+
+    for name in names {
+        if name.starts_with("GLIBC_") {
+            let rest: str = name[6..name.len()].clone()
+            if rest == "ABI_DT_RELR" {
+                saw_dt_relr = true
+                if version_greater("2.36", floors.max_glibc) {
+                    errors.push("check-symbol-floor: ${label} requires GLIBC_ABI_DT_RELR (needs glibc >= 2.36, floor is ${floors.max_glibc})")
+                }
+            } else if rest.starts_with("ABI_") {
+                errors.push("check-symbol-floor: ${label} requires unrecognized glibc ABI tag GLIBC_${rest}")
+            } else if is_dotted_version(rest.clone()) {
+                if hi_glibc == "" || version_greater(rest.clone(), hi_glibc.clone()) {
+                    hi_glibc = rest.clone()
+                }
+                if version_greater(rest.clone(), floors.max_glibc) {
+                    errors.push("check-symbol-floor: ${label} requires GLIBC_${rest} (exceeds floor ${floors.max_glibc})")
+                }
+            }
+        } else if name.starts_with("OPENSSL_") {
+            let ver: str = name[8..name.len()].clone()
+            if is_dotted_version(ver.clone()) {
+                if hi_openssl == "" || version_greater(ver.clone(), hi_openssl.clone()) {
+                    hi_openssl = ver.clone()
+                }
+                if version_greater(ver.clone(), floors.max_openssl) {
+                    errors.push("check-symbol-floor: ${label} requires OPENSSL_${ver} (exceeds floor ${floors.max_openssl})")
+                }
+            }
+        } else if name.starts_with("GLIBCXX_") {
+            let ver: str = name[8..name.len()].clone()
+            if is_dotted_version(ver.clone()) {
+                if hi_glibcxx == "" || version_greater(ver.clone(), hi_glibcxx.clone()) {
+                    hi_glibcxx = ver.clone()
+                }
+                if floors.max_glibcxx == "none" {
+                    errors.push("check-symbol-floor: ${label} requires GLIBCXX_${ver} (disallowed: libstdc++ is not in runtime)")
+                } else if version_greater(ver.clone(), floors.max_glibcxx) {
+                    errors.push("check-symbol-floor: ${label} requires GLIBCXX_${ver} (exceeds floor ${floors.max_glibcxx})")
+                }
+            }
+        }
+    }
+
+    if hi_glibc == "" {
+        errors.push("check-symbol-floor: ${label}: no GLIBC_* version entries found in .gnu.version_r")
+    }
+    if errors.len() > 0u64 {
+        return SymbolFloorOutcome { ok: false, success_line: "", errors }
+    }
+    let summary: str = "GLIBC_${hi_glibc}".clone()
+    if saw_dt_relr {
+        summary = "${summary} (+DT_RELR>=2.36)".clone()
+    }
+    if hi_openssl != "" {
+        summary = "${summary} OPENSSL_${hi_openssl}".clone()
+    }
+    if hi_glibcxx != "" {
+        summary = "${summary} GLIBCXX_${hi_glibcxx}".clone()
+    }
+    SymbolFloorOutcome {
+        ok: true,
+        success_line: "check-symbol-floor: ok ${label} (${summary})".clone(),
+        errors,
+    }
+}
+
+priv fn collect_foreign_version_names(bytes: [u8], file: binfmt.Elf64File) -> Option<Vec<str>> {
+    let si: u64 = binfmt.find_section_by_type(file, binfmt.SHT_GNU_VERNEED)?
+    let sh: binfmt.Shdr = file.shdrs[si]
+    if sh.sh_link == 0u32 {
+        return .None
+    }
+    let strtab: [u8] = binfmt.section_bytes(bytes, file, sh.sh_link.to_u64())?
+    let table: [u8] = binfmt.section_bytes(bytes, file, si)?
+    let names: Vec<str> = []
+    let at: u64 = 0u64
+    let guard: u64 = 0u64
+    let total: u64 = 0u64
+    loop {
+        if guard >= 4096u64 || at > table.len() || table.len() - at < 16u64 {
+            return .None
+        }
+        let vn_cnt: u64 = std.bytes.load_u16_le(table, at + 2u64).to_u64()
+        let vn_aux: u64 = std.bytes.load_u32_le(table, at + 8u64).to_u64()
+        let vn_next: u64 = std.bytes.load_u32_le(table, at + 12u64).to_u64()
+        let aux: u64 = at + vn_aux
+        let n: u64 = 0u64
+        while n < vn_cnt {
+            if total >= 16384u64 || aux > table.len() || table.len() - aux < 16u64 {
+                return .None
+            }
+            total = total + 1u64
+            let vna_name: u64 = std.bytes.load_u32_le(table, aux + 8u64).to_u64()
+            let vna_next: u64 = std.bytes.load_u32_le(table, aux + 12u64).to_u64()
+            if vna_name >= strtab.len() {
+                return .None
+            }
+            let end: u64 = std.bytes.find_byte(strtab, vna_name, strtab.len(), 0u8)
+            if end >= strtab.len() {
+                return .None
+            }
+            let full: str = match (try std.bytes.to_str(strtab[vna_name..end])) {
+                .Ok(v) => v,
+                .Err(_) => return .None,
+            }
+            if full.starts_with("OPENSSL_") || full.starts_with("GLIBCXX_") {
+                names.push(full)
+            }
+            if vna_next == 0u64 {
+                if n + 1u64 < vn_cnt {
+                    return .None
+                }
+                break
+            }
+            if vna_next > table.len() - aux {
+                return .None
+            }
+            aux = aux + vna_next
+            n = n + 1u64
+        }
+        if vn_next == 0u64 {
+            break
+        }
+        if vn_next > table.len() - at {
+            return .None
+        }
+        at = at + vn_next
+        guard = guard + 1u64
+    }
+    .Some(names)
+}
+
+priv fn fail_outcome(label: str, message: str) -> SymbolFloorOutcome {
+    let errors: Vec<str> = []
+    errors.push("check-symbol-floor: ${label}: ${message}")
+    SymbolFloorOutcome { ok: false, success_line: "", errors }
+}
+
+/// Checks one ELF64 image held in memory. Every malformed or missing structure fails closed.
+priv fn check_symbol_bytes(
+    label: str,
+    bytes: [u8],
+    floors: VersionFloors,
+) -> SymbolFloorOutcome {
+    let file: binfmt.Elf64File = match binfmt.parse_elf64(bytes) {
+        .Some(f) => f,
+        .None => return fail_outcome(label, "not an ELF64 binary"),
+    }
+    if binfmt.find_section_by_type(file, binfmt.SHT_GNU_VERNEED) is .None {
+        return fail_outcome(label, "missing .gnu.version_r section")
+    }
+    let dyn_info: binfmt.DynamicInfo = match binfmt.dynamic_info(bytes, file) {
+        .Some(d) => d,
+        .None => return fail_outcome(label, "invalid ELF dynamic section"),
+    }
+    let glibc: binfmt.GlibcNeeds = match binfmt.glibc_needs(bytes, file) {
+        .Some(g) => g,
+        .None => return fail_outcome(label, "malformed .gnu.version_r section"),
+    }
+    let foreign: Vec<str> = match collect_foreign_version_names(bytes, file) {
+        .Some(v) => v,
+        .None => return fail_outcome(label, "malformed .gnu.version_r section"),
+    }
+    let names: Vec<str> = []
+    for version in glibc.versions {
+        names.push("GLIBC_${version}")
+    }
+    for name in foreign {
+        names.push(name.clone())
+    }
+    evaluate_symbol_names(label, names.view_of(), dyn_info.has_relr, floors)
+}
+
+/// Runs the `symbol-floor` subcommand over the parsed options and returns captured output.
+priv fn run_symbol_floor(opts: SymbolFloorOpts) -> GateRun needs { std.sys.Fs, std.sys.Env } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let err: std.bytes.Bytes = std.bytes.Bytes.new()
+    let floors: VersionFloors = resolve_floors(opts.max_glibc, opts.max_openssl, opts.max_glibcxx)
+
+    let bad_glibc: str = validate_floor("max-glibc", floors.max_glibc.clone(), false)
+    if bad_glibc != "" {
+        push_line(mut err, bad_glibc)
+        return finish_run(2u8, out, err)
+    }
+    let bad_openssl: str = validate_floor("max-openssl", floors.max_openssl.clone(), false)
+    if bad_openssl != "" {
+        push_line(mut err, bad_openssl)
+        return finish_run(2u8, out, err)
+    }
+    let bad_glibcxx: str = validate_floor("max-glibcxx", floors.max_glibcxx.clone(), true)
+    if bad_glibcxx != "" {
+        push_line(mut err, bad_glibcxx)
+        return finish_run(2u8, out, err)
+    }
+    if opts.targets.len() == 0u64 {
+        push_line(mut err, "usage: zerodeck-policy symbol-floor [--max-glibc X.Y] [--max-openssl X.Y.Z] [--max-glibcxx X.Y.Z|none] <binary>...")
+        return finish_run(2u8, out, err)
+    }
+
+    let overall: bool = false
+    for path in opts.targets {
+        let available: bool = match (try std.sys.Fs.stat(path.clone())) {
+            .Ok(st) => st.kind is .File,
+            .Err(_) => false,
+        }
+        if !available {
+            push_line(mut err, "check-symbol-floor: missing binary: ${path}")
+            overall = true
+            continue
+        }
+        let data: std.Vec<u8> = match (try std.sys.Fs.read(path.clone())) {
+            .Ok(v) => v,
+            .Err(e) => {
+                push_line(mut err, "check-symbol-floor: cannot read ${path}: ${e.kind.message()}")
+                overall = true
+                continue
+            }
+        }
+        let floors_copy: VersionFloors = VersionFloors {
+            max_glibc: floors.max_glibc.clone(),
+            max_openssl: floors.max_openssl.clone(),
+            max_glibcxx: floors.max_glibcxx.clone(),
+        }
+        let verdict: SymbolFloorOutcome = check_symbol_bytes(path.clone(), data.view_of(), floors_copy)
+        if verdict.ok {
+            push_line(mut out, verdict.success_line)
+        } else {
+            overall = true
+            for line in verdict.errors {
+                push_line(mut err, line)
+            }
+        }
+    }
+    finish_run(if overall { 1u8 } else { 0u8 }, out, err)
+}

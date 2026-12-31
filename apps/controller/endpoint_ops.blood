@@ -1,7 +1,7 @@
 /// Loopback daemon endpoint discovery and auth-token commands (`url`, `token`).
 namespace controller
 
-fn endpoint_base_from_env() -> Result<str, OpError> needs { std.sys.Env } {
+priv fn endpoint_base_from_env() -> Result<str, OpError> needs { std.sys.Env } {
     let endpoint: str = resolve_ready_url()
     match steam_bundle.parse_loopback_http_endpoint(endpoint.clone()) {
         .Ok(parsed) => .Ok("http://${parsed.authority}".clone()),
@@ -10,8 +10,8 @@ fn endpoint_base_from_env() -> Result<str, OpError> needs { std.sys.Env } {
 }
 
 /// Formats the standard unreachable-daemon next-step guidance for a loopback base URL.
-pub fn endpoint_next_hint(base: str, auth_note: bool) -> str {
-    let port_suffix: str = if std.text.ends_with(base.clone(), ":1337".clone()) {
+priv fn endpoint_next_hint(base: str, auth_note: bool) -> str {
+    let port_suffix: str = if std.text.ends_with(base.clone(), ":1337") {
         "; port 1337 is shared with Decky Loader, so pass --port 1338 in ./scripts/dev when it is busy"
     } else {
         ""
@@ -25,7 +25,7 @@ pub fn endpoint_next_hint(base: str, auth_note: bool) -> str {
 }
 
 /// Fetches the live daemon's ephemeral `X-Decky-Auth` token from `${base}/auth/token`.
-pub fn endpoint_fetch_token(base: str) -> Result<str, OpError> needs {
+priv fn endpoint_fetch_token(base: str) -> Result<str, OpError> needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, gateway_fetch.HostResolver, tls_native.TlsClient
 } {
     let token_bytes = match net_fetch_loopback_auth_request(
@@ -54,7 +54,7 @@ pub fn endpoint_fetch_token(base: str) -> Result<str, OpError> needs {
 }
 
 /// Prints the resolved daemon URL plus its health, readiness and token endpoints.
-pub fn op_url(json: bool) -> OpOutcome needs { std.sys.Env } {
+priv fn op_url(json: bool) -> OpOutcome needs { std.sys.Env } {
     let base: str = match endpoint_base_from_env() {
         .Ok(b) => b,
         .Err(err) => return op_from_result(.Err(err)),
@@ -67,7 +67,7 @@ pub fn op_url(json: bool) -> OpOutcome needs { std.sys.Env } {
         w.field_str("health", "${base}/healthz")
         w.field_str("ready", "${base}/readyz")
         w.field_str("auth_token", "${base}/auth/token")
-        w.field_str("auth_header", "X-Decky-Auth".clone())
+        w.field_str("auth_header", "X-Decky-Auth")
         w.end_object()
         return op_ok(ops_json_writer_compact_text(move w))
     }
@@ -75,7 +75,7 @@ pub fn op_url(json: bool) -> OpOutcome needs { std.sys.Env } {
 }
 
 /// Fetches and prints the live daemon's ephemeral auth token (never a stale env value).
-pub fn op_token(json: bool) -> OpOutcome needs {
+priv fn op_token(json: bool) -> OpOutcome needs {
     std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, gateway_fetch.HostResolver,
     tls_native.TlsClient
 } {
@@ -92,7 +92,7 @@ pub fn op_token(json: bool) -> OpOutcome needs {
         w.begin_object()
         w.field_u64("schema", 1u64)
         w.field_str("url", base.clone())
-        w.field_str("header", "X-Decky-Auth".clone())
+        w.field_str("header", "X-Decky-Auth")
         w.field_str("token", token.clone())
         w.end_object()
         return op_ok(ops_json_writer_compact_text(move w))

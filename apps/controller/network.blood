@@ -7,45 +7,45 @@
 namespace controller
 
 /// Admin-operation deadlines from `docs/architecture/performance-budget.md`.
-pub const NET_CHECK_DEADLINE_NS: u64 = 180u64 * 1_000_000_000u64
+priv const NET_CHECK_DEADLINE_NS: u64 = 180u64 * 1_000_000_000u64
 /// Deadline budget for computing an admin plan.
-pub const NET_PLAN_DEADLINE_NS: u64 = 120u64 * 1_000_000_000u64
+priv const NET_PLAN_DEADLINE_NS: u64 = 120u64 * 1_000_000_000u64
 /// Deadline budget for applying an admin plan.
-pub const NET_APPLY_DEADLINE_NS: u64 = 30u64 * 1_000_000_000u64
+priv const NET_APPLY_DEADLINE_NS: u64 = 30u64 * 1_000_000_000u64
 /// Deadline budget for an admin status query.
-pub const NET_STATUS_DEADLINE_NS: u64 = 15u64 * 1_000_000_000u64
+priv const NET_STATUS_DEADLINE_NS: u64 = 15u64 * 1_000_000_000u64
 
 /// Catalog/channel response ceiling: 16 KiB (pre-Blood catalog limit).
-pub const NET_CATALOG_MAX_BYTES: u64 = 16u64 * 1024u64
+priv const NET_CATALOG_MAX_BYTES: u64 = 16u64 * 1024u64
 /// Catalog total timeout: 60 s (pre-Blood catalog limit).
-pub const NET_CATALOG_TIMEOUT_NS: u64 = 60u64 * 1_000_000_000u64
+priv const NET_CATALOG_TIMEOUT_NS: u64 = 60u64 * 1_000_000_000u64
 /// Connect timeout: 10 s (pre-Blood staging/catalog timeout).
-pub const NET_CONNECT_TIMEOUT_MS: u64 = 10_000u64
+priv const NET_CONNECT_TIMEOUT_MS: u64 = 10_000u64
 /// Default response-header timeout.
-pub const NET_HEADER_TIMEOUT_MS: u64 = 30_000u64
+priv const NET_HEADER_TIMEOUT_MS: u64 = 30_000u64
 /// Staging idle timeout between body chunks: 30 s (pre-Blood staging limit).
-pub const NET_IDLE_TIMEOUT_MS: u64 = 30_000u64
+priv const NET_IDLE_TIMEOUT_MS: u64 = 30_000u64
 /// Staged release archive ceiling: 512 MiB (pre-Blood staging limit).
-pub const NET_STAGING_MAX_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+priv const NET_STAGING_MAX_BYTES: u64 = 512u64 * 1024u64 * 1024u64
 /// Preview descriptor document ceiling: 64 KiB (pre-Blood preview limit).
-pub const NET_PREVIEW_DESCRIPTOR_MAX_BYTES: u64 = 64u64 * 1024u64
+priv const NET_PREVIEW_DESCRIPTOR_MAX_BYTES: u64 = 64u64 * 1024u64
 /// Preview index document ceiling (small signed history).
-pub const NET_PREVIEW_INDEX_MAX_BYTES: u64 = 1024u64 * 1024u64
+priv const NET_PREVIEW_INDEX_MAX_BYTES: u64 = 1024u64 * 1024u64
 /// Preview archive ceiling: 512 MiB (pre-Blood preview limit).
-pub const NET_PREVIEW_ARCHIVE_MAX_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+priv const NET_PREVIEW_ARCHIVE_MAX_BYTES: u64 = 512u64 * 1024u64 * 1024u64
 /// Default metadata endpoints (HTTPS requires the native TLS provider).
-pub const DEFAULT_METADATA_URL: str = "https://raw.githubusercontent.com/ygorsimoes/zerodeck/channels"
+priv const DEFAULT_METADATA_URL: str = "https://raw.githubusercontent.com/ygorsimoes/zerodeck/channels"
 /// Default release archive download base URL.
-pub const DEFAULT_TARGETS_URL: str = "https://github.com/ygorsimoes/zerodeck/releases/download"
+priv const DEFAULT_TARGETS_URL: str = "https://github.com/ygorsimoes/zerodeck/releases/download"
 /// Default signed preview index URL.
-pub const DEFAULT_PREVIEW_INDEX_URL: str =
+priv const DEFAULT_PREVIEW_INDEX_URL: str =
     "https://raw.githubusercontent.com/ygorsimoes/zerodeck/channels/previews.json"
 /// Default preview archive download base URL.
-pub const DEFAULT_PREVIEW_TARGETS_URL: str = "https://github.com/ygorsimoes/zerodeck/releases/download"
+priv const DEFAULT_PREVIEW_TARGETS_URL: str = "https://github.com/ygorsimoes/zerodeck/releases/download"
 
 const MAX_KEYS_BYTES: u64 = 64u64 * 1024u64
 
-fn net_trim_trailing_slashes(mut raw: str) -> str {
+priv fn net_trim_trailing_slashes(mut raw: str) -> str {
     let end = raw.len()
     while end > 0u64 && raw.byte(end - 1u64) == 47u8 {
         end = end - 1u64
@@ -55,7 +55,7 @@ fn net_trim_trailing_slashes(mut raw: str) -> str {
 
 /// Joins a base URL/path and relative path with exactly one slash, trimming trailing slashes from
 /// `base` and leading slashes from `path`.
-pub fn net_join_path(base: str, path: str) -> str {
+priv fn net_join_path(base: str, path: str) -> str {
     let b = net_trim_trailing_slashes(mut base.clone())
     let p = path.trim().clone()
     while p.len() > 0u64 && p.byte(0u64) == 47u8 {
@@ -68,7 +68,7 @@ pub fn net_join_path(base: str, path: str) -> str {
 }
 
 /// Decodes exact-length hexadecimal text (whitespace trimmed). Accepts uppercase and lowercase.
-pub fn net_hex_decode(raw: str, bytes_len: u64) -> Option<Vec<u8>> {
+priv fn net_hex_decode(raw: str, bytes_len: u64) -> Option<Vec<u8>> {
     let text = raw.trim().clone()
     if text.len() != bytes_len * 2u64 {
         return .None
@@ -88,7 +88,7 @@ pub fn net_hex_decode(raw: str, bytes_len: u64) -> Option<Vec<u8>> {
     .Some(out)
 }
 
-fn net_hex_nibble(c: u8) -> Option<u8> {
+priv fn net_hex_nibble(c: u8) -> Option<u8> {
     if c >= 48u8 && c <= 57u8 {
         .Some(c - 48u8)
     } else if c >= 97u8 && c <= 102u8 {
@@ -101,7 +101,7 @@ fn net_hex_nibble(c: u8) -> Option<u8> {
 }
 
 /// Returns true only for exactly 64 lowercase hexadecimal characters (a SHA-256 digest).
-pub fn net_valid_sha256(value: str) -> bool {
+priv fn net_valid_sha256(value: str) -> bool {
     if value.len() != 64u64 {
         return false
     }
@@ -114,7 +114,7 @@ pub fn net_valid_sha256(value: str) -> bool {
 }
 
 /// Returns true only for exactly 40 lowercase hexadecimal characters (a full commit SHA).
-pub fn net_valid_commit(value: str) -> bool {
+priv fn net_valid_commit(value: str) -> bool {
     if value.len() != 40u64 {
         return false
     }
@@ -128,11 +128,11 @@ pub fn net_valid_commit(value: str) -> bool {
     true
 }
 
-fn net_is_lower_hex(b: u8) -> bool {
+priv fn net_is_lower_hex(b: u8) -> bool {
     (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
 }
 
-fn net_safe_segment(seg: str) -> bool {
+priv fn net_safe_segment(seg: str) -> bool {
     if seg.is_empty() || seg == "." || seg == ".." {
         return false
     }
@@ -151,7 +151,7 @@ fn net_safe_segment(seg: str) -> bool {
 
 /// Returns true when `target` is exactly `<tag>/<asset>` with both segments restricted to ASCII
 /// alphanumerics, `.`, `_` and `-` (and neither `.` nor `..`), rejecting path traversal.
-pub fn net_safe_target(target: str) -> bool {
+priv fn net_safe_target(target: str) -> bool {
     let slash = 0u64
     let count = 0u64
     for i in 0u64..target.len() {
@@ -167,7 +167,7 @@ pub fn net_safe_target(target: str) -> bool {
         && net_safe_segment(target[slash + 1u64..target.len()].clone())
 }
 
-fn net_json_str(value: std.json.Value, field: str) -> Option<str> {
+priv fn net_json_str(value: std.json.Value, field: str) -> Option<str> {
     match value.get_view(field) {
         .Some(v) => match v.as_str() {
             .Some(s) => .Some(s.clone()),
@@ -177,30 +177,27 @@ fn net_json_str(value: std.json.Value, field: str) -> Option<str> {
     }
 }
 
-fn net_json_u64(value: std.json.Value, field: str) -> Option<u64> {
+priv fn net_json_u64(value: std.json.Value, field: str) -> Option<u64> {
     match value.get_view(field) {
         .Some(v) => v.as_u64(),
         .None => .None,
     }
 }
 
-fn net_json_obj_has_only(value: std.json.Value, allowed: Vec<str>) -> bool {
+priv fn net_json_obj_has_only(value: std.json.Value, allowed: [str]) -> bool {
     match value {
         std.json.Value.Object { keys, values: _ } => {
-            let i = 0u64
-            while i < keys.len() {
-                let key = keys[i].clone()
-                let found = false
-                for item in allowed.clone() {
-                    if key == item {
-                        found = true
-                        break
+            for i in 0u64..keys.len() {
+                let found = for item in allowed {
+                    if keys[i] == item {
+                        break true
                     }
+                } else {
+                    false
                 }
                 if !found {
                     return false
                 }
-                i = i + 1u64
             }
             true
         }
@@ -208,7 +205,7 @@ fn net_json_obj_has_only(value: std.json.Value, allowed: Vec<str>) -> bool {
     }
 }
 
-fn net_parse_json(bytes: [u8], what: str) -> Result<std.json.Value, OpError> {
+priv fn net_parse_json(bytes: [u8], what: str) -> Result<std.json.Value, OpError> {
     let value = try {
         std.json.Value.parse_bytes(bytes)?
     } catch {
@@ -217,7 +214,7 @@ fn net_parse_json(bytes: [u8], what: str) -> Result<std.json.Value, OpError> {
     .Ok(value)
 }
 
-fn net_map_fetch_error(err: gateway_fetch.FetchError) -> OpError {
+priv fn net_map_fetch_error(err: gateway_fetch.FetchError) -> OpError {
     match err {
         .Policy { error } => op_fail("outbound request blocked: ${network_policy.policy_error_message(error)}"),
         .TlsNotAvailable { .. } => op_fail("outbound HTTPS TLS provider is not available"),
@@ -226,7 +223,7 @@ fn net_map_fetch_error(err: gateway_fetch.FetchError) -> OpError {
     }
 }
 
-fn net_url_policy(url: str) -> Result<network_policy.OutboundPolicy, OpError> {
+priv fn net_url_policy(url: str) -> Result<network_policy.OutboundPolicy, OpError> {
     let parsed = match network_policy.parse_url(url.clone()) {
         .Ok(u) => u,
         .Err(e) => return .Err(op_fail("invalid outbound URL: ${network_policy.policy_error_message(e)}")),
@@ -257,7 +254,7 @@ fn net_url_policy(url: str) -> Result<network_policy.OutboundPolicy, OpError> {
 ///
 /// `total_timeout_ns == 0` disables the total deadline (used for streaming release archives
 /// where only the per-chunk idle timeout and size boundary apply).
-fn net_fetch_request_bounded_mode_ca(
+priv fn net_fetch_request_bounded_mode_ca(
     url: str,
     method: network_policy.HttpMethod,
     headers: Vec<network_policy.HeaderPair>,
@@ -276,7 +273,7 @@ fn net_fetch_request_bounded_mode_ca(
         .Ok(p) => p,
         .Err(err) => return .Err(err),
     }
-    let validated = match network_policy.validate_url(policy.clone(), url.clone()) {
+    let validated = match network_policy.validate_url(policy, url.clone()) {
         .Ok(u) => u,
         .Err(e) => return .Err(op_fail("outbound URL rejected: ${network_policy.policy_error_message(e)}")),
     }
@@ -317,12 +314,12 @@ fn net_fetch_request_bounded_mode_ca(
         failed = .Some(op_fail("network request returned HTTP status ${status}"))
     }
     if failed is .None {
-        match network_policy.find_header(upstream_headers, "content-length".clone()) {
+        match network_policy.find_header(upstream_headers, "content-length") {
             .Some(raw_len) => {
                 let parsed_len: Result<u64, str> = try {
                     .Ok(std.num.parse_u64(raw_len.trim().clone())?)
                 } catch {
-                    _ => .Err("invalid".clone())
+                    _ => .Err("invalid")
                 }
                 match parsed_len {
                     .Ok(n) => if n > max_bytes {
@@ -372,7 +369,7 @@ fn net_fetch_request_bounded_mode_ca(
 /// Sends one bounded HTTP(S) request with the supplied method, headers and body, returning the
 /// response body on `2xx`. Rejects non-loopback `http://`, validates against the outbound policy,
 /// enforces `max_bytes` and timeouts, and maps fetch errors to `OpError`.
-pub fn net_fetch_request_bounded(
+priv fn net_fetch_request_bounded(
     url: str,
     method: network_policy.HttpMethod,
     headers: Vec<network_policy.HeaderPair>,
@@ -396,13 +393,13 @@ pub fn net_fetch_request_bounded(
         header_timeout_ms,
         connect_timeout_ms,
         false,
-        "".clone(),
+        "",
     )
 }
 
 /// Bounded `GET` variant of `net_fetch_request_bounded` using an explicit CA PEM file for TLS
 /// verification.
-pub fn net_fetch_bounded_with_ca(
+priv fn net_fetch_bounded_with_ca(
     url: str,
     max_bytes: u64,
     idle_timeout_ms: u64,
@@ -431,7 +428,7 @@ pub fn net_fetch_bounded_with_ca(
 /// Bounded request variant for authenticated calls into the local daemon, sending raw headers
 /// (`local_direct`) for the daemon's auth path; it does not enforce loopback itself, so callers
 /// must pass a loopback URL.
-pub fn net_fetch_loopback_auth_request(
+priv fn net_fetch_loopback_auth_request(
     url: str,
     method: network_policy.HttpMethod,
     headers: Vec<network_policy.HeaderPair>,
@@ -455,12 +452,12 @@ pub fn net_fetch_loopback_auth_request(
         header_timeout_ms,
         connect_timeout_ms,
         true,
-        "".clone(),
+        "",
     )
 }
 
 /// Bounded `GET` request returning the response body, with no request body or extra headers.
-pub fn net_fetch_bounded(
+priv fn net_fetch_bounded(
     url: str,
     max_bytes: u64,
     idle_timeout_ms: u64,
@@ -484,7 +481,7 @@ pub fn net_fetch_bounded(
 }
 
 /// Trusted public keys pinned in `trusted-root.json` / `preview-root.json`.
-pub struct NetTrustedKeys {
+priv struct NetTrustedKeys {
     /// Decoded 32-byte Ed25519 public keys in document order.
     pub keys: Vec<Vec<u8>>,
     /// SHA-256 of the exact trusted-keys document bytes, bound into catalog/trust state.
@@ -493,19 +490,19 @@ pub struct NetTrustedKeys {
 
 /// Loads a trusted-keys JSON document (`{"keys":["<64-hex>", ...]}`), rejecting unknown fields,
 /// empty key lists, invalid hex and oversized files; returns the decoded keys and document digest.
-pub fn net_load_trusted_keys(path: str) -> Result<NetTrustedKeys, OpError> needs { std.sys.Fs } {
+priv fn net_load_trusted_keys(path: str) -> Result<NetTrustedKeys, OpError> needs { std.sys.Fs } {
     let bytes = match read_optional_bytes(path.clone(), MAX_KEYS_BYTES) {
         .Ok(.Some(b)) => b,
         .Ok(.None) => return .Err(op_fail("trusted keys file not found: ${path}")),
         .Err(err) => return .Err(op_fail(StoreError.message(err))),
     }
-    let value = match net_parse_json(bytes.view_of(), "trusted keys document".clone()) {
+    let value = match net_parse_json(bytes.view_of(), "trusted keys document") {
         .Ok(v) => v,
         .Err(err) => return .Err(err),
     }
     let allowed = Vec.new<str>()
-    allowed.push("keys".clone())
-    if !net_json_obj_has_only(value.clone(), allowed) {
+    allowed.push("keys")
+    if !net_json_obj_has_only(value, allowed.view_of()) {
         return .Err(op_fail("malformed trusted keys document"))
     }
     let .Some(keys_v) = value.get_view("keys") else {
@@ -534,11 +531,11 @@ pub fn net_load_trusted_keys(path: str) -> Result<NetTrustedKeys, OpError> needs
 }
 
 /// Returns true when `raw` is UTF-8 text encoding exactly 64 bytes of hex (an Ed25519 signature).
-pub fn net_signature_hex_valid(raw: [u8]) -> bool {
+priv fn net_signature_hex_valid(raw: [u8]) -> bool {
     let res: Result<str, std.Malformed> = try {
         .Ok(std.bytes.to_str(raw)?)
     } catch {
-        _ => return false,
+        std.Malformed { .. } => return false,
     }
     match res {
         .Ok(text) => match net_hex_decode(text, 64u64) {
@@ -550,7 +547,7 @@ pub fn net_signature_hex_valid(raw: [u8]) -> bool {
 }
 
 /// Verifies a detached hex Ed25519 signature over the exact wire bytes against any pinned key.
-pub fn net_verify_detached(
+priv fn net_verify_detached(
     document: [u8],
     signature_raw: [u8],
     keys: NetTrustedKeys,
@@ -574,7 +571,7 @@ pub fn net_verify_detached(
 
 /// Parsed signed channel document.
 @derive(Eq)
-pub struct NetChannelDoc {
+priv struct NetChannelDoc {
     /// Channel the document describes; must match the requested channel.
     pub channel: state.Channel,
     /// Monotonic per-channel catalog sequence used for rollback protection.
@@ -599,11 +596,11 @@ pub struct NetChannelDoc {
 
 /// Parses and validates a signed channel document for `requested` (schema 1, exact allowed fields,
 /// channel match, valid version/digest/size/build id/min_updater and safe target).
-pub fn net_parse_channel_document(
+priv fn net_parse_channel_document(
     bytes: [u8],
     requested: state.Channel,
 ) -> Result<NetChannelDoc, OpError> {
-    let value = match net_parse_json(bytes, "channel document".clone()) {
+    let value = match net_parse_json(bytes, "channel document") {
         .Ok(v) => v,
         .Err(err) => return .Err(err),
     }
@@ -614,17 +611,17 @@ pub fn net_parse_channel_document(
     ] {
         allowed.push(field.clone())
     }
-    if !net_json_obj_has_only(value.clone(), allowed) {
+    if !net_json_obj_has_only(value, allowed.view_of()) {
         return .Err(op_fail("malformed channel document: unknown or missing fields"))
     }
-    let schema = match net_json_u64(value.clone(), "schema".clone()) {
+    let schema = match net_json_u64(value, "schema") {
         .Some(n) => n,
         .None => return .Err(op_fail("malformed channel document: invalid schema")),
     }
     if schema != 1u64 {
         return .Err(op_fail("unsupported channel schema ${schema}"))
     }
-    let channel_name = match net_json_str(value.clone(), "channel".clone()) {
+    let channel_name = match net_json_str(value, "channel") {
         .Some(s) => s,
         .None => return .Err(op_fail("malformed channel document: invalid channel")),
     }
@@ -635,57 +632,57 @@ pub fn net_parse_channel_document(
     if doc_channel != requested {
         return .Err(op_fail("channel document is for `${doc_channel.as_str()}`, requested `${requested.as_str()}`"))
     }
-    let sequence = match net_json_u64(value.clone(), "sequence".clone()) {
+    let sequence = match net_json_u64(value, "sequence") {
         .Some(n) => n,
         .None => return .Err(op_fail("malformed channel document: invalid sequence")),
     }
-    let expires = match net_json_u64(value.clone(), "expires".clone()) {
+    let expires = match net_json_u64(value, "expires") {
         .Some(n) => n,
         .None => return .Err(op_fail("malformed channel document: invalid expires")),
     }
-    let version = match net_json_str(value.clone(), "version".clone()) {
+    let version = match net_json_str(value, "version") {
         .Some(s) => s,
         .None => return .Err(op_fail("malformed channel document: invalid version")),
     }
     if !state.valid_version(version.clone()) {
         return .Err(op_fail("malformed channel document: invalid version `${version}`"))
     }
-    let digest = match net_json_str(value.clone(), "digest".clone()) {
+    let digest = match net_json_str(value, "digest") {
         .Some(s) => s,
         .None => return .Err(op_fail("malformed channel document: invalid digest")),
     }
     if !net_valid_sha256(digest.clone()) {
         return .Err(op_fail("malformed channel document: digest is not 64 lowercase hex"))
     }
-    let size = match net_json_u64(value.clone(), "size".clone()) {
+    let size = match net_json_u64(value, "size") {
         .Some(n) => n,
         .None => return .Err(op_fail("malformed channel document: invalid size")),
     }
     if size == 0u64 {
         return .Err(op_fail("malformed channel document: size must be positive"))
     }
-    let build_id = match net_json_str(value.clone(), "build_id".clone()) {
+    let build_id = match net_json_str(value, "build_id") {
         .Some(s) => s,
         .None => return .Err(op_fail("malformed channel document: invalid build_id")),
     }
     if build_id.trim().is_empty() {
         return .Err(op_fail("malformed channel document: build_id is empty"))
     }
-    let min_updater = match net_json_str(value.clone(), "min_updater".clone()) {
+    let min_updater = match net_json_str(value, "min_updater") {
         .Some(s) => s,
         .None => return .Err(op_fail("malformed channel document: invalid min_updater")),
     }
     if !state.valid_version(min_updater.clone()) {
         return .Err(op_fail("malformed channel document: invalid min_updater `${min_updater}`"))
     }
-    let target = match net_json_str(value.clone(), "target".clone()) {
+    let target = match net_json_str(value, "target") {
         .Some(s) => s,
         .None => return .Err(op_fail("malformed channel document: invalid target")),
     }
     if !net_safe_target(target.clone()) {
         return .Err(op_fail("malformed channel document: unsafe target `${target}`"))
     }
-    let slash = match ops_text_find(target.clone(), "/".clone()) {
+    let slash = match ops_text_find(target.clone(), "/") {
         .Some(i) => i,
         .None => return .Err(op_fail("malformed channel document: invalid target")),
     }
@@ -704,7 +701,7 @@ pub fn net_parse_channel_document(
 }
 
 /// Loads the signed channel document and verifies its detached signature before parsing.
-pub fn net_fetch_channel(
+priv fn net_fetch_channel(
     metadata_url: str,
     channel: state.Channel,
     keys: NetTrustedKeys,
@@ -713,7 +710,7 @@ pub fn net_fetch_channel(
     gateway_fetch.HostResolver, std.sys.Net, std.sys.Poll, std.sys.Clock, tls_native.TlsClient,
     trust_crypto.SodiumHost
 } {
-    let name = from_trust_channel(to_trust_channel(channel.clone())).as_str()
+    let name = from_trust_channel(to_trust_channel(channel)).as_str()
     let doc_url = net_join_path(metadata_url.clone(), "${name}.json".clone())
     let sig_url = net_join_path(metadata_url, "${name}.json.sig".clone())
     let timeout_ns = if total_timeout_ns == 0u64 || total_timeout_ns > NET_CATALOG_TIMEOUT_NS {
@@ -748,7 +745,7 @@ pub fn net_fetch_channel(
         .Ok(b) => b,
         .Err(err) => return .Err(err),
     }
-    match net_verify_detached(doc_bytes.view_of(), sig_bytes.view_of(), keys, "channel document".clone()) {
+    match net_verify_detached(doc_bytes.view_of(), sig_bytes.view_of(), keys, "channel document") {
         .Ok(()) => {}
         .Err(err) => return .Err(err),
     }
@@ -786,7 +783,7 @@ pub struct NetCandidate {
     pub installed_digest: Option<str>,
 }
 
-fn net_reason_error(reason: selection.Reason) -> OpError {
+priv fn net_reason_error(reason: selection.Reason) -> OpError {
     match reason {
         .NoRelease { channel } => op_fail("no release available for channel `${channel.as_str()}`"),
         .ChannelMismatch { requested, found } => op_fail("channel document is for `${found.as_str()}`, requested `${requested.as_str()}`"),
@@ -802,13 +799,13 @@ fn net_reason_error(reason: selection.Reason) -> OpError {
         .InvalidDigest { value } => op_fail("invalid release digest `${value}`"),
         .InvalidVersion { field, value } => op_fail("invalid ${field} `${value}`"),
         .InvalidBuildId => op_fail("release build_id is empty"),
-        .TrustRejected { reason } => op_fail("release authorization rejected: ${reason.code()}"),
+        .TrustRejected { reason: rejected } => op_fail("release authorization rejected: ${rejected.code()}"),
     }
 }
 
 /// Runs the pure selection policy over one parsed channel document, trust state, installed
 /// identity, quarantine list and requested downgrade permission, returning the choice result.
-pub fn net_evaluate_channel(
+priv fn net_evaluate_channel(
     doc: NetChannelDoc,
     keys_digest: str,
     trust_state: trust.TrustState,
@@ -820,7 +817,7 @@ pub fn net_evaluate_channel(
 ) -> Result<selection.ChooseResult, OpError> {
     let snapshot = selection.CatalogSnapshot {
         channel_releases: [selection.CatalogEntry {
-            channel: to_trust_channel(doc.channel.clone()),
+            channel: to_trust_channel(doc.channel),
             sequence: doc.sequence,
             expires_ns: doc.expires * 1_000_000_000u64,
             tag: doc.tag.clone(),
@@ -842,7 +839,7 @@ pub fn net_evaluate_channel(
     }
     let preview_root = match trust_state.preview_root.clone() {
         .Some(r) => r,
-        .None => "".clone(),
+        .None => "",
     }
     let backend = selection.BackendContext {
         updater_version: contracts.version.DECLARED_VERSION.clone(),
@@ -861,7 +858,7 @@ pub fn net_evaluate_channel(
         snapshot,
         to_trust_channel(doc.channel),
         .None,
-        installed_version.clone() ?? "".clone(),
+        installed_version.clone() ?? "",
         backend,
         trust_state,
         now_ns,
@@ -871,7 +868,7 @@ pub fn net_evaluate_channel(
 
 /// Projects a channel selection outcome into an updatable candidate; returns `None` for
 /// `NoRelease`/`AlreadyInstalled` and errors for policy refusals or an unexpected pinned release.
-pub fn net_candidate_from_choice(
+priv fn net_candidate_from_choice(
     choice: selection.ChooseResult,
     doc: NetChannelDoc,
     keys_digest: str,
@@ -899,7 +896,7 @@ pub fn net_candidate_from_choice(
                 build_id: build_id.clone(),
                 min_updater: min_updater.clone(),
                 target: target.clone(),
-                channel: from_trust_channel(channel.clone()),
+                channel: from_trust_channel(channel),
                 next_floor: next_floor.clone(),
                 expires: doc.expires,
                 keys_digest: keys_digest.clone(),
@@ -915,7 +912,7 @@ pub fn net_candidate_from_choice(
     }
 }
 
-fn net_write_catalog_state(root: str, candidate: NetCandidate, now_s: u64) -> Result<(), OpError> needs { std.sys.Fs } {
+priv fn net_write_catalog_state(root: str, candidate: NetCandidate, now_s: u64) -> Result<(), OpError> needs { std.sys.Fs } {
     let path = std.path.join_in(.Posix, std.path.join_in(.Posix, root, STATE_DIR), "catalog.json")
     let w = std.json.Writer.new()
     w.begin_object()
@@ -968,19 +965,19 @@ fn net_write_catalog_state(root: str, candidate: NetCandidate, now_s: u64) -> Re
     }
 }
 
-fn net_persist_candidate(root: str, candidate: NetCandidate, now_s: u64) -> Result<(), OpError> needs { std.sys.Fs } {
-    match net_write_catalog_state(root.clone(), candidate.clone(), now_s) {
+priv fn net_persist_candidate(root: str, candidate: NetCandidate, now_s: u64) -> Result<(), OpError> needs { std.sys.Fs } {
+    match net_write_catalog_state(root.clone(), candidate, now_s) {
         .Ok(()) => {}
         .Err(err) => return .Err(err),
     }
-    match write_trust(root, candidate.next_floor.clone()) {
+    match write_trust(root, candidate.next_floor) {
         .Ok(()) => {}
         .Err(err) => return .Err(op_fail(StoreError.message(err))),
     }
     .Ok(())
 }
 
-fn net_write_update_check(
+priv fn net_write_update_check(
     root: str,
     checked_at: u64,
     channel: state.Channel,

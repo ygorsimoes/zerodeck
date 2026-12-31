@@ -37,7 +37,7 @@ priv shareable extern service SodiumSys {
 
 /// Outcome of verifying a detached Ed25519 signature over exact raw bytes.
 @derive(Copy, Eq)
-pub enum CheckResult {
+priv enum CheckResult {
     Valid,
     Invalid,
 }
@@ -46,7 +46,7 @@ pub enum CheckResult {
 ///
 /// `secret_key` follows libsodium's 64-byte format (`seed || public_key`).
 @derive(Eq)
-pub struct KeyPair {
+priv struct KeyPair {
     pub public_key: [u8; 32],
     pub secret_key: [u8; 64],
 }

@@ -8,7 +8,7 @@
 # Runtime selection: `ZERODECK_SMOKE_RUNTIME=auto|native|docker` or argv[1] = native|docker.
 #
 # Runnable from a checkout inside the pinned images:
-#   # Host with Docker and zerodeck-blood-dev:0.0.26 + zerodeck-frontend-build:local images:
+#   # Host with Docker and zerodeck-blood-dev:0.0.28 + zerodeck-frontend-build:local images:
 #   ZERODECK_SMOKE_RUNTIME=docker bash scripts/tests/dev-smoke.sh
 #   # Inside the dev image (native Blood + Node/pnpm; writable checkout mount for frontend/dist):
 #   docker run --rm --user "$(id -u):$(id -g)" -e HOME=/home/dev \
@@ -65,38 +65,19 @@ find_free_port() {
 }
 PORT="$(find_free_port)" || fail "could not find a free high loopback port"
 
-if command -v curl >/dev/null 2>&1; then
-  HTTP_TOOL="curl"
-elif command -v wget >/dev/null 2>&1; then
-  HTTP_TOOL="wget"
-else
-  fail "curl or wget is required"
-fi
+DEV_BIN="${ZERODECK_DEV_BIN:-${XDG_CACHE_HOME:-${HOME:-}/.cache}/zerodeck/dev/zerodeck-dev}"
 
 http_status() {
-  local url="$1" code=""
-  if [[ "${HTTP_TOOL}" == "curl" ]]; then
-    code="$(curl -sS --max-time 2 -o /dev/null -w '%{http_code}' "${url}" 2>/dev/null || true)"
-  else
-    code="$(wget -q -T 2 -S -O /dev/null "${url}" 2>&1 | awk 'toupper($1) ~ /^HTTP\// {c=$2} END {print c}' || true)"
-  fi
-  printf '%s' "${code}"
+  local url="$1"
+  "${DEV_BIN}" http-get --status "${url}" 2>/dev/null || true
 }
 
 fetch_body() {
   local url="$1" header="${2:-}"
-  if [[ "${HTTP_TOOL}" == "curl" ]]; then
-    if [[ -n "${header}" ]]; then
-      curl -fsS --max-time 2 -H "${header}" "${url}" 2>/dev/null
-    else
-      curl -fsS --max-time 2 "${url}" 2>/dev/null
-    fi
+  if [[ -n "${header}" ]]; then
+    "${DEV_BIN}" http-get --header "${header}" "${url}" 2>/dev/null
   else
-    if [[ -n "${header}" ]]; then
-      wget -q -T 2 -O - --header="${header}" "${url}" 2>/dev/null
-    else
-      wget -q -T 2 -O - "${url}" 2>/dev/null
-    fi
+    "${DEV_BIN}" http-get "${url}" 2>/dev/null
   fi
 }
 

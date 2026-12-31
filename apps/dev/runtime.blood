@@ -1,0 +1,786 @@
+/// Runtime backend detection, compiler/header/library probes and version parsing.
+namespace dev
+
+/// Classification of the `blood` binary discovered on `PATH`.
+@derive(Eq)
+pub enum BloodState {
+    Ok,
+    Mismatch,
+    Missing,
+}
+
+/// Classification of Docker CLI and daemon availability.
+@derive(Eq)
+pub enum DockerState {
+    Ok,
+    Missing,
+    DaemonDown,
+    PermissionDenied,
+    Error,
+}
+
+/// Result of resolving which build runtime (`native` or `docker`) to use.
+pub struct RuntimeResolution {
+    pub ok: bool,
+    pub runtime: str,
+    pub reason: str,
+    pub next: str,
+    pub warning: str,
+    pub activate_user_blood: bool,
+}
+
+/// Snapshot of runtime probes cached for one invocation.
+pub struct RuntimeProbe {
+    pub blood_state: BloodState,
+    pub blood_bin: str,
+    pub blood_version: str,
+    pub user_blood_ok: bool,
+    pub docker_state: DockerState,
+    pub docker_detail: str,
+    pub docker_cli: bool,
+}
+
+/// Extracts the Blood version token from `blood --version` first line.
+pub fn version_token_from_line(line: str) -> str {
+    let trimmed: str = std.text.trim(line)
+    let rest: str = if std.text.starts_with(trimmed.clone(), "blood ") {
+        trimmed[6u64..trimmed.len].clone()
+    } else {
+        trimmed
+    }
+    match (try std.text.find(rest.clone(), " ")) {
+        .Ok(sp) => rest[0u64..sp].clone(),
+        .Err(_) => rest,
+    }
+}
+
+/// Extracts the leading integer major version from `clang --version` first line.
+pub fn parse_clang_major(line: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < line.len && !(line.byte(i) >= 48u8 && line.byte(i) <= 57u8) {
+        i = i + 1u64
+    }
+    if i >= line.len {
+        return .None
+    }
+    let end: u64 = i
+    while end < line.len && line.byte(end) >= 48u8 && line.byte(end) <= 57u8 {
+        end = end + 1u64
+    }
+    parse_u64_ascii(line[i..end].clone())
+}
+
+/// Parses a Node.js version string (`v26.15.1`) and returns true when major >= 26.
+pub fn node_version_ok(raw: str) -> bool {
+    let trimmed: str = std.text.trim(raw)
+    let rest: str = if trimmed.len > 0u64 && trimmed.byte(0u64) == 118u8 {
+        trimmed[1u64..trimmed.len].clone()
+    } else {
+        trimmed
+    }
+    let dot: u64 = match (try std.text.find(rest.clone(), ".")) {
+        .Ok(d) => d,
+        .Err(_) => rest.len,
+    }
+    match parse_u64_ascii(rest[0u64..dot].clone()) {
+        .Some(major) => major >= 26u64,
+        .None => false,
+    }
+}
+
+/// Classifies `docker info` combined output and exit code.
+pub fn classify_docker_output(rc: i32, combined: str) -> (DockerState, str) {
+    if rc == 0i32 {
+        return (.Ok, "")
+    }
+    let lower: str = combined.lower()
+    let detail: str = ""
+    for line in split_lines(combined) {
+        let ll: str = line.lower()
+        if ll.contains("permission denied") || ll.contains("denied")
+            || ll.contains("not running") || ll.contains("cannot connect")
+            || ll.contains("failed to connect") || ll.contains("dial unix")
+            || ll.contains("error during connect")
+        {
+            detail = line.clone()
+            break
+        }
+    }
+    if detail.len == 0u64 {
+        let lines: Vec<str> = split_lines(combined)
+        if lines.len() > 0u64 {
+            detail = lines[0u64].clone()
+        } else {
+            detail = "docker info exited ${rc}"
+        }
+    }
+    if lower.contains("permission denied") || lower.contains("denied") {
+        (.PermissionDenied, detail)
+    } else {
+        (.DaemonDown, detail)
+    }
+}
+
+/// Computes the failure reason and next-step guidance for a non-`Ok` Docker state.
+pub fn docker_failure_reason(state: DockerState, detail: str, username: str) -> (str, str) {
+    match state {
+        .Missing => (
+            "docker CLI not found on PATH",
+            "install Docker or run ./scripts/dev bootstrap",
+        ),
+        .DaemonDown => (
+            "docker CLI found but the daemon is not reachable (${detail})",
+            "start the Docker daemon (or rootless Docker) and retry",
+        ),
+        .PermissionDenied => (
+            "docker socket permission denied for ${username} (${detail})",
+            "add ${username} to the docker group and re-login, or use rootless Docker",
+        ),
+        .Error => (
+            "docker info failed (${detail})",
+            "check docker info output and retry",
+        ),
+        .Ok => ("", ""),
+    }
+}
+
+/// Pure runtime-selection decision function matching `scripts/lib/dev-runtime.sh:choose_runtime`.
+pub fn decide_runtime(
+    mode: RuntimeMode,
+    blood_version_pin: str,
+    probe: RuntimeProbe,
+    username: str,
+) -> RuntimeResolution {
+    match mode {
+        .Native => {
+            if probe.blood_state is .Ok {
+                return RuntimeResolution {
+                    ok: true,
+                    runtime: "native",
+                    reason: "",
+                    next: "",
+                    warning: "",
+                    activate_user_blood: false,
+                }
+            }
+            if probe.user_blood_ok {
+                return RuntimeResolution {
+                    ok: true,
+                    runtime: "native",
+                    reason: "",
+                    next: "",
+                    warning: "",
+                    activate_user_blood: true,
+                }
+            }
+            let reason: str = if probe.blood_state is .Mismatch {
+                let found: str = if probe.blood_version.len > 0u64 { probe.blood_version } else { "unknown" }
+                "host Blood is ${found}, need ${blood_version_pin}"
+            } else {
+                "Blood ${blood_version_pin} not found on PATH"
+            }
+            RuntimeResolution {
+                ok: false,
+                runtime: "",
+                reason,
+                next: "run ./scripts/dev bootstrap (installs user-space Blood ${blood_version_pin}) or put Blood ${blood_version_pin} on PATH",
+                warning: "",
+                activate_user_blood: false,
+            }
+        }
+        .Docker => {
+            if probe.docker_state is .Ok {
+                return RuntimeResolution {
+                    ok: true,
+                    runtime: "docker",
+                    reason: "",
+                    next: "",
+                    warning: "",
+                    activate_user_blood: false,
+                }
+            }
+            let (reason, next) = docker_failure_reason(probe.docker_state, probe.docker_detail, username)
+            RuntimeResolution {
+                ok: false,
+                runtime: "",
+                reason,
+                next,
+                warning: "",
+                activate_user_blood: false,
+            }
+        }
+        .Auto => {
+            if probe.blood_state is .Ok {
+                return RuntimeResolution {
+                    ok: true,
+                    runtime: "native",
+                    reason: "",
+                    next: "",
+                    warning: "",
+                    activate_user_blood: false,
+                }
+            }
+            let warning: str = if probe.blood_state is .Mismatch {
+                let found: str = if probe.blood_version.len > 0u64 { probe.blood_version } else { "unknown" }
+                "host Blood is ${found}; need ${blood_version_pin}"
+            } else {
+                ""
+            }
+            if probe.docker_state is .Ok {
+                return RuntimeResolution {
+                    ok: true,
+                    runtime: "docker",
+                    reason: "",
+                    next: "",
+                    warning,
+                    activate_user_blood: false,
+                }
+            }
+            if probe.user_blood_ok {
+                return RuntimeResolution {
+                    ok: true,
+                    runtime: "native",
+                    reason: "",
+                    next: "",
+                    warning,
+                    activate_user_blood: true,
+                }
+            }
+            let parts: Vec<str> = []
+            if probe.blood_state is .Mismatch {
+                let found: str = if probe.blood_version.len > 0u64 { probe.blood_version } else { "unknown" }
+                parts.push("host Blood is ${found}, need ${blood_version_pin}")
+            } else {
+                parts.push("no Blood ${blood_version_pin} on PATH")
+            }
+            match probe.docker_state {
+                .Missing => parts.push("no Docker CLI on PATH"),
+                .DaemonDown => parts.push("Docker daemon is not reachable: ${probe.docker_detail}"),
+                .PermissionDenied => parts.push("Docker socket permission denied: ${probe.docker_detail}"),
+                .Error => parts.push("Docker check failed: ${probe.docker_detail}"),
+                .Ok => {}
+            }
+            let next: str = match probe.docker_state {
+                .PermissionDenied => "add ${username} to the docker group and re-login, use rootless Docker, or run ./scripts/dev bootstrap",
+                .DaemonDown => "start the Docker daemon (or rootless Docker), or run ./scripts/dev bootstrap",
+                _ => "run ./scripts/dev bootstrap to install a runtime (or install Blood ${blood_version_pin} / Docker)",
+            }
+            RuntimeResolution {
+                ok: false,
+                runtime: "",
+                reason: std.text.join(parts, "; "),
+                next,
+                warning,
+                activate_user_blood: false,
+            }
+        }
+    }
+}
+
+/// Runs a program with arguments and captures exit code, stdout and stderr.
+pub fn run_captured(program: str, args: [str], cwd: Option<str>) -> Result<(i32, str, str), str> needs {
+    std.sys.Process
+} {
+    let cmd = std.sys.command(program.clone())
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    match cwd {
+        .Some(dir) => std.sys.in_dir(mut cmd, dir),
+        .None => {}
+    }
+    match (try std.sys.Process.run_status(cmd)) {
+        .Ok(out) => {
+            let rc: i32 = match out.status {
+                .Code { code } => code.to_i32(),
+                .Signal { number } => -(number.to_i32()),
+                .Unknown => -1i32,
+            }
+            .Ok((rc, out.stdout, out.stderr))
+        }
+        .Err(e) => .Err("${program}: ${e.kind}"),
+    }
+}
+
+/// Runs a program with inherited stdout/stderr and returns its exit code.
+pub fn run_inherited(program: str, args: [str], cwd: Option<str>) -> Result<u8, str> needs {
+    std.sys.Process
+} {
+    let cmd = std.sys.command(program.clone())
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    match cwd {
+        .Some(dir) => std.sys.in_dir(mut cmd, dir),
+        .None => {}
+    }
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child = match (try std.sys.spawn_io(cmd, opts)) {
+        .Ok(c) => c,
+        .Err(e) => return .Err("cannot spawn ${program}: ${e.kind}"),
+    }
+    match (try child.wait()) {
+        .Ok(status) => {
+            let code: u8 = match status {
+                .Code { code } => code,
+                .Signal { number } => (128u8 + number),
+                .Unknown => 1u8,
+            }
+            .Ok(code)
+        }
+        .Err(e) => .Err("wait ${program}: ${e.kind}"),
+    }
+}
+
+/// Returns the current username (`$USER`, `$LOGNAME`, or `"user"` fallback).
+pub fn current_username() -> str needs { std.sys.Env, std.sys.Process } {
+    match std.sys.Env.var("USER") {
+        .Some(u) => if u.len > 0u64 { return u },
+        .None => {}
+    }
+    match std.sys.Env.var("LOGNAME") {
+        .Some(u) => if u.len > 0u64 { return u },
+        .None => {}
+    }
+    match run_captured("id", ["-un"], .None) {
+        .Ok((0i32, out, _)) => {
+            let trimmed: str = std.text.trim(out)
+            if trimmed.len > 0u64 { return trimmed }
+        }
+        _ => {}
+    }
+    "user"
+}
+
+/// Probes `blood` on `PATH`, user-space Blood, and Docker availability (skipping Docker in
+/// `--native` mode so native invocations never shell out to `docker`).
+pub fn probe_runtime_for_mode(mode: RuntimeMode, pins: ToolchainPins, paths: DevPaths) -> RuntimeProbe needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process
+} {
+    let blood_state: BloodState = .Missing
+    let blood_bin: str = ""
+    let blood_version: str = ""
+    match std.sys.which("blood", .BinaryOnly) {
+        .Some(found) => {
+            blood_bin = found.clone()
+            match run_captured(found, ["--version"], .None) {
+                .Ok((_, out, _)) => {
+                    let lines: Vec<str> = split_lines(out)
+                    if lines.len() > 0u64 {
+                        blood_version = version_token_from_line(lines[0u64].clone())
+                    }
+                }
+                .Err(_) => {}
+            }
+            if blood_version == pins.blood_version {
+                blood_state = .Ok
+            } else {
+                blood_state = .Mismatch
+            }
+        }
+        .None => {}
+    }
+    let user_ok: bool = false
+    if is_executable_file(paths.user_blood_bin.clone()) && is_dir(paths.user_blood_store.clone()) {
+        let cmd = std.sys.command(paths.user_blood_bin.clone())
+        std.sys.arg(mut cmd, "--version")
+        let env_entries: Vec<str> = []
+        for pair in std.sys.Env.vars() {
+            if pair.0.len > 0u64 && pair.0 != "BLOOD_STD_STORE" {
+                env_entries.push("${pair.0}=${pair.1}")
+            }
+        }
+        env_entries.push("BLOOD_STD_STORE=${paths.user_blood_store}")
+        cmd.env = .Some(env_entries)
+        match (try std.sys.Process.run_status(cmd)) {
+            .Ok(out) => {
+                let lines: Vec<str> = split_lines(out.stdout)
+                if lines.len() > 0u64 {
+                    user_ok = version_token_from_line(lines[0u64].clone()) == pins.blood_version
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    let docker_cli: bool = false
+    let docker_state: DockerState = .Missing
+    let docker_detail: str = if mode is .Native {
+        "skipped in --native mode"
+    } else {
+        "docker CLI not found on PATH"
+    }
+    if !(mode is .Native) {
+        match std.sys.which("docker", .BinaryOnly) {
+            .Some(d_bin) => {
+                docker_cli = true
+                match run_captured(d_bin, ["info"], .None) {
+                    .Ok((rc, out, err)) => {
+                        let combined: str = if out.len > 0u64 && err.len > 0u64 {
+                            "${out}\n${err}"
+                        } else if out.len > 0u64 {
+                            out
+                        } else {
+                            err
+                        }
+                        let (st, det) = classify_docker_output(rc, combined)
+                        docker_state = st
+                        docker_detail = det
+                    }
+                    .Err(e) => {
+                        docker_state = .Error
+                        docker_detail = e
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    RuntimeProbe {
+        blood_state,
+        blood_bin,
+        blood_version,
+        user_blood_ok: user_ok,
+        docker_state,
+        docker_detail,
+        docker_cli,
+    }
+}
+
+/// Probes `blood` on `PATH`, user-space Blood, and Docker availability.
+pub fn probe_runtime(pins: ToolchainPins, paths: DevPaths) -> RuntimeProbe needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process
+} {
+    probe_runtime_for_mode(.Auto, pins, paths)
+}
+
+/// True when `path` exists as a directory (following symlinks).
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => st.kind is .Dir,
+        .Err(_) => false,
+    }
+}
+
+/// True when `path` exists as a regular file.
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => st.kind is .File,
+        .Err(_) => false,
+    }
+}
+
+/// True when `path` is a regular file with any executable bit set.
+pub fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => (st.kind is .File) && ((st.mode.to_u32() & 0o111u32) != 0u32),
+        .Err(_) => false,
+    }
+}
+
+/// True when `docker image inspect <image>` succeeds.
+pub fn docker_image_present(image: str) -> bool needs { std.sys.Process } {
+    match run_captured("docker", ["image", "inspect", image.clone()], .None) {
+        .Ok((0i32, _, _)) => true,
+        _ => false,
+    }
+}
+
+/// Collects C header search directories once (standard, multiarch and `pkg-config` include dirs).
+pub fn header_search_dirs() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let dirs: Vec<str> = ["/usr/include", "/usr/local/include"]
+    match (try std.sys.Fs.list("/usr/include")) {
+        .Ok(entries) => {
+            for e in entries {
+                if (e.kind is .Dir) && std.text.ends_with(e.name.clone(), "-linux-gnu") {
+                    dirs.push("/usr/include/${e.name}")
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    match std.sys.which("pkg-config", .BinaryOnly) {
+        .Some(pc) => {
+            for pkg in ["openssl", "libsodium"] {
+                match run_captured(pc.clone(), ["--variable=includedir", pkg.clone()], .None) {
+                    .Ok((0i32, out, _)) => {
+                        let inc: str = std.text.trim(out)
+                        if inc.len > 0u64 && is_dir(inc.clone()) {
+                            dirs.push(inc)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    dirs
+}
+
+/// Checks whether a header relative path exists under any directory in `dirs`.
+pub fn header_present_in(dirs: [str], rel: str) -> bool needs { std.sys.Fs } {
+    for dir in dirs {
+        if is_file("${dir}/${rel}") {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks whether a development header (`openssl/ssl.h`, `sodium.h`) exists in standard,
+/// multiarch or `pkg-config` include directories.
+pub fn header_present(rel: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let dirs: Vec<str> = header_search_dirs()
+    header_present_in(dirs.view_of(), rel)
+}
+
+/// Checks whether a runtime shared library (`libssl.so.3`, `libcrypto.so.3`, `libsodium.so.23`)
+/// can be loaded via `python3 ctypes.CDLL`, `ldconfig -p`, or standard lib directories.
+pub fn library_present(lib: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match std.sys.which("python3", .BinaryOnly) {
+        .Some(py) => {
+            let script: str = "import ctypes, sys\ntry:\n ctypes.CDLL(sys.argv[1])\nexcept OSError:\n raise SystemExit(1)\n"
+            match run_captured(py, ["-c", script, lib.clone()], .None) {
+                .Ok((0i32, _, _)) => return true,
+                .Ok((_, _, _)) => return false,
+                .Err(_) => {}
+            }
+        }
+        .None => {}
+    }
+    for ld in ["/sbin/ldconfig", "/usr/sbin/ldconfig"] {
+        if is_executable_file(ld) {
+            match run_captured(ld, ["-p"], .None) {
+                .Ok((0i32, out, _)) => {
+                    if out.contains("${lib} ") {
+                        return true
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for base in ["/lib", "/usr/lib", "/lib64", "/usr/lib64", "/usr/local/lib"] {
+        if is_file("${base}/${lib}") {
+            return true
+        }
+        if is_dir(base) {
+            match (try std.sys.Fs.list(base)) {
+                .Ok(entries) => {
+                    for e in entries {
+                        if e.kind is .Dir && is_file("${base}/${e.name}/${lib}") {
+                            return true
+                        }
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    false
+}
+
+/// Probes `clang` on `PATH` returning `(bin_path, first_line, major_version)`.
+pub fn probe_clang() -> (str, str, Option<u64>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match std.sys.which("clang", .BinaryOnly) {
+        .Some(bin) => {
+            let line: str = ""
+            match run_captured(bin.clone(), ["--version"], .None) {
+                .Ok((_, out, _)) => {
+                    let lines: Vec<str> = split_lines(out)
+                    if lines.len() > 0u64 {
+                        line = lines[0u64].clone()
+                    }
+                }
+                .Err(_) => {}
+            }
+            let major: Option<u64> = parse_clang_major(line.clone())
+            (bin, line, major)
+        }
+        .None => ("", "", .None),
+    }
+}
+
+/// Probes `python3` on `PATH` returning `(ok, path, version_line)`.
+pub fn probe_python() -> (bool, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match std.sys.which("python3", .BinaryOnly) {
+        .Some(py) => {
+            let ver: str = ""
+            match run_captured(py.clone(), ["--version"], .None) {
+                .Ok((_, out, err)) => {
+                    let src: str = if out.len > 0u64 { out } else { err }
+                    let lines: Vec<str> = split_lines(src)
+                    if lines.len() > 0u64 {
+                        ver = lines[0u64].clone()
+                    }
+                }
+                .Err(_) => {}
+            }
+            let ok: bool = match run_captured(
+                py.clone(),
+                ["-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"],
+                .None,
+            ) {
+                .Ok((0i32, _, _)) => true,
+                _ => false,
+            }
+            (ok, py, ver)
+        }
+        .None => (false, "", ""),
+    }
+}
+
+/// Probes host `node` and `pnpm` versions returning `(ok, node_ver, pnpm_ver)`.
+pub fn probe_host_frontend(pnpm_pin: str) -> (bool, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let nv: str = ""
+    let pv: str = ""
+    match std.sys.which("node", .BinaryOnly) {
+        .Some(bin) => {
+            match run_captured(bin, ["--version"], .None) {
+                .Ok((0i32, out, _)) => nv = std.text.trim(out),
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+    match std.sys.which("pnpm", .BinaryOnly) {
+        .Some(bin) => {
+            match run_captured(bin, ["--version"], .None) {
+                .Ok((0i32, out, _)) => pv = std.text.trim(out),
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+    let ok: bool = nv.len > 0u64 && pv.len > 0u64 && node_version_ok(nv.clone()) && pv == pnpm_pin
+    (ok, nv, pv)
+}
+
+/// Checks whether the user-space pinned Node.js and pnpm exist and match `pins`.
+pub fn user_frontend_ok(paths: DevPaths, pins: ToolchainPins) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if pins.node_version.len == 0u64 {
+        return false
+    }
+    let node_bin: str = std.path.join(paths.user_node_dir.clone(), "bin/node")
+    let pnpm_bin: str = std.path.join(paths.user_pnpm_prefix.clone(), "bin/pnpm")
+    if !is_executable_file(node_bin.clone()) || !is_executable_file(pnpm_bin.clone()) {
+        return false
+    }
+    let nv_ok: bool = match run_captured(node_bin, ["--version"], .None) {
+        .Ok((0i32, out, _)) => std.text.trim(out) == "v${pins.node_version}",
+        _ => false,
+    }
+    if !nv_ok {
+        return false
+    }
+    let cmd = std.sys.command(pnpm_bin)
+    std.sys.arg(mut cmd, "--version")
+    match (try std.sys.Process.run_status(cmd)) {
+        .Ok(out) => std.text.trim(out.stdout) == pins.pnpm_version,
+        .Err(_) => false,
+    }
+}
+
+/// Returns the first non-empty writable check failure `(path, detail)`, or `None` when writable.
+pub fn dir_writable_problem(path_in: str) -> Option<(str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let existing: str = normalize_lexical_path(path_in.clone())
+    while true {
+        match (try std.sys.Fs.stat(existing.clone())) {
+            .Ok(_) => break,
+            .Err(_) => {
+                let p: str = parent_dir(existing.clone())
+                if p == existing {
+                    break
+                }
+                existing = p
+            }
+        }
+    }
+    match (try std.sys.Fs.stat(existing.clone())) {
+        .Ok(st) => {
+            if !(st.kind is .Dir) {
+                return .Some((existing.clone(), "${existing} exists but is not a directory (for ${path_in})"))
+            }
+        }
+        .Err(_) => {}
+    }
+    // Check write+traverse permission using `test -w && test -x` for exact POSIX ACL/euid semantics.
+    match run_captured("test", ["-w", existing.clone()], .None) {
+        .Ok((0i32, _, _)) => {}
+        _ => {
+            return .Some((existing.clone(), "${path_in} is not writable by ${current_username()}"))
+        }
+    }
+    match run_captured("test", ["-x", existing.clone()], .None) {
+        .Ok((0i32, _, _)) => {}
+        _ => {
+            return .Some((existing, "${path_in} is not writable by ${current_username()}"))
+        }
+    }
+    .None
+}
+
+/// Returns the filesystem device id (`stat -c %d`) for `path_in` or its closest existing ancestor.
+pub fn path_device(path_in: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let existing: str = normalize_lexical_path(path_in)
+    while true {
+        match (try std.sys.Fs.stat(existing.clone())) {
+            .Ok(_) => break,
+            .Err(_) => {
+                let p: str = parent_dir(existing.clone())
+                if p == existing {
+                    break
+                }
+                existing = p
+            }
+        }
+    }
+    match run_captured("stat", ["-c", "%d", existing], .None) {
+        .Ok((0i32, out, _)) => std.text.trim(out),
+        _ => "",
+    }
+}
+
+/// Returns free KiB for the filesystem containing `path_in`, or `None` if unavailable.
+pub fn free_kb_for_path(path_in: str) -> Option<u64> needs { std.sys.Fs, std.sys.Process } {
+    let existing: str = normalize_lexical_path(path_in)
+    while true {
+        match (try std.sys.Fs.stat(existing.clone())) {
+            .Ok(_) => break,
+            .Err(_) => {
+                let p: str = parent_dir(existing.clone())
+                if p == existing {
+                    break
+                }
+                existing = p
+            }
+        }
+    }
+    match run_captured("df", ["-Pk", existing], .None) {
+        .Ok((0i32, out, _)) => {
+            let lines: Vec<str> = split_lines(out)
+            if lines.len() >= 2u64 {
+                let parts: Vec<str> = lines[1u64].split(" ")
+                let cols: Vec<str> = []
+                for tok in parts {
+                    if tok.len > 0u64 {
+                        cols.push(tok.clone())
+                    }
+                }
+                if cols.len() >= 4u64 {
+                    return parse_u64_ascii(cols[3u64].clone())
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}

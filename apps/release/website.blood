@@ -1,0 +1,1348 @@
+/// Native Blood ports of the website build/verification helpers (EXT-16):
+/// `website/scripts/generate-badge.mjs`, `sync-docs.mjs`, and `check-dist.mjs`.
+///
+/// Zero new workspace dependencies are required: everything uses `std.sys.Fs`, `std.json`,
+/// `std.text`, and `pin_workspace_toolchain_value` from `apps/release/pin.blood`.
+namespace release
+
+/// Fixed URL base prefix for the GitHub Pages export (`check-dist`).
+priv const WEBSITE_SITE_BASE: str = "/zerodeck"
+
+/// Result of checking or regenerating `docs/assets/badge-blood.svg`.
+@derive(Eq)
+priv struct BadgeResult {
+    pub version: str,
+    pub file: str,
+    pub up_to_date: bool,
+    pub wrote: bool,
+}
+
+/// One `[source, generated]` mapping entry for `sync-docs`.
+@derive(Eq)
+priv struct SyncSource {
+    pub source: str,
+    pub target: str,
+}
+
+/// One manifest entry recorded in `docs-manifest.json`.
+@derive(Eq)
+priv struct SyncManifestEntry {
+    pub source: str,
+    pub generated: str,
+    pub slug: str,
+}
+
+/// Output summary returned by `website_sync_docs`.
+priv struct SyncDocsResult {
+    pub entries: Vec<SyncManifestEntry>,
+    pub manifest_path: str,
+    pub out_dir: str,
+    pub public_assets_dir: str,
+}
+
+/// Default explicit allowlist of canonical docs copied into `website/.generated/content/docs`.
+priv fn website_default_sources() -> Vec<SyncSource> {
+    let out: Vec<SyncSource> = []
+    out.push(SyncSource { source: "docs/README.md", target: "index.md" })
+    out.push(SyncSource { source: "docs/meta.json", target: "meta.json" })
+    out.push(SyncSource { source: "docs/guides/quickstart.md", target: "guides/quickstart.md" })
+    out.push(SyncSource { source: "docs/guides/development.md", target: "guides/development.md" })
+    out.push(SyncSource { source: "docs/guides/troubleshooting.md", target: "guides/troubleshooting.md" })
+    out.push(SyncSource { source: "docs/guides/steamdeck.md", target: "guides/steamdeck.md" })
+    out.push(SyncSource { source: "docs/guides/meta.json", target: "guides/meta.json" })
+    out.push(SyncSource { source: "docs/architecture", target: "architecture" })
+    out.push(SyncSource { source: "SECURITY.md", target: "security.md" })
+    out.push(SyncSource { source: "CONTRIBUTING.md", target: "contributing.md" })
+    out.push(SyncSource { source: "deploy/update/RELEASE.md", target: "release.md" })
+    out
+}
+
+// ─── Shared string/path helpers ───────────────────────────────────────────────────────────────
+
+priv fn ws_is_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn ws_is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn ws_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn ws_to_lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len)
+    let i: u64 = 0u64
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    dl_bytes_to_str(out)
+}
+
+priv fn ws_join_path(a: str, b: str) -> str {
+    if a.len == 0u64 || a == "." {
+        return b.clone()
+    }
+    if b.len == 0u64 {
+        return a.clone()
+    }
+    let left: str = if a.ends_with("/") { a[0u64..(a.len - 1u64)].clone() } else { a }
+    let right: str = if b.starts_with("/") { b[1u64..b.len].clone() } else { b }
+    "${left}/${right}"
+}
+
+priv fn ws_path_basename(p: str) -> str {
+    let s: str = if p.ends_with("/") && p.len > 1u64 { p[0u64..(p.len - 1u64)].clone() } else { p }
+    let i: u64 = s.len
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == 47u8 {
+            return s[(i + 1u64)..s.len].clone()
+        }
+    }
+    s
+}
+
+priv fn ws_path_parent(p: str) -> str {
+    let i: u64 = p.len
+    while i > 0u64 {
+        i -= 1u64
+        if p.byte(i) == 47u8 {
+            if i == 0u64 {
+                return "/"
+            }
+            return p[0u64..i].clone()
+        }
+    }
+    "."
+}
+
+priv fn ws_sort_strings(mut items: Vec<str>) {
+    let i: u64 = 1u64
+    while i < items.len() {
+        let j: u64 = i
+        while j > 0u64 && items[j] < items[j - 1u64] {
+            let tmp: str = items[j].clone()
+            items[j] = items[j - 1u64].clone()
+            items[j - 1u64] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn ws_split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b == 10u8 || b == 13u8 {
+            out.push(text[start..i].clone())
+            if b == 13u8 && i + 1u64 < text.len && text.byte(i + 1u64) == 10u8 {
+                i += 1u64
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < text.len {
+        out.push(text[start..text.len].clone())
+    } else if text.len > 0u64 && (text.byte(text.len - 1u64) == 10u8 || text.byte(text.len - 1u64) == 13u8) {
+        out.push("")
+    }
+    out
+}
+
+priv fn ws_escape_xml(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len)
+    let i: u64 = 0u64
+    while i < value.len {
+        let b: u8 = value.byte(i)
+        if b == 38u8 {
+            out.push_str("&amp;")
+        } else if b == 60u8 {
+            out.push_str("&lt;")
+        } else if b == 62u8 {
+            out.push_str("&gt;")
+        } else if b == 34u8 {
+            out.push_str("&quot;")
+        } else if b == 39u8 {
+            out.push_str("&apos;")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    dl_bytes_to_str(out)
+}
+
+// ─── generate-badge ───────────────────────────────────────────────────────────────────────────
+
+/// Renders `docs/assets/badge-blood.svg` with exact byte-for-byte parity with `generate-badge.mjs`.
+priv fn render_blood_badge(version: str) -> str {
+    let label: str = ws_escape_xml(version.clone())
+    let left_width: u64 = 45u64
+    let raw_right: u64 = version.len * 7u64 + 14u64
+    let right_width: u64 = if raw_right > 56u64 { raw_right } else { 56u64 }
+    let width: u64 = left_width + right_width
+    let left_text_x: u64 = left_width * 5u64
+    let right_text_x: u64 = left_width * 10u64 + right_width * 5u64
+    let left_text_length: u64 = (left_width - 10u64) * 10u64
+    let right_text_length: u64 = (right_width - 10u64) * 10u64
+    let lines: Vec<str> = []
+    lines.push("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${width}\" height=\"18\" viewBox=\"0 0 ${width} 18\" role=\"img\" aria-label=\"blood ${label}\">")
+    lines.push("  <title>blood ${label}</title>")
+    lines.push("  <filter id=\"blur\"><feGaussianBlur stdDeviation=\"16\"/></filter>")
+    lines.push("  <linearGradient id=\"s\" x2=\"0\" y2=\"100%\">")
+    lines.push("    <stop offset=\"0\" stop-color=\"#fff\" stop-opacity=\".7\"/>")
+    lines.push("    <stop offset=\".1\" stop-color=\"#aaa\" stop-opacity=\".1\"/>")
+    lines.push("    <stop offset=\".9\" stop-color=\"#000\" stop-opacity=\".3\"/>")
+    lines.push("    <stop offset=\"1\" stop-color=\"#000\" stop-opacity=\".5\"/>")
+    lines.push("  </linearGradient>")
+    lines.push("  <clipPath id=\"r\"><rect width=\"${width}\" height=\"18\" rx=\"4\"/></clipPath>")
+    lines.push("  <g clip-path=\"url(#r)\">")
+    lines.push("    <rect width=\"${left_width}\" height=\"18\" fill=\"#0a0507\"/>")
+    lines.push("    <rect x=\"${left_width}\" width=\"${right_width}\" height=\"18\" fill=\"#c1121f\"/>")
+    lines.push("    <rect width=\"${width}\" height=\"18\" fill=\"url(#s)\"/>")
+    lines.push("  </g>")
+    lines.push("  <g fill=\"#f4e9ea\" text-anchor=\"middle\" font-family=\"Verdana,Geneva,DejaVu Sans,sans-serif\" text-rendering=\"geometricPrecision\" font-size=\"110\">")
+    lines.push("    <g transform=\"scale(.1)\">")
+    lines.push("      <g aria-hidden=\"true\" fill=\"#010101\">")
+    lines.push("        <text x=\"${left_text_x}\" y=\"140\" fill-opacity=\".8\" filter=\"url(#blur)\" textLength=\"${left_text_length}\">blood</text>")
+    lines.push("        <text x=\"${left_text_x}\" y=\"140\" fill-opacity=\".3\" textLength=\"${left_text_length}\">blood</text>")
+    lines.push("      </g>")
+    lines.push("      <text x=\"${left_text_x}\" y=\"130\" textLength=\"${left_text_length}\">blood</text>")
+    lines.push("    </g>")
+    lines.push("    <g transform=\"scale(.1)\">")
+    lines.push("      <g aria-hidden=\"true\" fill=\"#010101\">")
+    lines.push("        <text x=\"${right_text_x}\" y=\"140\" fill-opacity=\".8\" filter=\"url(#blur)\" textLength=\"${right_text_length}\">${label}</text>")
+    lines.push("        <text x=\"${right_text_x}\" y=\"140\" fill-opacity=\".3\" textLength=\"${right_text_length}\">${label}</text>")
+    lines.push("      </g>")
+    lines.push("      <text x=\"${right_text_x}\" y=\"130\" textLength=\"${right_text_length}\">${label}</text>")
+    lines.push("    </g>")
+    lines.push("  </g>")
+    lines.push("</svg>")
+    lines.push("")
+    std.text.join(lines, "\n")
+}
+
+/// Checks or rewrites `<repo_root>/docs/assets/badge-blood.svg` from `workspace.blood`.
+priv fn website_update_badge(repo_root: str, check: bool) -> Result<BadgeResult, str> needs { std.sys.Fs } {
+    let ws_path: str = ws_join_path(repo_root.clone(), "workspace.blood")
+    let ws_text: str = try {
+        std.sys.Fs.read_text(ws_path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to read ${ws_path}: ${kind}"),
+        std.Malformed { .. } => return .Err("failed to read ${ws_path}: invalid UTF-8"),
+    }
+    let .Some(version) = pin_workspace_toolchain_value(ws_text) else {
+        return .Err("workspace.blood is missing a toolchain declaration")
+    }
+    let target: str = ws_join_path(repo_root, "docs/assets/badge-blood.svg")
+    let expected: str = render_blood_badge(version.clone())
+    let exists: bool = try { std.sys.Fs.exists(target.clone())? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        let current: str = try {
+            std.sys.Fs.read_text(target.clone())?
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err("failed to read ${target}: ${kind}"),
+            std.Malformed { .. } => return .Err("failed to read ${target}: invalid UTF-8"),
+        }
+        if current == expected {
+            return .Ok(BadgeResult {
+                version,
+                file: target,
+                up_to_date: true,
+                wrote: false,
+            })
+        }
+    }
+    if check {
+        return .Ok(BadgeResult {
+            version,
+            file: target,
+            up_to_date: false,
+            wrote: false,
+        })
+    }
+    let parent: str = ws_path_parent(target.clone())
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.write(target.clone(), std.bytes.of_str(expected))?
+    } catch {
+        err => return .Err("failed to write ${target}: ${err}"),
+    }
+    .Ok(BadgeResult {
+        version,
+        file: target,
+        up_to_date: false,
+        wrote: true,
+    })
+}
+
+// ─── sync-docs ────────────────────────────────────────────────────────────────────────────────
+
+priv struct SyncPair {
+    source: str,
+    generated: str,
+}
+
+priv fn ws_slug_of(generated: str) -> str {
+    let s: str = if generated.ends_with(".md") {
+        generated[0u64..(generated.len - 3u64)].clone()
+    } else {
+        generated
+    }
+    if s == "index" {
+        s = ""
+    } else if s.ends_with("/index") {
+        s = s[0u64..(s.len - 6u64)].clone()
+    }
+    let start: u64 = 0u64
+    while start < s.len && s.byte(start) == 47u8 {
+        start += 1u64
+    }
+    let end: u64 = s.len
+    while end > start && s.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    s[start..end].clone()
+}
+
+priv fn ws_destination_for(source: str, target: str, file: str) -> str {
+    if target.ends_with(".md") || source.ends_with(".json") {
+        return target.clone()
+    }
+    let prefix: str = if source.ends_with("/") { source } else { "${source}/" }
+    let rel: str = if file.starts_with(prefix) { file[prefix.len..file.len].clone() } else { file }
+    let mapped: str = if rel == "README.md" {
+        "index.md"
+    } else if rel.ends_with("/README.md") {
+        "${rel[0u64..(rel.len - 9u64)]}index.md"
+    } else {
+        rel
+    }
+    ws_join_path(target, mapped)
+}
+
+priv fn ws_collect_doc_files(repo_root: str, rel: str, mut out: Vec<str>) -> Result<(), str> needs { std.sys.Fs } {
+    let abs: str = ws_join_path(repo_root.clone(), rel.clone())
+    let st = try {
+        std.sys.Fs.stat(abs.clone())?
+    } catch {
+        err => return .Err("failed to stat ${abs}: ${err}"),
+    }
+    if st.kind is .File {
+        out.push(rel.clone())
+        return .Ok(())
+    }
+    let entries = try {
+        std.sys.Fs.list(abs.clone())?
+    } catch {
+        err => return .Err("failed to read directory ${abs}: ${err}"),
+    }
+    let names: Vec<str> = []
+    for entry in entries {
+        if entry.name.starts_with(".") {
+            continue
+        }
+        names.push(entry.name.clone())
+    }
+    ws_sort_strings(mut names)
+    for name in names {
+        let child_rel: str = ws_join_path(rel.clone(), name.clone())
+        let child_abs: str = ws_join_path(repo_root.clone(), child_rel.clone())
+        let cst = try {
+            std.sys.Fs.stat(child_abs)?
+        } catch {
+            err => return .Err("failed to stat ${child_rel}: ${err}"),
+        }
+        if cst.kind is .Dir {
+            ws_collect_doc_files(repo_root.clone(), child_rel, mut out)?
+        } else if name.ends_with(".md") || name == "meta.json" {
+            out.push(child_rel)
+        }
+    }
+    .Ok(())
+}
+
+priv fn ws_strip_md_chars(s: str, chars: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len)
+    let i: u64 = 0u64
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        let skip: bool = false
+        let j: u64 = 0u64
+        while j < chars.len {
+            if b == chars.byte(j) {
+                skip = true
+                break
+            }
+            j += 1u64
+        }
+        if !skip {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    dl_bytes_to_str(out)
+}
+
+priv fn ws_title_of(content: str, fallback: str) -> str {
+    for line in ws_split_lines(content) {
+        if line.starts_with("# ") {
+            let raw: str = line[2u64..line.len].trim().clone()
+            let clean: str = ws_strip_md_chars(raw, "*_`").trim().clone()
+            if clean.len > 0u64 {
+                return clean
+            }
+        }
+    }
+    fallback.clone()
+}
+
+priv fn ws_is_html_tag_line(trimmed: str) -> bool {
+    if trimmed.len < 2u64 || trimmed.byte(0u64) != 60u8 {
+        return false
+    }
+    let idx: u64 = if trimmed.byte(1u64) == 47u8 { 2u64 } else { 1u64 }
+    idx < trimmed.len && ws_is_alpha(trimmed.byte(idx))
+}
+
+priv fn ws_is_standalone_html_tag(trimmed: str) -> bool {
+    ws_is_html_tag_line(trimmed.clone()) && trimmed.ends_with(">")
+}
+
+priv fn ws_is_rule_line(trimmed: str) -> bool {
+    if trimmed.len < 3u64 {
+        return false
+    }
+    let ch: u8 = trimmed.byte(0u64)
+    if ch != 45u8 && ch != 42u8 && ch != 95u8 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < trimmed.len {
+        if trimmed.byte(i) != ch {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ws_is_list_item(trimmed: str) -> bool {
+    if trimmed.len >= 2u64 {
+        let c0: u8 = trimmed.byte(0u64)
+        if (c0 == 45u8 || c0 == 42u8 || c0 == 43u8) && trimmed.byte(1u64) == 32u8 {
+            return true
+        }
+    }
+    let i: u64 = 0u64
+    while i < trimmed.len && ws_is_digit(trimmed.byte(i)) {
+        i += 1u64
+    }
+    i > 0u64 && i + 1u64 < trimmed.len && trimmed.byte(i) == 46u8 && trimmed.byte(i + 1u64) == 32u8
+}
+
+priv fn ws_is_heading_line(trimmed: str) -> bool {
+    let i: u64 = 0u64
+    while i < trimmed.len && i < 6u64 && trimmed.byte(i) == 35u8 {
+        i += 1u64
+    }
+    i > 0u64 && i < trimmed.len && trimmed.byte(i) == 32u8
+}
+
+priv fn ws_is_block_start(trimmed: str, include_rules: bool) -> bool {
+    if ws_is_html_tag_line(trimmed.clone()) {
+        return true
+    }
+    if include_rules && (trimmed.starts_with("<!--") || ws_is_rule_line(trimmed.clone())) {
+        return true
+    }
+    ws_is_heading_line(trimmed.clone())
+        || trimmed.starts_with("```")
+        || trimmed.starts_with("|")
+        || trimmed.starts_with(">")
+        || ws_is_list_item(trimmed)
+}
+
+priv fn ws_strip_markdown_links(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len)
+    let i: u64 = 0u64
+    while i < input.len {
+        let is_img: bool = input.byte(i) == 33u8 && i + 1u64 < input.len && input.byte(i + 1u64) == 91u8
+        let is_link: bool = input.byte(i) == 91u8
+        if is_img || is_link {
+            let text_start: u64 = if is_img { i + 2u64 } else { i + 1u64 }
+            match dl_find_sub(input.clone(), "](", text_start) {
+                .Some(mid) => {
+                    match dl_find_sub(input.clone(), ")", mid + 2u64) {
+                        .Some(end_idx) => {
+                            out.push_str(input[text_start..mid].clone())
+                            i = end_idx + 1u64
+                            continue
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        out.push_byte(input.byte(i))
+        i += 1u64
+    }
+    dl_bytes_to_str(out)
+}
+
+priv fn ws_strip_markdown(value: str) -> str {
+    let unlinked: str = ws_strip_markdown_links(value)
+    let stripped: str = ws_strip_md_chars(unlinked, "`*_~")
+    let out = std.bytes.Bytes.with_capacity(stripped.len)
+    let prev_space: bool = true
+    let i: u64 = 0u64
+    while i < stripped.len {
+        let b: u8 = stripped.byte(i)
+        if ws_is_ws(b) {
+            if !prev_space {
+                out.push_byte(32u8)
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+        i += 1u64
+    }
+    dl_bytes_to_str(out).trim().clone()
+}
+
+priv fn ws_description_of(body: str) -> str {
+    let lines: Vec<str> = ws_split_lines(body)
+    let idx: u64 = 0u64
+    while idx < lines.len() {
+        let line: str = lines[idx].trim().clone()
+        if line.len == 0u64 || ws_is_block_start(line.clone(), true) {
+            idx += 1u64
+            continue
+        }
+        let collected: Vec<str> = []
+        while idx < lines.len() {
+            let current: str = lines[idx].trim().clone()
+            if current.len == 0u64 {
+                break
+            }
+            if collected.len() > 0u64 && ws_is_block_start(current.clone(), false) {
+                break
+            }
+            collected.push(current)
+            idx += 1u64
+        }
+        let text: str = ws_strip_markdown(std.text.join(collected, " "))
+        if text.len == 0u64 {
+            continue
+        }
+        if text.len <= 160u64 {
+            return text
+        }
+        // Truncate safely on a UTF-8 char boundary at or before byte 157.
+        let cut: u64 = 157u64
+        while cut > 0u64 && (text.byte(cut) & 0xc0u8) == 0x80u8 {
+            cut -= 1u64
+        }
+        let truncated: str = text[0u64..cut].clone()
+        let last_space: Option<u64> = .None
+        let si: u64 = 0u64
+        while si < truncated.len {
+            if truncated.byte(si) == 32u8 {
+                last_space = .Some(si)
+            }
+            si += 1u64
+        }
+        let chosen: str = match last_space {
+            .Some(pos) => if pos > 100u64 { truncated[0u64..pos].clone() } else { truncated },
+            .None => truncated,
+        }
+        let end_trim: u64 = chosen.len
+        if end_trim > 0u64 {
+            let last_b: u8 = chosen.byte(end_trim - 1u64)
+            if last_b == 46u8 || last_b == 44u8 || last_b == 59u8 || last_b == 58u8 {
+                end_trim -= 1u64
+            }
+        }
+        let head: str = chosen[0u64..end_trim].clone()
+        return "${head}\u{2026}"
+    }
+    ""
+}
+
+priv fn ws_without_leading_heading(content: str) -> str {
+    let lines: Vec<str> = ws_split_lines(content)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line: str = lines[i].clone()
+        let trimmed: str = line.trim().clone()
+        if trimmed.len == 0u64 {
+            i += 1u64
+            continue
+        }
+        if line.starts_with("# ") {
+            let kept: Vec<str> = []
+            let j: u64 = 0u64
+            while j < lines.len() {
+                if j != i {
+                    kept.push(lines[j].clone())
+                }
+                j += 1u64
+            }
+            return std.text.join(kept, "\n").trim_start().clone()
+        }
+        let is_comment: bool = trimmed.starts_with("<!--") && trimmed.ends_with("-->")
+        if ws_is_standalone_html_tag(trimmed) || is_comment {
+            i += 1u64
+            continue
+        }
+        break
+    }
+    content.trim_start().clone()
+}
+
+priv fn ws_fallback_title(source: str) -> str {
+    let base: str = ws_path_basename(source)
+    let stem: str = if base.ends_with(".md") { base[0u64..(base.len - 3u64)].clone() } else { base }
+    let out = std.bytes.Bytes.with_capacity(stem.len)
+    let i: u64 = 0u64
+    while i < stem.len {
+        let b: u8 = stem.byte(i)
+        if b == 45u8 || b == 95u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    dl_bytes_to_str(out)
+}
+
+priv fn ws_remove_dir_recursive(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return .Ok(())
+    }
+    let st = try {
+        std.sys.Fs.lstat(path.clone())?
+    } catch {
+        err => return .Err("failed to lstat ${path}: ${err}"),
+    }
+    if !(st.kind is .Dir) {
+        try { std.sys.Fs.remove(path.clone())? } catch {
+            err => return .Err("failed to remove ${path}: ${err}"),
+        }
+        return .Ok(())
+    }
+    let entries = try {
+        std.sys.Fs.list(path.clone())?
+    } catch {
+        err => return .Err("failed to read ${path}: ${err}"),
+    }
+    for entry in entries {
+        ws_remove_dir_recursive(ws_join_path(path.clone(), entry.name.clone()))?
+    }
+    try { std.sys.Fs.remove(path.clone())? } catch {
+        err => return .Err("failed to remove directory ${path}: ${err}"),
+    }
+    .Ok(())
+}
+
+priv fn ws_copy_recursive(src: str, dst: str) -> Result<(), str> needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.stat(src.clone())?
+    } catch {
+        err => return .Err("failed to stat ${src}: ${err}"),
+    }
+    if st.kind is .Dir {
+        try { std.sys.Fs.make_dir_all(dst.clone())? } catch {
+            err => return .Err("failed to create ${dst}: ${err}"),
+        }
+        let entries = try {
+            std.sys.Fs.list(src.clone())?
+        } catch {
+            err => return .Err("failed to read ${src}: ${err}"),
+        }
+        let names: Vec<str> = []
+        for entry in entries {
+            names.push(entry.name.clone())
+        }
+        ws_sort_strings(mut names)
+        for name in names {
+            ws_copy_recursive(
+                ws_join_path(src.clone(), name.clone()),
+                ws_join_path(dst.clone(), name.clone()),
+            )?
+        }
+        return .Ok(())
+    }
+    let parent: str = ws_path_parent(dst.clone())
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+        let data = std.sys.Fs.read(src.clone())?
+        std.sys.Fs.write(dst.clone(), data)?
+    } catch {
+        err => return .Err("failed to copy ${src} to ${dst}: ${err}"),
+    }
+    .Ok(())
+}
+
+priv fn ws_sort_pairs(mut pairs: Vec<SyncPair>) {
+    let i: u64 = 1u64
+    while i < pairs.len() {
+        let j: u64 = i
+        while j > 0u64 && pairs[j].source < pairs[j - 1u64].source {
+            let tmp = SyncPair {
+                source: pairs[j].source.clone(),
+                generated: pairs[j].generated.clone(),
+            }
+            pairs[j] = SyncPair {
+                source: pairs[j - 1u64].source.clone(),
+                generated: pairs[j - 1u64].generated.clone(),
+            }
+            pairs[j - 1u64] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn ws_render_manifest_json(entries: [SyncManifestEntry]) -> str {
+    if entries.len() == 0u64 {
+        return "{}\n"
+    }
+    let lines: Vec<str> = []
+    lines.push("{")
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i].clone()
+        let comma: str = if i + 1u64 < entries.len() { "," } else { "" }
+        lines.push("  ${std.json.encode(e.source)}: {")
+        lines.push("    \"generated\": ${std.json.encode(e.generated)},")
+        lines.push("    \"slug\": ${std.json.encode(e.slug)}")
+        lines.push("  }${comma}")
+        i += 1u64
+    }
+    lines.push("}")
+    lines.push("")
+    std.text.join(lines, "\n")
+}
+
+/// Copies canonical repository docs into `out_dir`, writes `docs-manifest.json`, and mirrors
+/// `assets_source_dir` into `public_assets_dir` deterministically.
+priv fn website_sync_docs(
+    repo_root: str,
+    out_dir_opt: Option<str>,
+    manifest_opt: Option<str>,
+    public_assets_opt: Option<str>,
+    assets_src_opt: Option<str>,
+) -> Result<SyncDocsResult, str> needs { std.sys.Fs } {
+    let website_root: str = ws_join_path(repo_root.clone(), "website")
+    let out_dir: str = match out_dir_opt {
+        .Some(v) => v.clone(),
+        .None => ws_join_path(website_root.clone(), ".generated/content/docs"),
+    }
+    let manifest_path: str = match manifest_opt {
+        .Some(v) => v.clone(),
+        .None => ws_join_path(website_root.clone(), ".generated/docs-manifest.json"),
+    }
+    let public_assets_dir: str = match public_assets_opt {
+        .Some(v) => v.clone(),
+        .None => ws_join_path(website_root.clone(), "public/docs/assets"),
+    }
+    let assets_src: str = match assets_src_opt {
+        .Some(v) => v.clone(),
+        .None => ws_join_path(repo_root.clone(), "docs/assets"),
+    }
+
+    let sources: Vec<SyncSource> = website_default_sources()
+    let collected: Vec<SyncPair> = []
+    for spec in sources {
+        let files: Vec<str> = []
+        ws_collect_doc_files(repo_root.clone(), spec.source.clone(), mut files)?
+        let fi: u64 = 0u64
+        while fi < files.len() {
+            let file: str = files[fi].clone()
+            let generated: str = ws_destination_for(spec.source.clone(), spec.target.clone(), file.clone())
+            collected.push(SyncPair { source: file, generated })
+            fi += 1u64
+        }
+    }
+    ws_sort_pairs(mut collected)
+
+    let seen_gen: Vec<str> = []
+    let seen_src: Vec<str> = []
+    for pair in collected {
+        let si: u64 = 0u64
+        while si < seen_gen.len() {
+            if seen_gen[si] == pair.generated {
+                return .Err("Documentation output collision: ${seen_src[si]} and ${pair.source} both map to ${pair.generated}".clone())
+            }
+            si += 1u64
+        }
+        seen_gen.push(pair.generated.clone())
+        seen_src.push(pair.source.clone())
+    }
+
+    ws_remove_dir_recursive(out_dir.clone())?
+    try { std.sys.Fs.make_dir_all(out_dir.clone())? } catch {
+        err => return .Err("failed to create ${out_dir}: ${err}"),
+    }
+
+    let entries: Vec<SyncManifestEntry> = []
+    for pair in collected {
+        let src_abs: str = ws_join_path(repo_root.clone(), pair.source.clone())
+        let content: str = try {
+            std.sys.Fs.read_text(src_abs.clone())?
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err("failed to read ${src_abs}: ${kind}"),
+            std.Malformed { .. } => return .Err("failed to read ${src_abs}: invalid UTF-8"),
+        }
+        let dst_abs: str = ws_join_path(out_dir.clone(), pair.generated.clone())
+        try { std.sys.Fs.make_dir_all(ws_path_parent(dst_abs.clone()))? } catch {
+            err => return .Err("failed to create parent for ${dst_abs}: ${err}"),
+        }
+        if ws_path_basename(pair.generated.clone()) == "meta.json" {
+            try { std.sys.Fs.write(dst_abs.clone(), std.bytes.of_str(content))? } catch {
+                err => return .Err("failed to write ${dst_abs}: ${err}"),
+            }
+            continue
+        }
+        let fallback: str = ws_fallback_title(pair.source.clone())
+        let title: str = ws_title_of(content.clone(), fallback)
+        let body: str = ws_without_leading_heading(content)
+        let description: str = ws_description_of(body.clone())
+        let fm: str = if description.len > 0u64 {
+            "---\ntitle: ${std.json.encode(title)}\ndescription: ${std.json.encode(description)}\n---\n\n"
+        } else {
+            "---\ntitle: ${std.json.encode(title)}\n---\n\n"
+        }
+        let rendered: str = "${fm}${body}"
+        try { std.sys.Fs.write(dst_abs.clone(), std.bytes.of_str(rendered))? } catch {
+            err => return .Err("failed to write ${dst_abs}: ${err}"),
+        }
+        entries.push(SyncManifestEntry {
+            source: pair.source.clone(),
+            generated: pair.generated.clone(),
+            slug: ws_slug_of(pair.generated.clone()),
+        })
+    }
+
+    let manifest_json: str = ws_render_manifest_json(entries.view_of())
+    try {
+        std.sys.Fs.make_dir_all(ws_path_parent(manifest_path.clone()))?
+        std.sys.Fs.write(manifest_path.clone(), std.bytes.of_str(manifest_json))?
+    } catch {
+        err => return .Err("failed to write ${manifest_path}: ${err}"),
+    }
+
+    ws_remove_dir_recursive(public_assets_dir.clone())?
+    try { std.sys.Fs.make_dir_all(public_assets_dir.clone())? } catch {
+        err => return .Err("failed to create ${public_assets_dir}: ${err}"),
+    }
+    let assets_exists: bool = try { std.sys.Fs.exists(assets_src.clone())? } catch { std.sys.IoError { .. } => false }
+    if assets_exists {
+        let ast_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(assets_src.clone())?) } catch { std.sys.IoError { .. } => .None }
+        match ast_opt {
+            .Some(ast) => {
+                if ast.kind is .Dir {
+                    let asset_entries = try {
+                        std.sys.Fs.list(assets_src.clone())?
+                    } catch {
+                        err => return .Err("failed to read ${assets_src}: ${err}"),
+                    }
+                    let names: Vec<str> = []
+                    for entry in asset_entries {
+                        if entry.name.starts_with(".") {
+                            continue
+                        }
+                        names.push(entry.name.clone())
+                    }
+                    ws_sort_strings(mut names)
+                    for name in names {
+                        ws_copy_recursive(
+                            ws_join_path(assets_src.clone(), name.clone()),
+                            ws_join_path(public_assets_dir.clone(), name.clone()),
+                        )?
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+
+    .Ok(SyncDocsResult {
+        entries,
+        manifest_path,
+        out_dir,
+        public_assets_dir,
+    })
+}
+
+// ─── check-dist ───────────────────────────────────────────────────────────────────────────────
+
+priv struct HtmlAttr {
+    name: str,
+    value: str,
+}
+
+priv struct HtmlDoc {
+    file: str,
+    tags: Vec<str>,
+    ids: Vec<str>,
+}
+
+priv fn ws_walk_html(dir: str, mut out: Vec<str>) -> Result<(), str> needs { std.sys.Fs } {
+    let exists: bool = try { std.sys.Fs.exists(dir.clone())? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return .Ok(())
+    }
+    let entries = try {
+        std.sys.Fs.list(dir.clone())?
+    } catch {
+        err => return .Err("failed to read ${dir}: ${err}"),
+    }
+    let names: Vec<str> = []
+    for entry in entries {
+        names.push(entry.name.clone())
+    }
+    ws_sort_strings(mut names)
+    for name in names {
+        let abs: str = ws_join_path(dir.clone(), name.clone())
+        let st = try {
+            std.sys.Fs.stat(abs.clone())?
+        } catch {
+            err => return .Err("failed to stat ${abs}: ${err}"),
+        }
+        if st.kind is .Dir {
+            ws_walk_html(abs, mut out)?
+        } else if name.ends_with(".html") {
+            out.push(abs)
+        }
+    }
+    .Ok(())
+}
+
+priv fn ws_hex_value(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else {
+        .None
+    }
+}
+
+priv fn ws_push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7ffu32 {
+        out.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp <= 0xffffu32 {
+        out.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp <= 0x10ffffu32 {
+        out.push_byte((0xf0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    }
+}
+
+priv fn ws_decode_html_entities(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len)
+    let i: u64 = 0u64
+    while i < value.len {
+        if value.byte(i) == 38u8 {
+            match dl_find_sub(value.clone(), ";", i + 1u64) {
+                .Some(semi) => {
+                    let code: str = value[(i + 1u64)..semi].clone()
+                    let lower: str = ws_to_lower_ascii(code.clone())
+                    if lower == "amp" { out.push_byte(38u8); i = semi + 1u64; continue }
+                    if lower == "lt" { out.push_byte(60u8); i = semi + 1u64; continue }
+                    if lower == "gt" { out.push_byte(62u8); i = semi + 1u64; continue }
+                    if lower == "quot" { out.push_byte(34u8); i = semi + 1u64; continue }
+                    if lower == "apos" { out.push_byte(39u8); i = semi + 1u64; continue }
+                    if lower.starts_with("#x") && lower.len > 2u64 {
+                        let cp: u32 = 0u32
+                        let ok: bool = true
+                        let k: u64 = 2u64
+                        while k < lower.len {
+                            match ws_hex_value(lower.byte(k)) {
+                                .Some(d) => {
+                                    cp = cp * 16u32 + d.to_u32()
+                                    if cp > 0x10ffffu32 { ok = false; break }
+                                }
+                                .None => { ok = false; break }
+                            }
+                            k += 1u64
+                        }
+                        if ok && !(cp >= 0xd800u32 && cp <= 0xdfffu32) {
+                            ws_push_utf8(mut out, cp)
+                            i = semi + 1u64
+                            continue
+                        }
+                    } else if lower.starts_with("#") && lower.len > 1u64 {
+                        let cp: u32 = 0u32
+                        let ok: bool = true
+                        let k: u64 = 1u64
+                        while k < lower.len {
+                            let b: u8 = lower.byte(k)
+                            if !ws_is_digit(b) { ok = false; break }
+                            cp = cp * 10u32 + (b - 48u8).to_u32()
+                            if cp > 0x10ffffu32 { ok = false; break }
+                            k += 1u64
+                        }
+                        if ok && !(cp >= 0xd800u32 && cp <= 0xdfffu32) {
+                            ws_push_utf8(mut out, cp)
+                            i = semi + 1u64
+                            continue
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        out.push_byte(value.byte(i))
+        i += 1u64
+    }
+    dl_bytes_to_str(out)
+}
+
+priv fn ws_decode_pathname(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len)
+    let i: u64 = 0u64
+    while i < value.len {
+        if value.byte(i) == 37u8 && i + 2u64 < value.len {
+            match (ws_hex_value(value.byte(i + 1u64)), ws_hex_value(value.byte(i + 2u64))) {
+                (.Some(hi), .Some(lo)) => {
+                    out.push_byte((hi << 4u8) | lo)
+                    i += 3u64
+                    continue
+                }
+                _ => {}
+            }
+        }
+        out.push_byte(value.byte(i))
+        i += 1u64
+    }
+    let raw = out.view_of()
+    try {
+        std.bytes.to_str(raw)?
+    } catch {
+        std.Malformed { .. } => value,
+    }
+}
+
+priv fn ws_is_external_url(value: str) -> bool {
+    if value.starts_with("//") {
+        return true
+    }
+    if value.len == 0u64 || !ws_is_alpha(value.byte(0u64)) {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < value.len {
+        let b: u8 = value.byte(i)
+        if b == 58u8 {
+            return true
+        }
+        if ws_is_alpha(b) || ws_is_digit(b) || b == 43u8 || b == 46u8 || b == 45u8 {
+            i += 1u64
+            continue
+        }
+        return false
+    }
+    false
+}
+
+priv fn ws_extract_tags(html: str) -> Vec<str> {
+    let tags: Vec<str> = []
+    let i: u64 = 0u64
+    while i + 1u64 < html.len {
+        if html.byte(i) == 60u8 && ws_is_alpha(html.byte(i + 1u64)) {
+            match dl_find_sub(html.clone(), ">", i + 1u64) {
+                .Some(end_idx) => {
+                    tags.push(html[i..(end_idx + 1u64)].clone())
+                    i = end_idx + 1u64
+                    continue
+                }
+                .None => break,
+            }
+        }
+        i += 1u64
+    }
+    tags
+}
+
+priv fn ws_extract_attrs(tag: str) -> Vec<HtmlAttr> {
+    let attrs: Vec<HtmlAttr> = []
+    let i: u64 = 0u64
+    while i < tag.len {
+        let b: u8 = tag.byte(i)
+        if ws_is_ws(b) {
+            let j: u64 = i + 1u64
+            while j < tag.len && ws_is_ws(tag.byte(j)) {
+                j += 1u64
+            }
+            let name_start: u64 = j
+            while j < tag.len && (ws_is_alpha(tag.byte(j)) || ws_is_digit(tag.byte(j)) || tag.byte(j) == 45u8 || tag.byte(j) == 95u8 || tag.byte(j) == 58u8) {
+                j += 1u64
+            }
+            let name: str = ws_to_lower_ascii(tag[name_start..j].clone())
+            let k: u64 = j
+            while k < tag.len && ws_is_ws(tag.byte(k)) {
+                k += 1u64
+            }
+            if k < tag.len && tag.byte(k) == 61u8 {
+                k += 1u64
+                while k < tag.len && ws_is_ws(tag.byte(k)) {
+                    k += 1u64
+                }
+                if k < tag.len && (tag.byte(k) == 34u8 || tag.byte(k) == 39u8) {
+                    let quote: u8 = tag.byte(k)
+                    let val_start: u64 = k + 1u64
+                    let v: u64 = val_start
+                    while v < tag.len && tag.byte(v) != quote {
+                        v += 1u64
+                    }
+                    if v < tag.len {
+                        attrs.push(HtmlAttr {
+                            name,
+                            value: tag[val_start..v].clone(),
+                        })
+                        i = v + 1u64
+                        continue
+                    }
+                }
+            }
+            i = j
+            continue
+        }
+        i += 1u64
+    }
+    attrs
+}
+
+priv fn ws_load_doc(file: str) -> Result<HtmlDoc, str> needs { std.sys.Fs } {
+    let html: str = try {
+        std.sys.Fs.read_text(file.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to read ${file}: ${kind}"),
+        std.Malformed { .. } => return .Err("failed to read ${file}: invalid UTF-8"),
+    }
+    let tags: Vec<str> = ws_extract_tags(html)
+    let ids: Vec<str> = []
+    for tag in tags {
+        for attr in ws_extract_attrs(tag.clone()) {
+            if attr.name == "id" {
+                ids.push(ws_decode_html_entities(attr.value))
+            }
+        }
+    }
+    .Ok(HtmlDoc { file: file.clone(), tags, ids })
+}
+
+priv fn ws_vec_contains(items: [str], target: str) -> bool {
+    for item in items {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ws_fragment_of(value: str) -> Option<str> {
+    match dl_find_sub(value.clone(), "#", 0u64) {
+        .Some(idx) => {
+            let raw: str = value[(idx + 1u64)..value.len].clone()
+            if raw.len == 0u64 {
+                .None
+            } else {
+                .Some(ws_decode_pathname(raw))
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn ws_strip_query_hash(value: str) -> str {
+    let cut: u64 = value.len
+    match dl_find_sub(value.clone(), "?", 0u64) {
+        .Some(i) => if i < cut { cut = i },
+        .None => {}
+    }
+    match dl_find_sub(value.clone(), "#", 0u64) {
+        .Some(i) => if i < cut { cut = i },
+        .None => {}
+    }
+    value[0u64..cut].clone()
+}
+
+priv fn ws_path_is_file(candidate: str) -> bool needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(candidate)?) } catch { std.sys.IoError { .. } => .None }
+    match st_opt {
+        .Some(st) => st.kind is .File,
+        .None => false,
+    }
+}
+
+priv fn ws_has_parent_traversal(rel: str) -> bool {
+    for part in rel.split("/") {
+        if part == ".." {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ws_resolve_in_dist(dist_dir: str, pathname: str) -> Option<str> needs { std.sys.Fs } {
+    let without_qh: str = ws_strip_query_hash(pathname)
+    let decoded: str = ws_decode_pathname(without_qh)
+    if !decoded.starts_with(WEBSITE_SITE_BASE) {
+        return .None
+    }
+    let after: str = decoded[WEBSITE_SITE_BASE.len..decoded.len].clone()
+    let start: u64 = 0u64
+    while start < after.len && after.byte(start) == 47u8 {
+        start += 1u64
+    }
+    let rel: str = after[start..after.len].clone()
+    if ws_has_parent_traversal(rel.clone()) {
+        return .None
+    }
+    let cands: Vec<str> = []
+    if rel.len > 0u64 {
+        cands.push(ws_join_path(dist_dir.clone(), rel.clone()))
+        cands.push(ws_join_path(dist_dir.clone(), "${rel}/index.html"))
+        cands.push(ws_join_path(dist_dir.clone(), "${rel}.html"))
+    } else {
+        cands.push(ws_join_path(dist_dir.clone(), "index.html"))
+    }
+    for cand in cands {
+        if ws_path_is_file(cand.clone()) {
+            return .Some(cand.clone())
+        }
+    }
+    .None
+}
+
+priv fn ws_relative_to(base: str, file: str) -> str {
+    let prefix: str = if base.ends_with("/") { base } else { "${base}/" }
+    if file.starts_with(prefix) {
+        file[prefix.len..file.len].clone()
+    } else {
+        file
+    }
+}
+
+priv fn ws_find_doc(docs: [HtmlDoc], file: str) -> Option<HtmlDoc> {
+    for d in docs {
+        if d.file == file {
+            return .Some(HtmlDoc {
+                file: d.file.clone(),
+                tags: d.tags.clone(),
+                ids: d.ids.clone(),
+            })
+        }
+    }
+    .None
+}
+
+/// Validates all internal links, assets, `/zerodeck` prefixes and HTML fragment targets under
+/// `dist_dir` (exact parity with `website/scripts/check-dist.mjs`).
+priv fn website_collect_dist_issues(dist_dir: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let issues: Vec<str> = []
+    let html_files: Vec<str> = []
+    ws_walk_html(dist_dir.clone(), mut html_files)?
+    if html_files.len() == 0u64 {
+        issues.push("No exported HTML files found in ${dist_dir}".clone())
+        return .Ok(issues)
+    }
+    let docs: Vec<HtmlDoc> = []
+    for file in html_files {
+        docs.push(ws_load_doc(file)?)
+    }
+    for doc in docs {
+        let rel_file: str = ws_relative_to(dist_dir.clone(), doc.file.clone())
+        for tag in doc.tags {
+            for attr in ws_extract_attrs(tag.clone()) {
+                if attr.name != "href" && attr.name != "src" {
+                    continue
+                }
+                let value: str = ws_decode_html_entities(attr.value.trim().clone())
+                if value.len == 0u64 || ws_is_external_url(value.clone()) {
+                    continue
+                }
+                if value.starts_with("#") {
+                    if attr.name != "href" {
+                        continue
+                    }
+                    match ws_fragment_of(value.clone()) {
+                        .Some(frag) => {
+                            if !ws_vec_contains(doc.ids.view_of(), frag) {
+                                issues.push("${rel_file}: same-page fragment \"${value}\" does not match an id in ${rel_file}".clone())
+                            }
+                        }
+                        .None => {}
+                    }
+                    continue
+                }
+                if !value.starts_with("/") {
+                    issues.push("${rel_file}: internal reference \"${value}\" is not root-relative".clone())
+                    continue
+                }
+                if value != WEBSITE_SITE_BASE && !value.starts_with("${WEBSITE_SITE_BASE}/") {
+                    issues.push("${rel_file}: internal reference \"${value}\" is missing the ${WEBSITE_SITE_BASE} prefix".clone())
+                    continue
+                }
+                let target_opt: Option<str> = ws_resolve_in_dist(dist_dir.clone(), value.clone())
+                let .Some(target_file) = target_opt else {
+                    issues.push("${rel_file}: internal reference \"${value}\" does not resolve in dist".clone())
+                    continue
+                }
+                if attr.name != "href" || !target_file.ends_with(".html") {
+                    continue
+                }
+                match ws_fragment_of(value.clone()) {
+                    .Some(frag) => {
+                        let target_rel: str = ws_relative_to(dist_dir.clone(), target_file.clone())
+                        match ws_find_doc(docs.view_of(), target_file.clone()) {
+                            .Some(tdoc) => {
+                                if !ws_vec_contains(tdoc.ids.view_of(), frag) {
+                                    issues.push("${rel_file}: cross-page fragment \"${value}\" does not match an id in ${target_rel}".clone())
+                                }
+                            }
+                            .None => {
+                                let loaded: HtmlDoc = ws_load_doc(target_file)?
+                                if !ws_vec_contains(loaded.ids.view_of(), frag) {
+                                    issues.push("${rel_file}: cross-page fragment \"${value}\" does not match an id in ${target_rel}".clone())
+                                }
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+    .Ok(issues)
+}

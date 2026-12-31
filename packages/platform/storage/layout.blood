@@ -19,7 +19,7 @@ pub struct PlatformPaths {
 
 /// Resolves `ZeroDeck` directories from process environment variables
 /// (`DECKY_USER_HOME`, `HOME`, `UNPRIVILEGED_PATH`, `DECKY_HOME`, `PRIVILEGED_PATH`).
-pub fn PlatformPaths.from_env() -> PlatformPaths needs { std.sys.Env } {
+priv fn PlatformPaths.from_env() -> PlatformPaths needs { std.sys.Env } {
     let keys = ["DECKY_USER_HOME", "HOME", "UNPRIVILEGED_PATH", "DECKY_HOME", "PRIVILEGED_PATH"]
     let entries = Vec.new<(str, str)>()
     for k in keys {
@@ -218,14 +218,14 @@ pub fn GenerationLayout.manifest_path(g: GenerationLayout) -> str { g.manifest_p
 /// Returns the raw bounded `release.json` bytes captured on open.
 pub fn GenerationLayout.manifest_bytes(g: GenerationLayout) -> Vec<u8> { g.manifest_bytes.clone() }
 
-fn with_exec_mode_if_virtual(s: storage_pure.EntryStat) -> storage_pure.EntryStat {
+priv fn with_exec_mode_if_virtual(s: storage_pure.EntryStat) -> storage_pure.EntryStat {
     if s.kind is .File && s.mode == 0u32 {
         return storage_pure.EntryStat { kind: s.kind, mode: 0o755u32 }
     }
     s
 }
 
-fn inspect_entry(path: str) -> Result<storage_pure.EntryStat, storage_pure.LayoutError> needs { std.sys.Fs } {
+priv fn inspect_entry(path: str) -> Result<storage_pure.EntryStat, storage_pure.LayoutError> needs { std.sys.Fs } {
     let got: Result<std.sys.Stat, storage_pure.LayoutError> = try {
         let st = std.sys.Fs.lstat(path)?
         .Ok(st)
@@ -259,23 +259,23 @@ fn inspect_entry(path: str) -> Result<storage_pure.EntryStat, storage_pure.Layou
 // ---------------------------------------------------------------------------
 
 /// True for a lowercase 64-character hexadecimal SHA-256 digest.
-pub fn is_valid_generation_id(id: str) -> bool {
+priv fn is_valid_generation_id(id: str) -> bool {
     storage_pure.is_valid_generation_id(id)
 }
 
 /// Trims whitespace from a `current` reference file value; validation is separate.
-pub fn normalize_current_reference(raw: str) -> str {
+priv fn normalize_current_reference(raw: str) -> str {
     storage_pure.normalize_current_reference(raw)
 }
 
 /// Appends a generation ID to a quarantine list without duplicates, preserving existing order.
-pub fn quarantine_add(list: Vec<str>, generation: str) -> Vec<str> {
+priv fn quarantine_add(list: Vec<str>, generation: str) -> Vec<str> {
     storage_pure.quarantine_add(list, generation)
 }
 
 /// Reads and validates `<root>/current` without following a trailing symlink.
 /// Returns `.Ok(.None)` when `current` does not exist; fails if it is not a valid generation ID.
-pub fn read_current_reference(root: str) -> Result<Option<str>, PlatformError> needs { std.sys.Fs } {
+priv fn read_current_reference(root: str) -> Result<Option<str>, PlatformError> needs { std.sys.Fs } {
     let path = std.path.join_in(.Posix, root, "current")
     let raw: Result<Vec<u8>, PlatformError> = try {
         let buf = std.sys.Fs.read_regular_bounded_nofollow(path, 256u64)?

@@ -1,0 +1,288 @@
+/// Ordered, coalescing asynchronous writer for `loader.json`.
+///
+/// Moves durable `write` + `fsync` + `rename` + `fsync_dir` operations off the daemon reactor
+/// thread while preserving strict FIFO ordering (at most one write in flight), zero lost updates
+/// (mutations during an in-flight write coalesce into one follow-up snapshot), and bounded retry
+/// backoff (`SettingsPersistRetry`). On shutdown, `flush_and_stop` ensures the latest snapshot is
+/// durably flushed before the writer exits.
+namespace daemon
+
+/// Command sent from the reactor thread to the background settings writer task.
+pub enum SettingsWriteCmd {
+    Write { seq: u64, settings_dir: str, settings_json: str },
+    Shutdown,
+}
+
+/// Outcome returned by the background settings writer task after one write attempt.
+pub struct SettingsWriteResult {
+    pub seq: u64,
+    pub ok: bool,
+    pub err_name: str,
+    pub err_msg: str,
+}
+
+/// Reactor-side state coordinating at most one in-flight async `loader.json` write.
+pub struct AsyncSettingsState {
+    pub next_seq: u64,
+    pub in_flight: bool,
+    pub in_flight_seq: u64,
+    pub in_flight_json: str,
+    pub in_flight_revision: u64,
+    /// Snapshot last submitted to the writer, used to detect genuinely new mutations.
+    pub attempted_json: str,
+    pub retry: SettingsPersistRetry,
+}
+
+/// Creates idle async settings writer state.
+pub fn AsyncSettingsState.new() -> AsyncSettingsState {
+    AsyncSettingsState {
+        next_seq: 1u64,
+        in_flight: false,
+        in_flight_seq: 0u64,
+        in_flight_json: "",
+        in_flight_revision: 0u64,
+        attempted_json: "",
+        retry: SettingsPersistRetry.new(),
+    }
+}
+
+/// Runs the background settings writer loop until `Shutdown` is received or the command channel
+/// closes. Every write executes `write_loader_settings_json` strictly in FIFO order.
+priv fn run_settings_writer_loop(
+    cmd_ch: std.sync.Channel<SettingsWriteCmd>,
+    res_sink: std.sync.Sink<SettingsWriteResult>,
+) needs { std.sys.Fs } {
+    loop {
+        let cmd = match (try std.sync.Channel.recv<SettingsWriteCmd>(cmd_ch)) {
+            .Ok(c) => c,
+            .Err(_) => break,
+        }
+        match move cmd {
+            .Shutdown => break,
+            .Write { seq, settings_dir, settings_json } => {
+                let res = match write_loader_settings_json(settings_dir, settings_json) {
+                    .Ok(()) => SettingsWriteResult {
+                        seq,
+                        ok: true,
+                        err_name: "",
+                        err_msg: "",
+                    },
+                    .Err((ename, emsg)) => SettingsWriteResult {
+                        seq,
+                        ok: false,
+                        err_name: ename,
+                        err_msg: emsg,
+                    },
+                }
+                let _ = std.sync.Sink.send<SettingsWriteResult>(res_sink, move res)
+            }
+        }
+    }
+}
+
+priv fn apply_settings_write_result(
+    mut coord: CallCoordinator,
+    mut st: AsyncSettingsState,
+    res: SettingsWriteResult,
+    now_ns: u64,
+) needs { std.sys.Stdio } {
+    if res.seq != st.in_flight_seq {
+        return
+    }
+    let written_revision = st.in_flight_revision
+    let stale = coord.settings_revision != written_revision
+    st.in_flight = false
+    if res.ok {
+        st.retry.attempts = 0u64
+        st.retry.next_attempt_at_ns = 0u64
+        st.retry.backoff_ns = SETTINGS_PERSIST_BACKOFF_BASE_NS
+        st.retry.abandoned_logged = false
+        // Only clear dirty if no newer mutation or synchronous write arrived while in flight.
+        if !stale && coord.settings_json == st.in_flight_json {
+            coord.settings_dirty = false
+        }
+        st.in_flight_json = ""
+        coord.complete_pending_settings_acks(now_ns, written_revision, true, "")
+        return
+    }
+    st.in_flight_json = ""
+    if stale {
+        return
+    }
+    coord.counters.record_settings_persist_failure(res.err_msg.clone())
+    if st.retry.attempts >= SETTINGS_PERSIST_MAX_ATTEMPTS {
+        st.retry.abandoned_logged = true
+        st.retry.next_attempt_at_ns = 0u64
+        std.sys.Stdio.eprintln("zerodeckd event=${EVENT_SETTINGS_PERSIST_ABANDONED} code=${CODE_SETTINGS_PERSIST_FAILED} attempts=${st.retry.attempts} error=${res.err_msg}")
+        coord.complete_pending_settings_acks(now_ns, written_revision, false, res.err_msg.clone())
+    } else {
+        let backoff = st.retry.backoff_ns
+        let next = if now_ns > u64.MAX - backoff { u64.MAX } else { now_ns + backoff }
+        st.retry.next_attempt_at_ns = next
+        let doubled = if backoff > SETTINGS_PERSIST_BACKOFF_MAX_NS / 2u64 {
+            SETTINGS_PERSIST_BACKOFF_MAX_NS
+        } else {
+            backoff * 2u64
+        }
+        st.retry.backoff_ns = if doubled > SETTINGS_PERSIST_BACKOFF_MAX_NS { SETTINGS_PERSIST_BACKOFF_MAX_NS } else { doubled }
+        std.sys.Stdio.eprintln("zerodeckd event=${EVENT_SETTINGS_PERSIST_RETRY} code=${CODE_SETTINGS_PERSIST_FAILED} attempt=${st.retry.attempts} next_retry_ms=${backoff / 1_000_000u64} error=${res.err_msg}")
+    }
+}
+
+/// Non-blockingly drains a completed background write result and submits at most one new
+/// coalesced snapshot if `coord.settings_dirty` is set and backoff has elapsed.
+priv fn step_async_settings_persist(
+    mut coord: CallCoordinator,
+    settings_dir: str,
+    mut st: AsyncSettingsState,
+    cmd_sink: std.sync.Sink<SettingsWriteCmd>,
+    res_ch: std.sync.Channel<SettingsWriteResult>,
+    now_ns: u64,
+) needs { std.sys.Stdio } {
+    loop {
+        match std.sync.Channel.try_recv<SettingsWriteResult>(res_ch) {
+            .Ok(res) => apply_settings_write_result(mut coord, mut st, res, now_ns),
+            .Err(_) => break,
+        }
+    }
+    if st.in_flight {
+        return
+    }
+    if !coord.settings_dirty {
+        st.retry.attempts = 0u64
+        st.retry.next_attempt_at_ns = 0u64
+        st.retry.backoff_ns = SETTINGS_PERSIST_BACKOFF_BASE_NS
+        st.retry.abandoned_logged = false
+        return
+    }
+    if st.attempted_json != coord.settings_json {
+        // A genuinely new mutation gets a fresh retry budget even after abandonment.
+        st.retry.attempts = 0u64
+        st.retry.next_attempt_at_ns = 0u64
+        st.retry.backoff_ns = SETTINGS_PERSIST_BACKOFF_BASE_NS
+        st.retry.abandoned_logged = false
+    }
+    if st.retry.attempts >= SETTINGS_PERSIST_MAX_ATTEMPTS {
+        if !st.retry.abandoned_logged {
+            st.retry.abandoned_logged = true
+            std.sys.Stdio.eprintln("zerodeckd event=${EVENT_SETTINGS_PERSIST_ABANDONED} code=${CODE_SETTINGS_PERSIST_FAILED} attempts=${st.retry.attempts}")
+        }
+        return
+    }
+    if st.retry.next_attempt_at_ns != 0u64 && now_ns < st.retry.next_attempt_at_ns {
+        return
+    }
+    let seq = st.next_seq
+    st.next_seq = seq + 1u64
+    let snapshot = coord.settings_json.clone()
+    let cmd = SettingsWriteCmd.Write {
+        seq,
+        settings_dir: settings_dir.clone(),
+        settings_json: snapshot.clone(),
+    }
+    match std.sync.Sink.try_send<SettingsWriteCmd>(cmd_sink, move cmd) {
+        .Ok(()) => {
+            st.retry.attempts = st.retry.attempts + 1u64
+            st.in_flight = true
+            st.in_flight_seq = seq
+            st.in_flight_json = snapshot.clone()
+            st.in_flight_revision = coord.settings_revision
+            st.attempted_json = snapshot
+        }
+        .Err(_) => {}
+    }
+}
+
+/// Waits for any in-flight async settings write to complete before a synchronous transactional
+/// mutation (`enable`/`disable`/`set_plugin_order`/`uninstall`) runs, preventing stale overwrites.
+priv fn wait_settings_in_flight(
+    mut coord: CallCoordinator,
+    mut st: AsyncSettingsState,
+    res_ch: std.sync.Channel<SettingsWriteResult>,
+    now_ns: u64,
+) needs { std.sys.Stdio } {
+    while st.in_flight {
+        match std.sync.Channel.recv_timeout<SettingsWriteResult>(res_ch, 5_000_000_000u64) {
+            .Ok(res) => apply_settings_write_result(mut coord, mut st, res, now_ns),
+            .Err(.Timeout) => {}
+            .Err(.Closed) => {
+                st.in_flight = false
+                break
+            }
+        }
+    }
+}
+
+/// Drains any in-flight write, flushes dirty settings one last time, and signals writer shutdown.
+priv fn flush_and_stop_settings_writer(
+    mut coord: CallCoordinator,
+    settings_dir: str,
+    mut st: AsyncSettingsState,
+    cmd_sink: std.sync.Sink<SettingsWriteCmd>,
+    res_ch: std.sync.Channel<SettingsWriteResult>,
+    now_ns: u64,
+) needs { std.sys.Stdio, std.sys.Fs } {
+    wait_settings_in_flight(mut coord, mut st, res_ch, now_ns)
+    if coord.settings_dirty {
+        let seq = st.next_seq
+        st.next_seq = seq + 1u64
+        let snapshot = coord.settings_json.clone()
+        let cmd = SettingsWriteCmd.Write {
+            seq,
+            settings_dir: settings_dir.clone(),
+            settings_json: snapshot.clone(),
+        }
+        match std.sync.Sink.send<SettingsWriteCmd>(cmd_sink, move cmd) {
+            .Ok(()) => {
+                st.retry.attempts = st.retry.attempts + 1u64
+                st.in_flight = true
+                st.in_flight_seq = seq
+                st.in_flight_json = snapshot.clone()
+                st.in_flight_revision = coord.settings_revision
+                st.attempted_json = snapshot
+                wait_settings_in_flight(mut coord, mut st, res_ch, now_ns)
+            }
+            .Err(_) => {
+                // Fallback direct flush if the writer already exited.
+                let rev = coord.settings_revision
+                match write_loader_settings_json(settings_dir, snapshot) {
+                    .Ok(()) => {
+                        coord.settings_dirty = false
+                        coord.complete_pending_settings_acks(now_ns, rev, true, "")
+                    }
+                    .Err(err) => {
+                        coord.counters.record_settings_persist_failure(err.1.clone())
+                        std.sys.Stdio.eprintln("zerodeckd event=${EVENT_SETTINGS_PERSIST_ABANDONED} code=${CODE_SETTINGS_PERSIST_FAILED} error=${err.1}")
+                        coord.complete_pending_settings_acks(now_ns, rev, false, err.1.clone())
+                    }
+                }
+            }
+        }
+    }
+    let _ = std.sync.Sink.send<SettingsWriteCmd>(cmd_sink, SettingsWriteCmd.Shutdown)
+    std.sync.Sink.close<SettingsWriteCmd>(cmd_sink)
+}
+
+priv fn is_settings_tx_route(route: str) -> bool {
+    match route {
+        "loader/enable_plugin" | "loader/disable_plugin" | "loader/set_plugin_order" | "loader/uninstall_plugin" => true,
+        _ => false,
+    }
+}
+
+/// True when a decoded WS message executes a synchronous transactional plugin settings mutation.
+/// Uses the wire parser so JSON-escaped route strings cannot bypass the ordering guard.
+priv fn ws_message_may_mutate_settings_tx(text: str) -> bool {
+    match parse_ws_inbound(text) {
+        .Call { call } => is_settings_tx_route(call.route),
+        .FullSync { calls } => {
+            for call in calls {
+                if is_settings_tx_route(call.route) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}

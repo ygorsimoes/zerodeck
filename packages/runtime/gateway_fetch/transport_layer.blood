@@ -1,0 +1,14 @@
+/// Shared native DNS + TLS transport layer composition for production app roots.
+///
+/// Centralizes the five-layer stack (`dns_native.DnsHost`, `dns_native.NativeDns`,
+/// `SystemResolver`, `tls_native.TlsHost`, `tls_native.NativeTls`) so `controller`, `installer`,
+/// `release`, and `daemon` compose the exact same outbound transport wiring from one place.
+namespace gateway_fetch
+
+pub layer NativeTransport = {
+    dns_native.DnsHost,
+    dns_native.NativeDns,
+    SystemResolver,
+    tls_native.TlsHost,
+    tls_native.NativeTls,
+}

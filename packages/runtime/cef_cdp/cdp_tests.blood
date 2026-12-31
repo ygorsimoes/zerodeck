@@ -198,7 +198,7 @@ fn extract_request_header(head_text: str, target_name: str) -> Option<str> {
         if colon < line.len() {
             let name = trim_ows(line[0u64..colon])
             let val = trim_ows(line[(colon + 1u64)..line.len()])
-            if eq_ascii_ci(name, target_name) {
+            if std.text.eq_ignore_ascii_case(name, target_name) {
                 return .Some(val)
             }
         }

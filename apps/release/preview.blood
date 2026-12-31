@@ -14,7 +14,7 @@ pub struct PreviewAsset {
 }
 
 /// Full-preview asset table (managed, manual, installer, recover and units digest).
-pub struct PreviewAssets {
+priv struct PreviewAssets {
     pub managed: PreviewAsset,
     pub manual: PreviewAsset,
     pub installer: PreviewAsset,
@@ -45,7 +45,7 @@ pub struct DescriptorInput {
 
 /// Signed preview descriptor binding PR/run/artifact identity, expiry and exact assets.
 /// Schema 1 is managed-only; schema 2 carries the full asset table.
-pub struct PreviewDescriptor {
+priv struct PreviewDescriptor {
     pub schema: u32,
     pub pr: u64,
     pub head_sha: str,
@@ -92,7 +92,7 @@ pub struct PreviewIndex {
 }
 
 /// Paths and tag written by `preview-prepare`: descriptor, detached signature and preview tag.
-pub struct PreviewPrepareOutcome {
+priv struct PreviewPrepareOutcome {
     pub descriptor: str,
     pub signature: str,
     pub tag: str,
@@ -113,7 +113,7 @@ pub struct PreviewPublishOptions {
 }
 
 /// Result of preview publication: tag, release id and whether the signed index changed.
-pub struct PreviewPublishOutcome {
+priv struct PreviewPublishOutcome {
     pub tag: str,
     pub release_id: u64,
     pub index_changed: bool,
@@ -124,7 +124,7 @@ priv fn prv_err(msg: str) -> str {
 }
 
 /// Builds a preview asset record from a regular file.
-pub fn preview_asset_from_path(path: str) -> Result<PreviewAsset, str> needs { std.sys.Fs } {
+priv fn preview_asset_from_path(path: str) -> Result<PreviewAsset, str> needs { std.sys.Fs } {
     let st: std.sys.Stat = try {
         std.sys.Fs.lstat(path.clone())?
     } catch {
@@ -138,7 +138,7 @@ pub fn preview_asset_from_path(path: str) -> Result<PreviewAsset, str> needs { s
 }
 
 /// Deterministic systemd units digest from a manual archive.
-pub fn preview_units_digest(manual: str) -> Result<str, str> needs { std.sys.Fs } {
+priv fn preview_units_digest(manual: str) -> Result<str, str> needs { std.sys.Fs } {
     units_digest_from_archive(manual)
 }
 
@@ -164,7 +164,7 @@ priv fn prv_write_text(path: str, text: str) -> Result<(), str> needs { std.sys.
     .Ok(())
 }
 
-fn prv_asset_to_json(mut w: std.json.Writer, a: PreviewAsset) {
+priv fn prv_asset_to_json(mut w: std.json.Writer, a: PreviewAsset) {
     w.begin_object()
     w.key("name")
     w.str(a.name)
@@ -175,7 +175,7 @@ fn prv_asset_to_json(mut w: std.json.Writer, a: PreviewAsset) {
     w.end_object()
 }
 
-fn prv_assets_to_json(mut w: std.json.Writer, a: PreviewAssets) {
+priv fn prv_assets_to_json(mut w: std.json.Writer, a: PreviewAssets) {
     w.begin_object()
     w.key("managed")
     prv_asset_to_json(mut w, a.managed)
@@ -191,7 +191,7 @@ fn prv_assets_to_json(mut w: std.json.Writer, a: PreviewAssets) {
 }
 
 /// Serializes a preview descriptor as JSON with a trailing newline; these exact bytes are signed.
-pub fn preview_descriptor_to_json(d: PreviewDescriptor) -> str {
+priv fn preview_descriptor_to_json(d: PreviewDescriptor) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("schema")
@@ -243,7 +243,7 @@ pub fn preview_descriptor_to_json(d: PreviewDescriptor) -> str {
 }
 
 /// Serializes a `preview-prepare` input document using camelCase JSON keys.
-pub fn descriptor_input_to_json(d: DescriptorInput) -> str {
+priv fn descriptor_input_to_json(d: DescriptorInput) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("pr")
@@ -309,7 +309,7 @@ priv fn prv_json_u64(v: std.json.Value, key: str, label: str) -> Result<u64, str
             let parsed: Option<u64> = try {
                 .Some(std.num.parse_u64(value.text.clone())?)
             } catch {
-                _ => .None,
+                std.Overflow { .. } | std.Malformed { .. } => .None,
             }
             match parsed {
                 .Some(n) => .Ok(n),
@@ -339,9 +339,9 @@ priv fn prv_parse_asset(v: std.json.Value, label: str) -> Result<PreviewAsset, s
     if !v.is_object() {
         return .Err("${label} is not an object")
     }
-    let name: str = prv_json_str(v.clone(), "name".clone(), label.clone())?
-    let digest: str = prv_json_str(v.clone(), "digest".clone(), label.clone())?
-    let size: u64 = prv_json_u64(v, "size".clone(), label.clone())?
+    let name: str = prv_json_str(v.clone(), "name", label.clone())?
+    let digest: str = prv_json_str(v.clone(), "digest", label.clone())?
+    let size: u64 = prv_json_u64(v, "size", label.clone())?
     .Ok(PreviewAsset { name, digest, size })
 }
 
@@ -358,7 +358,7 @@ priv fn prv_opt_asset(v: std.json.Value, key: str, label: str) -> Result<Option<
 }
 
 /// Parses preview descriptor JSON, rejecting malformed types; semantic checks are separate.
-pub fn parse_preview_descriptor_text(text: str) -> Result<PreviewDescriptor, str> {
+priv fn parse_preview_descriptor_text(text: str) -> Result<PreviewDescriptor, str> {
     let v: std.json.Value = try {
         std.json.Value.parse_bytes(text)?
     } catch {
@@ -367,7 +367,7 @@ pub fn parse_preview_descriptor_text(text: str) -> Result<PreviewDescriptor, str
     if !v.is_object() {
         return .Err("preview descriptor is not a JSON object")
     }
-    let schema: u64 = prv_json_u64(v.clone(), "schema".clone(), "preview descriptor".clone())?
+    let schema: u64 = prv_json_u64(v.clone(), "schema", "preview descriptor")?
     let assets_opt: Option<PreviewAssets> = match v.get_view("assets") {
         .None => .None,
         .Some(field) => {
@@ -379,48 +379,48 @@ pub fn parse_preview_descriptor_text(text: str) -> Result<PreviewDescriptor, str
                 }
                 let managed: PreviewAsset = prv_parse_asset(
                     match field.get_view("managed") { .Some(a) => a.to_owned(), .None => return .Err("preview descriptor assets.managed is missing") },
-                    "preview descriptor managed".clone(),
+                    "preview descriptor managed",
                 )?
                 let manual: PreviewAsset = prv_parse_asset(
                     match field.get_view("manual") { .Some(a) => a.to_owned(), .None => return .Err("preview descriptor assets.manual is missing") },
-                    "preview descriptor manual".clone(),
+                    "preview descriptor manual",
                 )?
                 let installer: PreviewAsset = prv_parse_asset(
                     match field.get_view("installer") { .Some(a) => a.to_owned(), .None => return .Err("preview descriptor assets.installer is missing") },
-                    "preview descriptor installer".clone(),
+                    "preview descriptor installer",
                 )?
                 let recover: PreviewAsset = prv_parse_asset(
                     match field.get_view("recover") { .Some(a) => a.to_owned(), .None => return .Err("preview descriptor assets.recover is missing") },
-                    "preview descriptor recover".clone(),
+                    "preview descriptor recover",
                 )?
-                let units: str = prv_json_str(field.clone(), "units".clone(), "preview descriptor assets".clone())?
+                let units: str = prv_json_str(field.clone(), "units", "preview descriptor assets")?
                 .Some(PreviewAssets { managed, manual, installer, recover, units })
             }
         }
     }
-    let qualification: Option<PreviewAsset> = prv_opt_asset(v.clone(), "qualification".clone(), "preview descriptor".clone())?
+    let qualification: Option<PreviewAsset> = prv_opt_asset(v.clone(), "qualification", "preview descriptor")?
     .Ok(PreviewDescriptor {
         schema: schema.to_u32(),
-        pr: prv_json_u64(v.clone(), "pr".clone(), "preview descriptor".clone())?,
-        head_sha: prv_json_str(v.clone(), "head_sha".clone(), "preview descriptor".clone())?,
-        tested_sha: prv_json_str(v.clone(), "tested_sha".clone(), "preview descriptor".clone())?,
-        base_sha: prv_json_str(v.clone(), "base_sha".clone(), "preview descriptor".clone())?,
-        run_id: prv_json_u64(v.clone(), "run_id".clone(), "preview descriptor".clone())?,
-        run_attempt: prv_json_u64(v.clone(), "run_attempt".clone(), "preview descriptor".clone())?,
-        artifact_id: prv_json_u64(v.clone(), "artifact_id".clone(), "preview descriptor".clone())?,
-        scope: prv_json_str(v.clone(), "scope".clone(), "preview descriptor".clone())?,
-        version: prv_json_str(v.clone(), "version".clone(), "preview descriptor".clone())?,
-        build_id: prv_json_str(v.clone(), "build_id".clone(), "preview descriptor".clone())?,
-        digest: prv_json_str(v.clone(), "digest".clone(), "preview descriptor".clone())?,
-        size: prv_json_u64(v.clone(), "size".clone(), "preview descriptor".clone())?,
+        pr: prv_json_u64(v.clone(), "pr", "preview descriptor")?,
+        head_sha: prv_json_str(v.clone(), "head_sha", "preview descriptor")?,
+        tested_sha: prv_json_str(v.clone(), "tested_sha", "preview descriptor")?,
+        base_sha: prv_json_str(v.clone(), "base_sha", "preview descriptor")?,
+        run_id: prv_json_u64(v.clone(), "run_id", "preview descriptor")?,
+        run_attempt: prv_json_u64(v.clone(), "run_attempt", "preview descriptor")?,
+        artifact_id: prv_json_u64(v.clone(), "artifact_id", "preview descriptor")?,
+        scope: prv_json_str(v.clone(), "scope", "preview descriptor")?,
+        version: prv_json_str(v.clone(), "version", "preview descriptor")?,
+        build_id: prv_json_str(v.clone(), "build_id", "preview descriptor")?,
+        digest: prv_json_str(v.clone(), "digest", "preview descriptor")?,
+        size: prv_json_u64(v.clone(), "size", "preview descriptor")?,
         assets: assets_opt,
         qualification,
-        expires: prv_json_u64(v, "expires".clone(), "preview descriptor".clone())?,
+        expires: prv_json_u64(v, "expires", "preview descriptor")?,
     })
 }
 
 /// Parses a `preview-prepare` input document with camelCase keys and optional assets.
-pub fn parse_descriptor_input_text(text: str) -> Result<DescriptorInput, str> {
+priv fn parse_descriptor_input_text(text: str) -> Result<DescriptorInput, str> {
     let v: std.json.Value = try {
         std.json.Value.parse_bytes(text)?
     } catch {
@@ -430,35 +430,35 @@ pub fn parse_descriptor_input_text(text: str) -> Result<DescriptorInput, str> {
         return .Err("preview descriptor input is not a JSON object")
     }
     let managed_v = match v.get_view("managed") { .Some(a) => a.to_owned(), .None => return .Err("preview input managed is missing") }
-    let manual: Option<PreviewAsset> = prv_opt_asset(v.clone(), "manual".clone(), "preview input".clone())?
-    let installer: Option<PreviewAsset> = prv_opt_asset(v.clone(), "installer".clone(), "preview input".clone())?
-    let recover: Option<PreviewAsset> = prv_opt_asset(v.clone(), "recover".clone(), "preview input".clone())?
-    let qualification: Option<PreviewAsset> = prv_opt_asset(v.clone(), "qualification".clone(), "preview input".clone())?
-    let units: Option<str> = prv_json_opt_str(v.clone(), "units".clone(), "preview input".clone())?
+    let manual: Option<PreviewAsset> = prv_opt_asset(v.clone(), "manual", "preview input")?
+    let installer: Option<PreviewAsset> = prv_opt_asset(v.clone(), "installer", "preview input")?
+    let recover: Option<PreviewAsset> = prv_opt_asset(v.clone(), "recover", "preview input")?
+    let qualification: Option<PreviewAsset> = prv_opt_asset(v.clone(), "qualification", "preview input")?
+    let units: Option<str> = prv_json_opt_str(v.clone(), "units", "preview input")?
     .Ok(DescriptorInput {
-        pr: prv_json_u64(v.clone(), "pr".clone(), "preview input".clone())?,
-        head_sha: prv_json_str(v.clone(), "headSha".clone(), "preview input".clone())?,
-        tested_sha: prv_json_str(v.clone(), "testedSha".clone(), "preview input".clone())?,
-        base_sha: prv_json_str(v.clone(), "baseSha".clone(), "preview input".clone())?,
-        run_id: prv_json_u64(v.clone(), "runId".clone(), "preview input".clone())?,
-        run_attempt: prv_json_u64(v.clone(), "runAttempt".clone(), "preview input".clone())?,
-        artifact_id: prv_json_u64(v.clone(), "artifactId".clone(), "preview input".clone())?,
-        scope: prv_json_str(v.clone(), "scope".clone(), "preview input".clone())?,
-        version: prv_json_str(v.clone(), "version".clone(), "preview input".clone())?,
-        build_id: prv_json_str(v.clone(), "buildId".clone(), "preview input".clone())?,
-        managed: prv_parse_asset(managed_v, "preview input managed".clone())?,
+        pr: prv_json_u64(v.clone(), "pr", "preview input")?,
+        head_sha: prv_json_str(v.clone(), "headSha", "preview input")?,
+        tested_sha: prv_json_str(v.clone(), "testedSha", "preview input")?,
+        base_sha: prv_json_str(v.clone(), "baseSha", "preview input")?,
+        run_id: prv_json_u64(v.clone(), "runId", "preview input")?,
+        run_attempt: prv_json_u64(v.clone(), "runAttempt", "preview input")?,
+        artifact_id: prv_json_u64(v.clone(), "artifactId", "preview input")?,
+        scope: prv_json_str(v.clone(), "scope", "preview input")?,
+        version: prv_json_str(v.clone(), "version", "preview input")?,
+        build_id: prv_json_str(v.clone(), "buildId", "preview input")?,
+        managed: prv_parse_asset(managed_v, "preview input managed")?,
         manual,
         installer,
         recover,
         units,
         qualification,
-        expires: prv_json_u64(v, "expires".clone(), "preview input".clone())?,
+        expires: prv_json_u64(v, "expires", "preview input")?,
     })
 }
 
 /// Builds a schema 1 managed or schema 2 full descriptor, rejecting incomplete identity or
 /// missing full-preview assets.
-pub fn preview_descriptor_from_input(input: DescriptorInput) -> Result<PreviewDescriptor, str> {
+priv fn preview_descriptor_from_input(input: DescriptorInput) -> Result<PreviewDescriptor, str> {
     if input.pr == 0u64 || input.run_id == 0u64 || input.run_attempt == 0u64 || input.artifact_id == 0u64
         || input.head_sha.len != 40u64 || input.tested_sha.len != 40u64 || input.base_sha.len != 40u64
         || input.managed.digest.len != 64u64 || input.managed.size == 0u64
@@ -501,7 +501,7 @@ pub fn preview_descriptor_from_input(input: DescriptorInput) -> Result<PreviewDe
 
 
 /// Computes the `<output>.input.json` sibling path used by `preview-prepare`.
-pub fn preview_input_path(output: str) -> str {
+priv fn preview_input_path(output: str) -> str {
     let last_slash: u64 = 0u64
     let saw_slash: bool = false
     for i in 0u64..output.len {
@@ -525,12 +525,12 @@ pub fn preview_input_path(output: str) -> str {
 }
 
 /// Writes a descriptor input document for `preview-prepare`.
-pub fn write_descriptor_input_file(path: str, input: DescriptorInput) -> Result<(), str> needs { std.sys.Fs } {
+priv fn write_descriptor_input_file(path: str, input: DescriptorInput) -> Result<(), str> needs { std.sys.Fs } {
     prv_write_text(path, descriptor_input_to_json(input))
 }
 
 /// Builds and signs a preview descriptor from an input file and returns its preview tag.
-pub fn prepare_preview(
+priv fn prepare_preview(
     input_path: str,
     key: str,
     output: str,
@@ -564,7 +564,7 @@ priv fn prv_validate_asset_shape(asset: PreviewAsset, label: str) -> Result<(), 
 }
 
 /// Validates schema/scope consistency, identity, expiry (`expires > now`) and asset shapes.
-pub fn validate_preview_descriptor(d: PreviewDescriptor, now: u64) -> Result<(), str> {
+priv fn validate_preview_descriptor(d: PreviewDescriptor, now: u64) -> Result<(), str> {
     if d.schema != 1u32 && d.schema != 2u32 {
         return .Err("unsupported preview descriptor schema")
     }
@@ -594,10 +594,10 @@ pub fn validate_preview_descriptor(d: PreviewDescriptor, now: u64) -> Result<(),
             if assets.managed.digest != d.digest || assets.managed.size != d.size {
                 return .Err("preview descriptor managed asset differs from its generation identity")
             }
-            let _ = prv_validate_asset_shape(assets.managed.clone(), "managed".clone())?
-            let _ = prv_validate_asset_shape(assets.manual.clone(), "manual".clone())?
-            let _ = prv_validate_asset_shape(assets.installer.clone(), "installer".clone())?
-            let _ = prv_validate_asset_shape(assets.recover.clone(), "recover".clone())?
+            let _ = prv_validate_asset_shape(assets.managed.clone(), "managed")?
+            let _ = prv_validate_asset_shape(assets.manual.clone(), "manual")?
+            let _ = prv_validate_asset_shape(assets.installer.clone(), "installer")?
+            let _ = prv_validate_asset_shape(assets.recover.clone(), "recover")?
             if assets.units.len != 64u64 {
                 return .Err("preview descriptor units digest is invalid")
             }
@@ -606,7 +606,7 @@ pub fn validate_preview_descriptor(d: PreviewDescriptor, now: u64) -> Result<(),
     }
     match d.qualification.clone() {
         .Some(q) => {
-            let _ = prv_validate_asset_shape(q, "qualification".clone())?
+            let _ = prv_validate_asset_shape(q, "qualification")?
         }
         .None => {}
     }
@@ -614,7 +614,7 @@ pub fn validate_preview_descriptor(d: PreviewDescriptor, now: u64) -> Result<(),
 }
 
 /// Verifies a descriptor against a publisher private key (derived public half).
-pub fn verify_descriptor_with_key(
+priv fn verify_descriptor_with_key(
     document: str,
     signature: str,
     key: str,
@@ -623,7 +623,7 @@ pub fn verify_descriptor_with_key(
     needs { std.sys.Fs, trust_crypto.SodiumHost }
 {
     let seed: [u8; 32] = read_private_key_secure(key)?
-    let pk_opt = trust_crypto.public_key(seed.clone())
+    let pk_opt = trust_crypto.public_key(seed)
     std.mem.volatile_zero(mut seed)
     let .Some(pk) = pk_opt else { return .Err("invalid preview signing key") }
     let keys: Vec<[u8; 32]> = [pk]
@@ -635,7 +635,7 @@ pub fn verify_descriptor_with_key(
 }
 
 /// Serializes the preview index as JSON with a trailing newline; these exact bytes are signed.
-pub fn preview_index_to_json(index: PreviewIndex) -> str {
+priv fn preview_index_to_json(index: PreviewIndex) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("schema")
@@ -698,7 +698,7 @@ pub fn preview_index_to_json(index: PreviewIndex) -> str {
 }
 
 /// Parses schema 1 preview index JSON, rejecting malformed revocations and entries.
-pub fn parse_preview_index_text(text: str) -> Result<PreviewIndex, str> {
+priv fn parse_preview_index_text(text: str) -> Result<PreviewIndex, str> {
     let v: std.json.Value = try {
         std.json.Value.parse_bytes(text)?
     } catch {
@@ -707,12 +707,12 @@ pub fn parse_preview_index_text(text: str) -> Result<PreviewIndex, str> {
     if !v.is_object() {
         return .Err("preview index is not a JSON object")
     }
-    let schema: u64 = prv_json_u64(v.clone(), "schema".clone(), "preview index".clone())?
+    let schema: u64 = prv_json_u64(v.clone(), "schema", "preview index")?
     if schema != 1u64 {
         return .Err("unsupported preview index schema ${schema}")
     }
-    let sequence: u64 = prv_json_u64(v.clone(), "sequence".clone(), "preview index".clone())?
-    let expires: u64 = prv_json_u64(v.clone(), "expires".clone(), "preview index".clone())?
+    let sequence: u64 = prv_json_u64(v.clone(), "sequence", "preview index")?
+    let expires: u64 = prv_json_u64(v.clone(), "expires", "preview index")?
     let revocations: Vec<str> = []
     match v.get_view("revocations") {
         .None => {}
@@ -741,28 +741,28 @@ pub fn parse_preview_index_text(text: str) -> Result<PreviewIndex, str> {
                 if !item.is_object() {
                     return .Err("preview index entry is not an object")
                 }
-                let entry_scope: str = prv_json_str(item.clone(), "scope".clone(), "preview index entry".clone())?
+                let entry_scope: str = prv_json_str(item.clone(), "scope", "preview index entry")?
                 if !prv_scope_valid(entry_scope.clone()) {
                     return .Err("preview index entry has unsupported scope `${entry_scope}`")
                 }
-                let manual: Option<str> = prv_json_opt_str(item.clone(), "manual".clone(), "preview index entry".clone())?
-                let installer: Option<str> = prv_json_opt_str(item.clone(), "installer".clone(), "preview index entry".clone())?
-                let recover: Option<str> = prv_json_opt_str(item.clone(), "recover".clone(), "preview index entry".clone())?
+                let manual: Option<str> = prv_json_opt_str(item.clone(), "manual", "preview index entry")?
+                let installer: Option<str> = prv_json_opt_str(item.clone(), "installer", "preview index entry")?
+                let recover: Option<str> = prv_json_opt_str(item.clone(), "recover", "preview index entry")?
                 entries.push(PreviewIndexEntry {
-                    pr: prv_json_u64(item.clone(), "pr".clone(), "preview index entry".clone())?,
-                    tag: prv_json_str(item.clone(), "tag".clone(), "preview index entry".clone())?,
-                    release_id: prv_json_u64(item.clone(), "releaseId".clone(), "preview index entry".clone())?,
+                    pr: prv_json_u64(item.clone(), "pr", "preview index entry")?,
+                    tag: prv_json_str(item.clone(), "tag", "preview index entry")?,
+                    release_id: prv_json_u64(item.clone(), "releaseId", "preview index entry")?,
                     scope: entry_scope,
-                    tested_sha: prv_json_str(item.clone(), "testedSha".clone(), "preview index entry".clone())?,
-                    digest: prv_json_str(item.clone(), "digest".clone(), "preview index entry".clone())?,
-                    size: prv_json_u64(item.clone(), "size".clone(), "preview index entry".clone())?,
-                    managed: prv_json_str(item.clone(), "managed".clone(), "preview index entry".clone())?,
+                    tested_sha: prv_json_str(item.clone(), "testedSha", "preview index entry")?,
+                    digest: prv_json_str(item.clone(), "digest", "preview index entry")?,
+                    size: prv_json_u64(item.clone(), "size", "preview index entry")?,
+                    managed: prv_json_str(item.clone(), "managed", "preview index entry")?,
                     manual,
                     installer,
                     recover,
-                    descriptor: prv_json_str(item.clone(), "descriptor".clone(), "preview index entry".clone())?,
-                    descriptor_signature: prv_json_str(item.clone(), "descriptorSignature".clone(), "preview index entry".clone())?,
-                    expires: prv_json_u64(item, "expires".clone(), "preview index entry".clone())?,
+                    descriptor: prv_json_str(item.clone(), "descriptor", "preview index entry")?,
+                    descriptor_signature: prv_json_str(item.clone(), "descriptorSignature", "preview index entry")?,
+                    expires: prv_json_u64(item, "expires", "preview index entry")?,
                 })
             }
         }
@@ -785,7 +785,7 @@ priv fn prv_revocation_valid(value: str) -> bool {
             return false
         }
     }
-    let pr_opt: Option<u64> = try { .Some(std.num.parse_u64(pr_text.clone())?) } catch { _ => .None }
+    let pr_opt: Option<u64> = try { .Some(std.num.parse_u64(pr_text.clone())?) } catch { std.Overflow { .. } | std.Malformed { .. } => .None }
     match pr_opt {
         .Some(n) => if n == 0u64 { return false },
         .None => return false,
@@ -795,7 +795,7 @@ priv fn prv_revocation_valid(value: str) -> bool {
 }
 
 /// Validates schema, sequence floor, expiry, revocation syntax and duplicate entry keys.
-pub fn validate_preview_index(index: PreviewIndex, sequence_floor: u64, now: u64) -> Result<(), str> {
+priv fn validate_preview_index(index: PreviewIndex, sequence_floor: u64, now: u64) -> Result<(), str> {
     if index.schema != 1u32 {
         return .Err("unsupported preview index schema ${index.schema}")
     }
@@ -830,7 +830,7 @@ pub fn validate_preview_index(index: PreviewIndex, sequence_floor: u64, now: u64
 }
 
 /// Validates an index, writes JSON to `output` and signs it to `<output>.sig`.
-pub fn write_signed_index(index: PreviewIndex, key: str, output: str) -> Result<(), str>
+priv fn write_signed_index(index: PreviewIndex, key: str, output: str) -> Result<(), str>
     needs { std.sys.Fs, trust_crypto.SodiumHost }
 {
     let _ = validate_preview_index(index.clone(), 0u64, 0u64)?
@@ -840,7 +840,7 @@ pub fn write_signed_index(index: PreviewIndex, key: str, output: str) -> Result<
 }
 
 /// Verifies a signed preview index against a `{keys:[hex]}` keyring document.
-pub fn verify_signed_index(
+priv fn verify_signed_index(
     document: str,
     signature: str,
     keys_document: str,
@@ -856,11 +856,11 @@ pub fn verify_signed_index(
 }
 
 /// Verifies the signed index with the publisher private key (deriving its public half).
-pub fn verify_index_with_key(index: str, key: str, now: u64) -> Result<PreviewIndex, str>
+priv fn verify_index_with_key(index: str, key: str, now: u64) -> Result<PreviewIndex, str>
     needs { std.sys.Fs, trust_crypto.SodiumHost }
 {
     let seed: [u8; 32] = read_private_key_secure(key)?
-    let pk_opt = trust_crypto.public_key(seed.clone())
+    let pk_opt = trust_crypto.public_key(seed)
     std.mem.volatile_zero(mut seed)
     let .Some(pk) = pk_opt else { return .Err("invalid preview signing key") }
     let keys: Vec<[u8; 32]> = [pk]
@@ -873,7 +873,7 @@ pub fn verify_index_with_key(index: str, key: str, now: u64) -> Result<PreviewIn
 }
 
 /// Revokes one `pr/digest` entry in an authenticated index and writes the signed result.
-pub fn revoke_preview(
+priv fn revoke_preview(
     index: str,
     pr: u64,
     digest: str,
@@ -904,7 +904,7 @@ pub fn revoke_preview(
 }
 
 /// Builds an index entry from a verified descriptor and the chosen asset/tag/descriptor names.
-pub fn preview_index_entry(
+priv fn preview_index_entry(
     descriptor: PreviewDescriptor,
     managed_name: str,
     tag: str,
@@ -952,7 +952,7 @@ priv fn prv_entry_equal(a: PreviewIndexEntry, b: PreviewIndexEntry) -> bool {
 
 /// Inserts or replaces the `(pr, digest)` entry, advancing sequence/expiry monotonically and
 /// returning `(index, changed)`; an identical existing entry is left unchanged.
-pub fn preview_upsert_entry(
+priv fn preview_upsert_entry(
     index_in: PreviewIndex,
     entry: PreviewIndexEntry,
     sequence: u64,
@@ -1004,7 +1004,7 @@ priv fn prv_verify_one_asset(asset: PreviewAsset, paths: Vec<str>) -> Result<(),
 }
 
 /// Verifies asset paths match the signed descriptor's expected names, exact set, sizes and digests.
-pub fn verify_descriptor_assets(
+priv fn verify_descriptor_assets(
     descriptor: PreviewDescriptor,
     paths: Vec<str>,
 ) -> Result<(), str> needs { std.sys.Fs } {
@@ -1065,7 +1065,7 @@ pub fn verify_descriptor_assets(
         return .Err("the uploaded assets do not match the signed descriptor set")
     }
     for asset in expected {
-        let _ = prv_verify_one_asset(asset, paths.clone())?
+        let _ = prv_verify_one_asset(asset, paths)?
     }
     .Ok(())
 }
@@ -1107,7 +1107,7 @@ priv fn prv_tag_valid(tag: str) -> bool {
 }
 
 /// Publishes an immutable preview release, uploads assets and updates the signed index last.
-pub fn publish_preview(
+priv fn publish_preview(
     cfg: ApiConfig,
     opts: PreviewPublishOptions,
 ) -> Result<PreviewPublishOutcome, str>
@@ -1159,7 +1159,7 @@ pub fn publish_preview(
             let created: GithubRelease = match create_release(
                 cfg.clone(),
                 opts.tag.clone(),
-                tested_sha.clone(),
+                tested_sha,
                 opts.tag.clone(),
                 "ZeroDeck preview for PR #${pr} (${scope} scope).".clone(),
                 true,
@@ -1186,7 +1186,7 @@ pub fn publish_preview(
         match release.asset(name.clone()) {
             .Some(asset) => {
                 let expected: str = sha256_file(file.clone())?
-                let bytes: Vec<u8> = download_asset(cfg.clone(), asset.id)?
+                let bytes: Vec<u8> = download_asset(cfg, asset.id)?
                 if sha256_hex(bytes.view_of()) != expected {
                     return .Err("existing preview asset ${name} has different bytes")
                 }
@@ -1200,7 +1200,7 @@ pub fn publish_preview(
                 } catch {
                     err => return .Err("cannot read preview asset ${file}: ${err.kind}"),
                 }
-                let _ = upload_asset(cfg.clone(), release.upload_url.clone(), name, bytes.view_of())?
+                let _ = upload_asset(cfg, release.upload_url, name, bytes.view_of())?
             }
         }
     }
@@ -1238,7 +1238,7 @@ pub fn publish_preview(
     let managed_name: str = match parsed.assets.clone() {
         .Some(assets) => assets.managed.name,
         .None => {
-            let chosen: str = "managed.tar.gz".clone()
+            let chosen: str = "managed.tar.gz"
             for file in files.clone() {
                 let name: str = prv_asset_name(file)
                 if name.ends_with("managed.tar.gz") {

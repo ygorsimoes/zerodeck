@@ -1,0 +1,474 @@
+/// Pure path normalization, pin parsing, cache identity, build-plan and `dev.env` helpers.
+namespace dev
+
+/// Toolchain pins loaded from `package.json`, `tools/blood/toolchain.env` and
+/// `tools/node-toolchain.env`.
+pub struct ToolchainPins {
+    pub blood_version: str,
+    pub blood_sha256_amd64: str,
+    pub blood_sha256_arm64: str,
+    pub blood_image: str,
+    pub pnpm_version: str,
+    pub pnpm_sha256: str,
+    pub node_version: str,
+    pub node_sha256_amd64: str,
+    pub node_sha256_arm64: str,
+    pub frontend_image: str,
+}
+
+/// Resolved filesystem paths for a single `zerodeck-dev` invocation.
+pub struct DevPaths {
+    pub root: str,
+    pub repo_writable: bool,
+    pub home_dir: str,
+    pub home_set: bool,
+    pub data_root: str,
+    pub user_blood_bin: str,
+    pub user_blood_store: str,
+    pub user_node_dir: str,
+    pub user_pnpm_prefix: str,
+    pub cache_host: str,
+    pub cache_parent: str,
+    pub lock_path: str,
+}
+
+/// One planned Blood binary target (`zerodeckd`, `zerodeck`, `zerodeckctl`).
+pub struct BuildTarget {
+    pub name: str,
+    pub main_entry: str,
+    pub rebuild: bool,
+}
+
+/// Computes the canonicalized lexical form of `path` (collapses `.`, `..`, duplicate `/`).
+pub fn normalize_lexical_path(path: str) -> str {
+    let abs: bool = path.len > 0u64 && path.byte(0u64) == 47u8
+    let parts: Vec<str> = path.split("/")
+    let stack: Vec<str> = []
+    for part in parts {
+        if part.len == 0u64 || part == "." {
+            continue
+        }
+        if part == ".." {
+            if stack.len() > 0u64 && stack[stack.len() - 1u64] != ".." {
+                let _: Option<str> = try stack.pop()
+            } else if !abs {
+                stack.push("..")
+            }
+        } else {
+            stack.push(part.clone())
+        }
+    }
+    if stack.len() == 0u64 {
+        return if abs { "/" } else { "." }
+    }
+    let joined: str = std.text.join(stack, "/")
+    if abs { "/${joined}" } else { joined }
+}
+
+/// True when `path` is a safe candidate for `clean` removal.
+pub fn is_safe_clean_target(target_in: str, root_in: str, home_opt: Option<str>) -> bool {
+    if target_in.len == 0u64 {
+        return false
+    }
+    let target: str = normalize_lexical_path(target_in)
+    let root: str = normalize_lexical_path(root_in)
+    if target == "/" || target == "/home" || target == "/root" || target == "/tmp" || target == root {
+        return false
+    }
+    if std.text.starts_with(root.clone(), "${target}/") {
+        return false
+    }
+    match home_opt {
+        .Some(h) => {
+            if h.len > 0u64 && target == normalize_lexical_path(h) {
+                return false
+            }
+        }
+        .None => {}
+    }
+    true
+}
+
+/// Computes the 12-hex-character workspace state ID using `packages/platform/hash` SHA-256.
+pub fn workspace_state_id(canonical_root: str) -> str {
+    let hex: str = hash.sha256_hex(std.bytes.of_str(canonical_root).view_of())
+    if hex.len >= 12u64 { hex[0u64..12u64].clone() } else { hex }
+}
+
+/// True when `candidate` equals `parent` or resides strictly beneath it.
+pub fn path_is_under(candidate_in: str, parent_in: str) -> bool {
+    let parent: str = normalize_lexical_path(parent_in)
+    if parent == "/" || parent.len == 0u64 {
+        return false
+    }
+    let candidate: str = normalize_lexical_path(candidate_in)
+    candidate == parent || std.text.starts_with(candidate, "${parent}/")
+}
+
+/// Splits text into lines stripping `\r` and `\n`.
+pub fn split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b == 10u8 || b == 13u8 {
+            out.push(text[start..i].clone())
+            if b == 13u8 && i + 1u64 < text.len && text.byte(i + 1u64) == 10u8 {
+                i = i + 1u64
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start < text.len {
+        out.push(text[start..text.len].clone())
+    }
+    out
+}
+
+/// Reads the first `KEY=VALUE` entry from an `.env`-style pin file.
+pub fn parse_env_value(text: str, key: str) -> Option<str> {
+    let prefix: str = "${key}="
+    for line in split_lines(text) {
+        if std.text.starts_with(line.clone(), prefix.clone()) {
+            return .Some(line[prefix.len..line.len].clone())
+        }
+    }
+    .None
+}
+
+/// Extracts `<version>` from `"packageManager": "pnpm@<version>"` in `package.json`.
+pub fn parse_pnpm_package_manager(text: str) -> Option<str> {
+    let marker: str = "\"packageManager\""
+    let idx: Option<u64> = try std.text.find(text.clone(), marker)
+    let pos: u64 = match idx {
+        .Some(p) => p + marker.len,
+        .None => return .None,
+    }
+    let rest: str = text[pos..text.len].clone()
+    let pm_prefix: str = "pnpm@"
+    let pm_idx: Option<u64> = try std.text.find(rest.clone(), pm_prefix)
+    let start: u64 = match pm_idx {
+        .Some(p) => p + pm_prefix.len,
+        .None => return .None,
+    }
+    let end: u64 = start
+    while end < rest.len && rest.byte(end) != 34u8 {
+        end = end + 1u64
+    }
+    if end > start {
+        .Some(rest[start..end].clone())
+    } else {
+        .None
+    }
+}
+
+/// True when `s` is exactly 64 lowercase hexadecimal characters.
+pub fn is_sha256_hex(s: str) -> bool {
+    if s.len != 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let b: u8 = s.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Single-quotes a value safely for POSIX shell sourcing in `dev.env`.
+pub fn shell_quote(s: str) -> str {
+    let safe: bool = s.len > 0u64
+    let i: u64 = 0u64
+    while i < s.len && safe {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 47u8 || b == 46u8 || b == 45u8 || b == 95u8 || b == 58u8 || b == 64u8
+        if !ok {
+            safe = false
+        }
+        i = i + 1u64
+    }
+    if safe {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(39u8)
+    let j: u64 = 0u64
+    while j < s.len {
+        let b: u8 = s.byte(j)
+        if b == 39u8 {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+        j = j + 1u64
+    }
+    out.push_byte(39u8)
+    out.into_str_lossy()
+}
+
+/// Renders the contents of `<home>/dev.env` for a dev home.
+pub fn render_dev_env(
+    root: str,
+    home_dir: str,
+    python_bin: str,
+    port: u16,
+    frontend_dir: str,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# Generated by zerodeck-dev (apps/dev)\n")
+    out.push_str("export ZERODECK_DEV_HOME=${shell_quote(home_dir.clone())}\n")
+    out.push_str("export UNPRIVILEGED_PATH=${shell_quote(home_dir.clone())}\n")
+    out.push_str("export PRIVILEGED_PATH=${shell_quote(home_dir.clone())}\n")
+    out.push_str("export DECKY_USER_HOME=${shell_quote(home_dir.clone())}\n")
+    out.push_str("export ZERODECK_PYTHON_HOST=${shell_quote(std.path.join(root.clone(), "hosts/python"))}\n")
+    out.push_str("export PYTHONPATH=${shell_quote(std.path.join(root, "hosts/python"))}\n")
+    out.push_str("export ZERODECK_PYTHON_BIN=${shell_quote(python_bin)}\n")
+    out.push_str("export ZERODECK_CONTROLLER=${shell_quote(std.path.join(home_dir.clone(), "bin/zerodeckctl"))}\n")
+    out.push_str("export ZERODECK_UPDATE_ROOT=${shell_quote(std.path.join(home_dir, "update-root"))}\n")
+    out.push_str("export ZERODECK_READY_URL=${shell_quote("http://127.0.0.1:${port}")}\n")
+    out.push_str("export PYTHONDONTWRITEBYTECODE=1\n")
+    if frontend_dir.len > 0u64 {
+        out.push_str("export ZERODECK_FRONTEND_DIR=${shell_quote(frontend_dir)}\n")
+    }
+    out.into_str_lossy()
+}
+
+/// Renders the contents of `<home>/bin/zd`.
+pub fn render_zd_wrapper() -> str {
+    "#!/usr/bin/env bash\nset -euo pipefail\nSELF_DIR=\"$(cd \"$(dirname \"$${BASH_SOURCE[0]}\")\" && pwd)\"\n# shellcheck source=/dev/null\n. \"$${SELF_DIR}/../dev.env\"\nexec \"$${SELF_DIR}/zerodeck\" \"$@\"\n"
+}
+
+/// Builds the deterministic cache identity header block used by build/frontend manifests.
+pub fn format_cache_identity(
+    workspace: str,
+    blood_version: str,
+    platform: str,
+    mode: str,
+    image: str,
+    blood_pin_fp: str,
+    node_pin_fp: str,
+) -> str {
+    let img_val: str = if mode == "docker" { image } else { "-" }
+    "# zerodeck-cache-identity v1\nworkspace=${workspace}\nblood_version=${blood_version}\nplatform=${platform}\ntoolchain=mode=${mode};image=${img_val};blood_pin=${blood_pin_fp};node_pin=${node_pin_fp}\n# inputs\n"
+}
+
+/// Formats the full manifest text (identity header + sorted relative input paths).
+pub fn format_manifest(identity_block: str, inputs: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(identity_block)
+    for rel in inputs {
+        out.push_str(rel.clone())
+        out.push_byte(10u8)
+    }
+    out.into_str_lossy()
+}
+
+/// Strips a trailing `/` (except for root `/`) and appends `.inputs`.
+pub fn frontend_manifest_path(out_dir: str) -> str {
+    let end: u64 = out_dir.len
+    while end > 1u64 && out_dir.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    "${out_dir[0u64..end]}.inputs"
+}
+
+/// True when `name` is an excluded frontend build output directory.
+pub fn is_frontend_excluded_dir(name: str) -> bool {
+    name == "node_modules" || name == "dist" || name == "dist-e2e"
+        || name == ".astro" || name == ".vite" || name == "coverage"
+        || name == "test-results" || name == "playwright-report"
+}
+
+/// Computes the canonical Blood cache directory and lock file path from env variables.
+pub fn resolve_cache_tuple(
+    explicit_cache: Option<str>,
+    xdg_cache_home: Option<str>,
+    home_dir: Option<str>,
+) -> Option<(str, str, str)> {
+    let root: str = match explicit_cache {
+        .Some(v) => if v.len > 0u64 { v.clone() } else { "" },
+        .None => "",
+    }
+    if root.len == 0u64 {
+        match xdg_cache_home {
+            .Some(v) => {
+                if v.len > 0u64 {
+                    root = std.path.join(v, "blood")
+                }
+            }
+            .None => {}
+        }
+    }
+    if root.len == 0u64 {
+        match home_dir {
+            .Some(v) => {
+                if v.len > 0u64 {
+                    root = std.path.join(v, ".cache/blood")
+                }
+            }
+            .None => {}
+        }
+    }
+    if root.len == 0u64 {
+        return .None
+    }
+    let norm: str = normalize_lexical_path(root)
+    let parent: str = parent_dir(norm.clone())
+    let lock: str = std.path.join(parent.clone(), "zerodeck-dev.lock")
+    .Some((norm, parent, lock))
+}
+
+/// Returns the parent directory of a normalized path (returns `/` for `/`).
+pub fn parent_dir(path_in: str) -> str {
+    let p: str = normalize_lexical_path(path_in)
+    if p == "/" || p == "." {
+        return p
+    }
+    let i: u64 = p.len
+    while i > 0u64 {
+        if p.byte(i - 1u64) == 47u8 {
+            if i == 1u64 {
+                return "/"
+            }
+            return p[0u64..(i - 1u64)].clone()
+        }
+        i = i - 1u64
+    }
+    "."
+}
+
+/// Formats a build plan line (`zerodeckd=cached zerodeck=rebuild ...`).
+pub fn format_build_plan(targets: [BuildTarget]) -> str {
+    let parts: Vec<str> = []
+    for t in targets {
+        let state: str = if t.rebuild { "rebuild" } else { "cached" }
+        parts.push("${t.name}=${state}")
+    }
+    std.text.join(parts, " ")
+}
+
+/// Reads a file as lossy UTF-8 text (returns `None` on I/O error).
+pub fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    match (try std.sys.Fs.read(path)) {
+        .Ok(bytes) => .Some(std.text.from_utf8_lossy(bytes.view_of())),
+        .Err(_) => .None,
+    }
+}
+
+/// Loads pins from `package.json`, `tools/blood/toolchain.env` and `tools/node-toolchain.env`.
+pub fn load_pins(root: str) -> Result<ToolchainPins, (str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let pkg_path: str = std.path.join(root.clone(), "package.json")
+    let pkg_text: str = match read_text_opt(pkg_path) {
+        .Some(t) => t,
+        .None => {
+            return .Err((
+                "cannot read ${root}/package.json",
+                "keep packageManager set to pnpm@<version> in package.json",
+            ))
+        }
+    }
+    let pnpm_version: str = match parse_pnpm_package_manager(pkg_text) {
+        .Some(v) => v,
+        .None => {
+            return .Err((
+                "cannot resolve the pnpm version from ${root}/package.json",
+                "keep packageManager set to pnpm@<version> in package.json",
+            ))
+        }
+    }
+    let tc_path: str = std.path.join(root.clone(), "tools/blood/toolchain.env")
+    let tc_text: str = match read_text_opt(tc_path.clone()) {
+        .Some(t) => t,
+        .None => {
+            return .Err((
+                "missing Blood toolchain pin at ${tc_path}",
+                "restore tools/blood/toolchain.env",
+            ))
+        }
+    }
+    let blood_version: str = match parse_env_value(tc_text.clone(), "BLOOD_VERSION") {
+        .Some(v) => if v.len > 0u64 { v } else { "" },
+        .None => "",
+    }
+    if blood_version.len == 0u64 {
+        return .Err((
+            "BLOOD_VERSION is missing from ${tc_path}",
+            "set BLOOD_VERSION in tools/blood/toolchain.env",
+        ))
+    }
+    let blood_sha_amd64: str = parse_env_value(tc_text.clone(), "BLOOD_SHA256_AMD64") ?? ""
+    let blood_sha_arm64: str = parse_env_value(tc_text, "BLOOD_SHA256_ARM64") ?? ""
+    let blood_image: str = match std.sys.Env.var("ZERODECK_BLOOD_IMAGE") {
+        .Some(v) => if v.len > 0u64 { v } else { "zerodeck-blood-dev:${blood_version}" },
+        .None => "zerodeck-blood-dev:${blood_version}",
+    }
+    let frontend_image: str = match std.sys.Env.var("ZERODECK_FRONTEND_IMAGE") {
+        .Some(v) => if v.len > 0u64 { v } else { "zerodeck-frontend-build:local" },
+        .None => "zerodeck-frontend-build:local",
+    }
+    let node_version: str = ""
+    let node_sha_amd64: str = ""
+    let node_sha_arm64: str = ""
+    let pnpm_sha: str = ""
+    let node_path: str = std.path.join(root, "tools/node-toolchain.env")
+    match read_text_opt(node_path) {
+        .Some(nt) => {
+            node_version = parse_env_value(nt.clone(), "NODE_VERSION") ?? ""
+            node_sha_amd64 = parse_env_value(nt.clone(), "NODE_SHA256_AMD64") ?? ""
+            node_sha_arm64 = parse_env_value(nt.clone(), "NODE_SHA256_ARM64") ?? ""
+            pnpm_sha = parse_env_value(nt, "PNPM_SHA256") ?? ""
+        }
+        .None => {}
+    }
+    .Ok(ToolchainPins {
+        blood_version,
+        blood_sha256_amd64: blood_sha_amd64,
+        blood_sha256_arm64: blood_sha_arm64,
+        blood_image,
+        pnpm_version,
+        pnpm_sha256: pnpm_sha,
+        node_version,
+        node_sha256_amd64: node_sha_amd64,
+        node_sha256_arm64: node_sha_arm64,
+        frontend_image,
+    })
+}
+
+/// Computes the streaming SHA-256 hex digest of a file using `packages/platform/hash`.
+pub fn sha256_file_hex(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let fd: std.os.Fd = match (try std.sys.Fs.open(path.clone(), std.sys.OpenHow.Read)) {
+        .Ok(f) => f,
+        .Err(e) => return .Err("cannot open ${path}: ${e.kind}"),
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let hasher: hash.Sha256 = hash.Sha256.new()
+    let buf = std.bytes.Bytes.new()
+    while true {
+        buf.clear()
+        let n: u64 = match (try std.sys.Fs.read_some(fd, mut buf)) {
+            .Ok(got) => got,
+            .Err(e) => return .Err("cannot read ${path}: ${e.kind}"),
+        }
+        if n == 0u64 {
+            break
+        }
+        hasher = hash.Sha256.update(mut hasher, buf.view_of())
+    }
+    .Ok(hash.Sha256.hex(mut hasher))
+}
+
+/// Returns the SHA-256 hex fingerprint of `path`, or `"missing"` when absent/unreadable.
+pub fn file_fingerprint(path: str) -> str needs { std.sys.Fs } {
+    match sha256_file_hex(path) {
+        .Ok(hex) => hex,
+        .Err(_) => "missing",
+    }
+}

@@ -1,0 +1,227 @@
+/// Remote signed-channel verification and release postcondition checks.
+namespace release
+
+/// Fetches and verifies remote `<channel>.json` and `<channel>-install.json` signatures and
+/// identity, rejecting expired or inconsistent documents; returns `None` when absent.
+priv fn verify_channel_remote(
+    cfg: ApiConfig,
+    channel: str,
+    trusted_root: str,
+) -> Result<Option<ChannelDocument>, str>
+    needs {
+        gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll,
+        std.sys.Clock, std.sys.Fs, trust_crypto.SodiumHost,
+    }
+{
+    let name: str = if channel == "testing" { "testing" } else { channel.clone() }
+    let doc_bytes_opt: Option<Vec<u8>> = get_channel_contents(cfg.clone(), "${name}.json".clone())?
+    let .Some(doc_bytes) = doc_bytes_opt else { return .Ok(.None) }
+    let sig_bytes_opt: Option<Vec<u8>> = get_channel_contents(cfg.clone(), "${name}.json.sig".clone())?
+    let .Some(sig_bytes) = sig_bytes_opt else { return .Err("${name}.json.sig is missing") }
+    let install_bytes_opt: Option<Vec<u8>> = get_channel_contents(cfg.clone(), "${name}-install.json".clone())?
+    let .Some(install_bytes) = install_bytes_opt else { return .Err("${name}-install.json is missing") }
+    let install_sig_opt: Option<Vec<u8>> = get_channel_contents(cfg.clone(), "${name}-install.json.sig".clone())?
+    let .Some(install_sig) = install_sig_opt else { return .Err("${name}-install.json.sig is missing") }
+    let keys: Vec<[u8; 32]> = load_trusted_root(trusted_root)?
+    let sig_text: str = try {
+        std.bytes.to_str(sig_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err("${name}.json.sig is not UTF-8"),
+    }
+    verify_detached_bytes(doc_bytes.view_of(), sig_text, keys.clone())?
+    let install_sig_text: str = try {
+        std.bytes.to_str(install_sig.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err("${name}-install.json.sig is not UTF-8"),
+    }
+    verify_detached_bytes(install_bytes.view_of(), install_sig_text, keys)?
+
+    let doc: std.json.Value = ops_parse_json_bytes(doc_bytes.view_of(), "${name}.json".clone())?
+    let install: std.json.Value = ops_parse_json_bytes(install_bytes.view_of(), "${name}-install.json".clone())?
+    let doc_schema: u64 = match ops_json_u64(doc.clone(), "schema") {
+        .Some(n) => n,
+        .None => return .Err("malformed channel document: invalid schema"),
+    }
+    if doc_schema != 1u64 {
+        return .Err("unsupported channel schema ${doc_schema}")
+    }
+    let doc_channel: str = match ops_json_str(doc.clone(), "channel") {
+        .Some(s) => s,
+        .None => return .Err("malformed channel document: invalid channel"),
+    }
+    if doc_channel != name {
+        return .Err("the ${name} document names a different channel")
+    }
+    let sequence: u64 = match ops_json_u64(doc.clone(), "sequence") {
+        .Some(n) => n,
+        .None => return .Err("malformed channel document: invalid sequence"),
+    }
+    let expires: u64 = match ops_json_u64(doc.clone(), "expires") {
+        .Some(n) => n,
+        .None => return .Err("malformed channel document: invalid expires"),
+    }
+    let version: str = match ops_json_str(doc.clone(), "version") {
+        .Some(s) => s,
+        .None => return .Err("malformed channel document: invalid version"),
+    }
+    let digest: str = match ops_json_str(doc.clone(), "digest") {
+        .Some(s) => s,
+        .None => return .Err("malformed channel document: invalid digest"),
+    }
+    let size: u64 = match ops_json_u64(doc.clone(), "size") {
+        .Some(n) => n,
+        .None => return .Err("malformed channel document: invalid size"),
+    }
+    let build_id: str = match ops_json_str(doc.clone(), "build_id") {
+        .Some(s) => s,
+        .None => return .Err("malformed channel document: invalid build_id"),
+    }
+    let min_updater: str = match ops_json_str(doc.clone(), "min_updater") {
+        .Some(s) => s,
+        .None => return .Err("malformed channel document: invalid min_updater"),
+    }
+    let target: str = match ops_json_str(doc.clone(), "target") {
+        .Some(s) => s,
+        .None => return .Err("malformed channel document: invalid target"),
+    }
+    let install_schema: u64 = match ops_json_u64(install.clone(), "schema") {
+        .Some(n) => n,
+        .None => return .Err("malformed install manifest: invalid schema"),
+    }
+    if install_schema != 1u64 {
+        return .Err("unsupported install manifest schema ${install_schema}")
+    }
+    let install_channel: str = match ops_json_str(install.clone(), "channel") {
+        .Some(s) => s,
+        .None => return .Err("the ${name} install manifest names a different channel"),
+    }
+    if install_channel != name {
+        return .Err("the ${name} install manifest names a different channel")
+    }
+    if ops_json_u64(install.clone(), "sequence") != .Some(sequence) {
+        return .Err("the ${name} document and install manifest sequences differ")
+    }
+    if ops_json_u64(install.clone(), "expires") != .Some(expires) {
+        return .Err("the ${name} document and install manifest expiry differ")
+    }
+    if ops_json_str(install.clone(), "version") != .Some(version.clone())
+        || ops_json_str(install.clone(), "build_id") != .Some(build_id.clone())
+    {
+        return .Err("the ${name} document and install manifest identity differ")
+    }
+    let install_tag: str = match ops_json_str(install.clone(), "tag") {
+        .Some(s) => s,
+        .None => return .Err("the ${name} install manifest has no tag"),
+    }
+    if install_tag != "v${version}" {
+        return .Err("the ${name} install manifest tag does not match its version")
+    }
+    let managed_val: std.json.Value = match install.get_view("managed") {
+        .Some(v) => v.to_owned(),
+        .None => return .Err("the ${name} install manifest has no managed asset"),
+    }
+    if ops_json_str(managed_val.clone(), "digest") != .Some(digest.clone())
+        || ops_json_u64(managed_val.clone(), "size") != .Some(size)
+    {
+        return .Err("the ${name} document and install manifest managed asset differ")
+    }
+    let managed_name: str = match ops_json_str(managed_val, "name") {
+        .Some(s) => s,
+        .None => return .Err("the ${name} install manifest managed asset has no name"),
+    }
+    if target != "${install_tag}/${managed_name}" {
+        return .Err("the ${name} document target does not match the install manifest")
+    }
+    let now_secs: u64 = wall_secs()
+    if expires <= now_secs {
+        return .Err("the ${name} document is expired")
+    }
+    .Ok(.Some(ChannelDocument {
+        schema: doc_schema.to_u32(),
+        channel: name,
+        sequence,
+        expires,
+        version,
+        digest,
+        size,
+        build_id,
+        min_updater,
+        target,
+    }))
+}
+
+priv fn channel_selected_tag(cfg: ApiConfig, channel: str, root: str) -> Result<Option<str>, str>
+    needs {
+        gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll,
+        std.sys.Clock, std.sys.Fs, trust_crypto.SodiumHost,
+    }
+{
+    let name: str = if channel == "testing" { "testing" } else { channel.clone() }
+    let trusted_root: str = ops_root_join(root, "deploy/update/trusted-root.json")
+    match verify_channel_remote(cfg, name.clone(), trusted_root)? {
+        .None => .Ok(.None),
+        .Some(document) => {
+            let slash: u64 = match ops_find_char(document.target.clone(), 47u8) {
+                .Some(p) => p,
+                .None => return .Err("the ${name} channel document has an invalid target"),
+            }
+            let candidate: str = document.target[0u64..slash].clone()
+            let _ = ReleaseTag.parse(candidate.clone())?
+            .Ok(.Some(candidate))
+        }
+    }
+}
+
+/// Verifies remote postconditions: release/publish require a published immutable release
+/// selected by the channel; prepare requires an unpublished draft carrying `candidate.json`.
+priv fn verify_postconditions(
+    cfg: ApiConfig,
+    operation: str,
+    tag: str,
+    release_id: u64,
+    channel: str,
+    root: str,
+) -> Result<GithubRelease, str>
+    needs {
+        gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll,
+        std.sys.Clock, std.sys.Fs, trust_crypto.SodiumHost,
+    }
+{
+    if operation != "release" && operation != "publish" && operation != "prepare" {
+        return .Err("--operation must be release, publish or prepare, got ${operation}")
+    }
+    if channel != "stable" && channel != "beta" && channel != "testing" {
+        return .Err("--channel must be stable, beta or testing, got ${channel}")
+    }
+    let _ = ReleaseTag.parse(tag.clone())?
+    let release_opt: Option<GithubRelease> = get_release(cfg.clone(), release_id)?
+    let release: GithubRelease = match release_opt {
+        .Some(r) => r,
+        .None => match get_release_by_tag(cfg.clone(), tag.clone())? {
+            .Some(r) => r,
+            .None => return .Err("release ${tag} not found"),
+        },
+    }
+    if release.tag_name != tag {
+        return .Err("release ${release_id} has tag ${release.tag_name}, expected ${tag}")
+    }
+    let published: bool = !release.draft
+    if (operation == "release" || operation == "publish") && (!published || !release.immutable) {
+        return .Err("release ${tag} is not published and immutable (draft=${release.draft}, immutable=${release.immutable})")
+    }
+    if operation == "prepare" {
+        if published {
+            return .Err("prepare left ${tag} published")
+        }
+        if release.asset(CANDIDATE.clone()) is .None {
+            return .Err("prepare left ${tag} without candidate.json")
+        }
+    }
+    if operation == "release" || operation == "publish" {
+        let selected: Option<str> = channel_selected_tag(cfg, channel.clone(), root)?
+        if selected != .Some(tag.clone()) {
+            return .Err("the ${channel} channel does not select ${tag}")
+        }
+    }
+    .Ok(release)
+}

@@ -17,7 +17,7 @@ pub struct CandidateManifestOptions {
 }
 
 /// Generates `candidate.json` for an exact dist directory.
-pub fn write_candidate_manifest_file(opts: CandidateManifestOptions) -> Result<Vec<AssetRecord>, str>
+priv fn write_candidate_manifest_file(opts: CandidateManifestOptions) -> Result<Vec<AssetRecord>, str>
     needs { std.sys.Fs }
 {
     let _ = ReleaseTag.parse(opts.tag.clone())?
@@ -43,7 +43,7 @@ pub fn write_candidate_manifest_file(opts: CandidateManifestOptions) -> Result<V
         return .Err("--image-digest must not be empty")
     }
     let records: Vec<AssetRecord> = build_asset_table(opts.dist.clone(), opts.tag.clone())?
-    let manual_name: str = manual_asset_name(opts.tag.clone(), "x86_64".clone())
+    let manual_name: str = manual_asset_name(opts.tag.clone(), "x86_64")
     let units_sha256: str = units_digest_from_archive(path_join(opts.dist.clone(), manual_name))?
     let text: str = format_candidate_json(
         opts.tag.clone(),
@@ -139,7 +139,7 @@ priv fn u64_field(v: std.json.Value, key: str) -> Option<u64> {
             let parsed: Option<u64> = try {
                 .Some(std.num.parse_u64(value.text.clone())?)
             } catch {
-                _ => .None,
+                std.Overflow { .. } | std.Malformed { .. } => .None,
             }
             parsed
         }
@@ -180,7 +180,7 @@ priv fn validate_candidate_manifest(
         ["qualificationProfile", profile.clone()],
     ]
     for pair in checks {
-        let got: str = str_field(manifest.clone(), pair[0].clone()).unwrap_or("".clone())
+        let got: str = str_field(manifest, pair[0]).unwrap_or("")
         if got != pair[1] {
             return .Err("candidate.json ${pair[0]} is ${got}, expected ${pair[1]}")
         }
@@ -192,7 +192,7 @@ priv fn validate_candidate_manifest(
 }
 
 /// Verifies a draft or published candidate against the API and reports what the pipeline needs.
-pub fn verify_candidate_api(cfg: ApiConfig, opts: CandidateVerifyOptions) -> Result<CandidateOutcome, str>
+priv fn verify_candidate_api(cfg: ApiConfig, opts: CandidateVerifyOptions) -> Result<CandidateOutcome, str>
     needs { gateway_fetch.HostResolver, gateway_fetch.FetchTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
 {
     if opts.channel != "stable" && opts.channel != "beta" {
@@ -203,7 +203,7 @@ pub fn verify_candidate_api(cfg: ApiConfig, opts: CandidateVerifyOptions) -> Res
     }
     let parsed = ReleaseTag.parse(opts.tag.clone())?
     let version: str = parsed.version.raw.clone()
-    let expected_profile: str = if opts.channel == "stable" { "full".clone() } else { "pr".clone() }
+    let expected_profile: str = if opts.channel == "stable" { "full" } else { "pr" }
     if !is_valid_source_sha(opts.source_sha.clone()) {
         return .Err("--source-sha must be a 40-character lowercase commit")
     }
@@ -252,15 +252,15 @@ pub fn verify_candidate_api(cfg: ApiConfig, opts: CandidateVerifyOptions) -> Res
             expected_profile.clone(),
             release.id,
         )?
-        let manual_name: str = manual_asset_name(opts.tag.clone(), "x86_64".clone())
-        let managed_name: str = managed_asset_name(opts.tag.clone(), "x86_64".clone())
+        let manual_name: str = manual_asset_name(opts.tag.clone(), "x86_64")
+        let managed_name: str = managed_asset_name(opts.tag.clone(), "x86_64")
         return .Ok(CandidateOutcome {
             tag: opts.tag.clone(),
-            state: "published".clone(),
+            state: "published",
             needs_build: 0u64,
             needs_qualify: 0u64,
             version,
-            image_digest: str_field(manifest.clone(), "imageDigest".clone()).unwrap_or("".clone()),
+            image_digest: str_field(manifest.clone(), "imageDigest").unwrap_or(""),
             manual_sha256: asset_table_digest(manifest.clone(), manual_name),
             managed_sha256: asset_table_digest(manifest, managed_name),
             profile: expected_profile,
@@ -279,13 +279,13 @@ pub fn verify_candidate_api(cfg: ApiConfig, opts: CandidateVerifyOptions) -> Res
             }
             return .Ok(CandidateOutcome {
                 tag: opts.tag.clone(),
-                state: "draft".clone(),
+                state: "draft",
                 needs_build: 1u64,
                 needs_qualify: 1u64,
                 version,
-                image_digest: "".clone(),
-                manual_sha256: "".clone(),
-                managed_sha256: "".clone(),
+                image_digest: "",
+                manual_sha256: "",
+                managed_sha256: "",
                 profile: expected_profile,
             })
         }
@@ -302,11 +302,11 @@ pub fn verify_candidate_api(cfg: ApiConfig, opts: CandidateVerifyOptions) -> Res
                 expected_profile.clone(),
                 opts.release_id.unwrap_or(release.id),
             )?
-            let manual_name: str = manual_asset_name(opts.tag.clone(), "x86_64".clone())
-            let managed_name: str = managed_asset_name(opts.tag.clone(), "x86_64".clone())
-            let checksum_names: Vec<str> = checksum_assets(opts.tag.clone(), "x86_64".clone())
+            let manual_name: str = manual_asset_name(opts.tag.clone(), "x86_64")
+            let managed_name: str = managed_asset_name(opts.tag.clone(), "x86_64")
+            let checksum_names: Vec<str> = checksum_assets(opts.tag.clone(), "x86_64")
             for name in checksum_names {
-                let declared: str = asset_table_digest(manifest.clone(), name.clone())
+                let declared: str = asset_table_digest(manifest, name)
                 if declared.len == 0u64 || release.asset(name).is_none() {
                     return .Err("candidate.json or draft is missing ${name}")
                 }
@@ -322,11 +322,11 @@ pub fn verify_candidate_api(cfg: ApiConfig, opts: CandidateVerifyOptions) -> Res
             }
             .Ok(CandidateOutcome {
                 tag: opts.tag.clone(),
-                state: "draft".clone(),
+                state: "draft",
                 needs_build: 0u64,
                 needs_qualify: 1u64,
                 version,
-                image_digest: str_field(manifest.clone(), "imageDigest".clone()).unwrap_or("".clone()),
+                image_digest: str_field(manifest.clone(), "imageDigest").unwrap_or(""),
                 manual_sha256: asset_table_digest(manifest.clone(), manual_name),
                 managed_sha256: expected,
                 profile: expected_profile,

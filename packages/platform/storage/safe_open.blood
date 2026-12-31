@@ -7,10 +7,13 @@ namespace storage
 
 /// Observed POSIX owner (`st_uid`, `st_gid`) from `lstat`.
 @derive(Copy, Eq)
-pub struct FileOwner {
+priv struct FileOwner {
     pub uid: u32
     pub gid: u32
 }
+
+/// Largest POSIX path passed to a native open/lstat call, matching `PATH_MAX`.
+priv const MAX_PATH_BYTES: u64 = 4096u64
 
 /// Blood-facing service used by `SafePath.open`; production callers only need this service,
 /// never the raw FFI symbol.
@@ -29,30 +32,171 @@ pub service SafeFs {
 /// naming the package-private extern service.
 pub bundle SafeFsHost = { SafeFs.Live, SafeFsSys }
 
+/// Direct libc descriptor opens and `lstat`, plus the two `safe_open.c` shims that remain:
+/// `statvfs` and `umask` have no `std` binding. Calling `std.os.openat`/`std.os.lstat` from a
+/// reusable layer would require `std.os.Libc`, a platform-bridge service whose provider cost
+/// forces `.Ffi` onto every application root; these direct bindings keep the package-owned
+/// `allow_ffi` dependency edge and the same retry/flag semantics.
 @target(os = "linux")
 priv extern service SafeFsSys {
-    /// Returns the new descriptor (`>= 0`) or `-errno` on failure.
-    fn open_root(path: [u8]) -> i32 = "zc_storage_open_root";
-    fn open_component(dirfd: i32, name: [u8], is_last: i32) -> i32 = "zc_storage_open_component";
-    fn lstat_owner(path: [u8], mut uid_out: u32, mut gid_out: u32) -> i32 = "zc_storage_lstat_owner";
+    fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
+    fn openat(dirfd: i32, name: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat";
+    fn lstat(path: std.ffi.CStr, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "lstat";
     fn statvfs_free_bytes(path: [u8], mut free_bytes_out: u64) -> i32 = "zc_storage_statvfs";
     fn set_umask(mask: u32) -> u32 = "zc_storage_umask";
 }
 
+/// Matches the C shim's rejection of empty, overlong and NUL-bearing paths with `-EINVAL`, and
+/// the libc wrappers' negative-errno convention.
+priv fn invalid_path(path: str) -> bool {
+    if path.len == 0u64 || path.len >= MAX_PATH_BYTES {
+        return true
+    }
+    for i in 0u64..path.len {
+        if path.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Retrying `open(2)` wrapper with explicit `O_NOFOLLOW | O_CLOEXEC` flags and mode `0`.
+priv fn open_root_native(path: str) -> i32 needs { SafeFsSys } {
+    provide { std.mem.Arena } {
+    let cpath: Option<std.ffi.CStr> = try {
+        .Some(std.ffi.CStr.from_str(path.clone())?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(cpath) = cpath else { return 0i32 - std.os.EINVAL }
+    let flags: i32 = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC
+        | std.os.o_directory()
+    let done: bool = false
+    let result: i32 = 0i32
+    while !done {
+        let attempt: Result<i32, std.os.Errno> = try {
+            .Ok(SafeFsSys.open(cpath, flags, 0u32)?)
+        } catch {
+            err => .Err(err),
+        }
+        match attempt {
+            .Ok(fd) => {
+                result = fd
+                done = true
+            }
+            .Err(err) => match err {
+                std.os.Errno { code } => {
+                    if code == std.os.EINTR {
+                        continue
+                    }
+                    result = if code > 0i32 { 0i32 - code } else { 0i32 - std.os.EIO }
+                    done = true
+                }
+            },
+        }
+    }
+    result
+    }
+}
+
+/// Retrying `openat(2)` wrapper: `O_DIRECTORY` for intermediate components and `O_NONBLOCK`
+/// for the leaf, always with `O_NOFOLLOW | O_CLOEXEC`.
+priv fn open_component_native(dirfd: i32, name: str, is_last: bool) -> i32 needs { SafeFsSys } {
+    provide { std.mem.Arena } {
+    let cname: Option<std.ffi.CStr> = try {
+        .Some(std.ffi.CStr.from_str(name.clone())?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(cname) = cname else { return 0i32 - std.os.EINVAL }
+    let base: i32 = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let flags: i32 = if is_last { base | std.os.O_NONBLOCK } else { base | std.os.o_directory() }
+    let done: bool = false
+    let result: i32 = 0i32
+    while !done {
+        let attempt: Result<i32, std.os.Errno> = try {
+            .Ok(SafeFsSys.openat(dirfd, cname, flags, 0u32)?)
+        } catch {
+            err => .Err(err),
+        }
+        match attempt {
+            .Ok(fd) => {
+                result = fd
+                done = true
+            }
+            .Err(err) => match err {
+                std.os.Errno { code } => {
+                    if code == std.os.EINTR {
+                        continue
+                    }
+                    result = if code > 0i32 { 0i32 - code } else { 0i32 - std.os.EIO }
+                    done = true
+                }
+            },
+        }
+    }
+    result
+    }
+}
+
 layer SafeFs.Live: SafeFs needs { SafeFsSys } {
     fn open_root(path: str) -> i32 {
-        let bytes: [u8] = path;
-        SafeFsSys.open_root(bytes)
+        if invalid_path(path.clone()) {
+            return 0i32 - std.os.EINVAL
+        }
+        if path.byte(0u64) != 47u8 {
+            return 0i32 - std.os.EINVAL
+        }
+        open_root_native(path.clone())
     }
 
     fn open_component(dirfd: i32, name: str, is_last: bool) -> i32 {
-        let bytes: [u8] = name;
-        SafeFsSys.open_component(dirfd, bytes, if is_last { 1i32 } else { 0i32 })
+        if invalid_path(name.clone()) {
+            return 0i32 - std.os.EINVAL
+        }
+        if name == "." || name == ".." {
+            return 0i32 - std.os.EINVAL
+        }
+        for i in 0u64..name.len {
+            if name.byte(i) == 47u8 {
+                return 0i32 - std.os.EINVAL
+            }
+        }
+        open_component_native(dirfd, name.clone(), is_last)
     }
 
     fn lstat_owner(path: str, mut uid_out: u32, mut gid_out: u32) -> i32 {
-        let bytes: [u8] = path;
-        SafeFsSys.lstat_owner(bytes, mut uid_out, mut gid_out)
+        if invalid_path(path.clone()) {
+            return 0i32 - std.os.EINVAL
+        }
+        provide { std.mem.Arena } {
+            let cpath: Option<std.ffi.CStr> = try {
+                .Some(std.ffi.CStr.from_str(path.clone())?)
+            } catch {
+                _ => .None,
+            }
+            let .Some(cpath) = cpath else { return 0i32 - std.os.EINVAL }
+            let mut_cst: std.sys.CStat = std.sys.zero_stat()
+            let attempt: Result<i32, std.os.Errno> = try {
+                .Ok(SafeFsSys.lstat(cpath, mut mut_cst)?)
+            } catch {
+                err => .Err(err),
+            }
+            match attempt {
+                .Ok(_) => {
+                    uid_out = std.sys.stat_uid(mut_cst)
+                    gid_out = std.sys.stat_gid(mut_cst)
+                    0i32
+                }
+                .Err(err) => match err {
+                    std.os.Errno { code } => if code > 0i32 {
+                        0i32 - code
+                    } else {
+                        0i32 - std.os.EIO
+                    },
+                },
+            }
+        }
     }
 
     fn statvfs_free_bytes(path: str, mut free_bytes_out: u64) -> i32 {
@@ -111,16 +255,8 @@ pub fn resolve_host_user(
     if euid != 0u32 {
         return storage_pure.resolve_host_user_from(user_home, identity, "", "", env_user, .None)
     }
-    let passwd: str = try {
-        std.sys.Fs.read_text("/etc/passwd")?.clone()
-    } catch {
-        _ => "",
-    }
-    let group: str = try {
-        std.sys.Fs.read_text("/etc/group")?.clone()
-    } catch {
-        _ => "",
-    }
+    let passwd: str = (std.sys.Fs.read_text("/etc/passwd") ?? "")
+    let group: str = (std.sys.Fs.read_text("/etc/group") ?? "")
     let home_owner_uid: Option<u32> = match lstat_owner(user_home) {
         .Ok(.Some(owner)) => .Some(owner.uid),
         _ => .None,

@@ -7,30 +7,30 @@
 namespace plugins
 
 /// POSIX permission mask (`0o777`).
-pub const MODE_MASK: u32 = 511u32          // 0o777
+priv const MODE_MASK: u32 = 511u32          // 0o777
 /// Execute bits for any user class (`0o111`).
-pub const MODE_EXEC_ANY: u32 = 73u32       // 0o111
+priv const MODE_EXEC_ANY: u32 = 73u32       // 0o111
 /// Group-write bit (`0o020`).
-pub const MODE_GROUP_WRITE: u32 = 16u32    // 0o020
+priv const MODE_GROUP_WRITE: u32 = 16u32    // 0o020
 /// Other-write bit (`0o002`).
-pub const MODE_OTHER_WRITE: u32 = 2u32     // 0o002
+priv const MODE_OTHER_WRITE: u32 = 2u32     // 0o002
 /// Private per-plugin directory mode (`0o700`).
-pub const MODE_DIR_PRIVATE: u32 = 448u32   // 0o700
+priv const MODE_DIR_PRIVATE: u32 = 448u32   // 0o700
 /// Root-owned IPC directory mode (`0o711`): traverse/execute for plugins without listing.
-pub const MODE_DIR_ROOT_IPC: u32 = 457u32  // 0o711
+priv const MODE_DIR_ROOT_IPC: u32 = 457u32  // 0o711
 /// Standard plugin directory mode (`0o755`).
-pub const MODE_DIR_PLUGIN: u32 = 493u32    // 0o755
+priv const MODE_DIR_PLUGIN: u32 = 493u32    // 0o755
 /// Private plugin socket mode (`0o600`).
-pub const MODE_SOCKET_PRIVATE: u32 = 384u32 // 0o600
+priv const MODE_SOCKET_PRIVATE: u32 = 384u32 // 0o600
 
 /// Maximum usable bytes in a Linux `sockaddr_un.sun_path`, excluding the trailing NUL (ADR 0007).
-pub const MAX_UNIX_SOCKET_PATH_BYTES: u64 = 107u64
+priv const MAX_UNIX_SOCKET_PATH_BYTES: u64 = 107u64
 /// Environment variable carrying the per-plugin IPC socket path.
-pub const ENV_PLUGIN_SOCKET: str = "DECKY_PLUGIN_SOCKET"
+priv const ENV_PLUGIN_SOCKET: str = "DECKY_PLUGIN_SOCKET"
 
 /// Execution privilege target derived from `plugin.json` `flags`.
 @derive(Copy, Eq)
-pub enum PrivilegeTarget {
+priv enum PrivilegeTarget {
     HostUser,
     Root,
 }
@@ -87,7 +87,7 @@ pub enum PolicyViolation {
 }
 
 /// Derives `PrivilegeTarget` from manifest `flags`.
-pub fn privilege_target_for_flags(flags: Vec<str>) -> PrivilegeTarget {
+priv fn privilege_target_for_flags(flags: Vec<str>) -> PrivilegeTarget {
     for flag in flags {
         if flag == "root" {
             return .Root
@@ -97,7 +97,7 @@ pub fn privilege_target_for_flags(flags: Vec<str>) -> PrivilegeTarget {
 }
 
 /// Returns `PrivilegeTarget` from a boolean `requires_root` flag.
-pub fn privilege_target(requires_root: bool) -> PrivilegeTarget {
+priv fn privilege_target(requires_root: bool) -> PrivilegeTarget {
     if requires_root {
         .Root
     } else {
@@ -201,7 +201,7 @@ pub fn validate_root_launch(
 
 /// Checks that an entry in a root-only tree or ancestor chain is root-owned, not a symlink,
 /// and not writable by group or others.
-pub fn validate_root_only_fact(fact: FileFact) -> Result<(), PolicyViolation> {
+priv fn validate_root_only_fact(fact: FileFact) -> Result<(), PolicyViolation> {
     if fact.is_symlink || fact.kind == .Symlink {
         return .Err(.OwnershipIsSymlink)
     }
@@ -234,7 +234,7 @@ pub fn validate_socket_path(socket_path: str) -> Result<(), PolicyViolation> {
 ///
 /// - Root daemon running a `HostUser` native backend: root-owned (`uid == 0`), mode `0711`.
 /// - Unprivileged daemon: owned by `daemon_euid`, mode `0700`.
-pub fn validate_socket_dir_fact(
+priv fn validate_socket_dir_fact(
     daemon_euid: u32,
     target: PrivilegeTarget,
     fact: FileFact,
@@ -270,7 +270,7 @@ pub fn validate_socket_dir_fact(
 ///
 /// Must be a Unix socket (not a symlink) with mode `0600`, owned by `host_uid` when dropped from
 /// a root daemon or by `daemon_euid` when unprivileged.
-pub fn validate_socket_file_fact(
+priv fn validate_socket_file_fact(
     daemon_euid: u32,
     host_uid: u32,
     target: PrivilegeTarget,

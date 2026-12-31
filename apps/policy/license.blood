@@ -17,12 +17,12 @@ pub fn LicenseReport.is_ok(r: LicenseReport) -> bool {
 }
 
 /// Success line for human-readable output reporting `count` verified dependencies.
-pub fn format_license_human_ok(count: u64) -> str {
+priv fn format_license_human_ok(count: u64) -> str {
     "check-license: ok (${count} locked dependencies, licenses and origins verified)"
 }
 
 /// Formats violation lines with the `check-license` prefix and a trailing problem count.
-pub fn format_license_human_errors(errors: [str]) -> Vec<str> {
+priv fn format_license_human_errors(errors: [str]) -> Vec<str> {
     let lines: Vec<str> = []
     for err in errors {
         lines.push("check-license: ${err}")
@@ -32,7 +32,7 @@ pub fn format_license_human_errors(errors: [str]) -> Vec<str> {
 }
 
 /// Serializes `report` as the machine-readable `ok`/`checked`/`errors` JSON object.
-pub fn format_license_json(report: LicenseReport) -> str {
+priv fn format_license_json(report: LicenseReport) -> str {
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
     w.key("ok")
@@ -123,11 +123,11 @@ priv fn check_duplicate_keys(keys: [str], context: str, mut errors: Vec<str>) {
 
 priv fn json_field_display(v: std.json.Value) -> str {
     match v {
-        std.json.Value.Null => "None".clone(),
-        std.json.Value.Bool { value } => if value { "true".clone() } else { "false".clone() },
+        std.json.Value.Null => "None",
+        std.json.Value.Bool { value } => if value { "true" } else { "false" },
         std.json.Value.Number { value } => value.text.clone(),
         std.json.Value.Str { value } => value.clone(),
-        _ => "<non-string>".clone(),
+        _ => "<non-string>",
     }
 }
 
@@ -315,7 +315,7 @@ priv fn validate_metadata(
 }
 
 /// Pure policy check operating on loaded `package.lock` and optional `package-licenses.json` texts.
-pub fn check_license_texts(lock_text: str, metadata_text: Option<str>) -> LicenseReport {
+priv fn check_license_texts(lock_text: str, metadata_text: Option<str>) -> LicenseReport {
     let errors: Vec<str> = []
     let locked: Vec<LockedDep> = parse_and_validate_lock(lock_text, mut errors)
     match metadata_text {
@@ -333,7 +333,7 @@ pub fn check_license_texts(lock_text: str, metadata_text: Option<str>) -> Licens
 }
 
 /// Resolves default/explicit paths relative to `opts.root` and verifies the license policy on disk.
-pub fn check_license_opts(opts: LicenseOpts) -> LicenseReport needs { std.sys.Fs } {
+priv fn check_license_opts(opts: LicenseOpts) -> LicenseReport needs { std.sys.Fs } {
     let lock_path: str = match opts.lock_path {
         .Some(p) => join_path(opts.root.clone(), p),
         .None => join_path(opts.root.clone(), "package.lock"),
@@ -346,7 +346,7 @@ pub fn check_license_opts(opts: LicenseOpts) -> LicenseReport needs { std.sys.Fs
 }
 
 /// Verifies the license policy for explicit `lock_path` and `meta_path`.
-pub fn check_license_files(lock_path: str, meta_path: str) -> LicenseReport needs { std.sys.Fs } {
+priv fn check_license_files(lock_path: str, meta_path: str) -> LicenseReport needs { std.sys.Fs } {
     let lock_exists: bool = match is_regular_file(lock_path.clone()) {
         .Ok(v) => v,
         .Err(err) => {

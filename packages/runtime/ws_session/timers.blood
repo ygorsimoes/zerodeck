@@ -1,4 +1,4 @@
-/// Keepalive and awaiting-call timer deadlines and polling.
+/// Keepalive and awaiting-call timer deadlines and O(1)-gated polling.
 namespace ws_session
 
 /// Returns the earliest upcoming timer deadline (ping send, pong timeout, or awaiting-call
@@ -7,68 +7,115 @@ pub fn Session.next_deadline_ns(s: Session) -> Option<u64> {
     if s.state == .Closed {
         return .None
     }
-    let earliest: Option<u64> = .None
-    for entry in s.awaiting.view_of() {
-        earliest = match earliest {
-            .None => .Some(entry.deadline_ns),
-            .Some(cur) => .Some(if entry.deadline_ns < cur { entry.deadline_ns } else { cur }),
-        }
-    }
-    for entry in s.join_waiters.view_of() {
-        earliest = match earliest {
-            .None => .Some(entry.deadline_ns),
-            .Some(cur) => .Some(if entry.deadline_ns < cur { entry.deadline_ns } else { cur }),
-        }
-    }
+    let earliest = min_opt_deadline(s.awaiting_earliest_dl, s.join_earliest_dl)
     if s.state == .Open && s.clock_started {
         let keepalive = if s.awaiting_pong { s.pong_deadline_ns } else { s.next_ping_at_ns }
-        earliest = match earliest {
-            .None => .Some(keepalive),
-            .Some(cur) => .Some(if keepalive < cur { keepalive } else { cur }),
-        }
+        earliest = min_deadline(earliest, keepalive)
     }
     earliest
 }
 
-/// Evaluates timer deadlines at `now_ns`. Idempotent when called repeatedly at the same instant.
+/// Evaluates timer deadlines at `now_ns`. Idempotent when called repeatedly at the same instant,
+/// and returns immediately in O(1) when `now_ns` is earlier than `next_deadline_ns()`.
 pub fn Session.poll(mut s: Session, now_ns: u64) -> Vec<Action> {
     s.ensure_clock(now_ns)
     let actions = Vec.new<Action>()
     if s.state == .Closed {
         return move actions
     }
+    if s.next_deadline_ns() is .Some(dl) {
+        if now_ns < dl {
+            return move actions
+        }
+    } else {
+        return move actions
+    }
 
-    // Expire awaiting calls and join waiters that passed their deadline without disturbing
-    // other entries. Join waiters are also released when their parent awaiting call expires.
+    // Expire awaiting calls that passed their deadline without disturbing other entries.
+    // Join waiters on an expired awaiting call are released immediately in O(waiters for id).
     let expired = Vec.new<u64>()
-    if !s.awaiting.is_empty() {
-        let kept = Vec.with_capacity<CallEntry>(s.awaiting.len())
-        for entry in move std.mem.take(mut s.awaiting) {
-            if now_ns >= entry.deadline_ns {
-                s.awaiting_bytes = s.awaiting_bytes - entry.args_bytes
-                expired.push(entry.id)
-            } else {
-                kept.push(move entry)
-            }
-        }
-        s.awaiting = move kept
-    }
-    if !s.join_waiters.is_empty() {
-        let kept_join = Vec.with_capacity<CallEntry>(s.join_waiters.len())
-        for entry in move std.mem.take(mut s.join_waiters) {
-            let drop = has_expired_id(expired.view_of(), entry.id)
-                || now_ns >= entry.deadline_ns
-            if drop {
-                s.joining_bytes = s.joining_bytes - entry.args_bytes
-                if !has_expired_id(expired.view_of(), entry.id) {
-                    expired.push(entry.id)
+    let expired_set = std.Set.new<u64>()
+    if s.awaiting_earliest_dl is .Some(adl) && now_ns >= adl {
+        if s.awaiting_monotone {
+            while s.awaiting_head != WAIT_SLOT_NONE {
+                let head_idx = s.awaiting_head
+                if now_ns < s.awaiting_slots[head_idx].deadline_ns {
+                    break
                 }
+                let entry = s.awaiting_unlink(head_idx, false)
+                expired.push(entry.id)
+                let _ = expired_set.insert(entry.id)
+                let _ = s.release_join_waiters(entry.id)
+            }
+            if s.awaiting_head != WAIT_SLOT_NONE {
+                s.awaiting_earliest_dl = .Some(s.awaiting_slots[s.awaiting_head].deadline_ns)
             } else {
-                kept_join.push(move entry)
+                s.awaiting_earliest_dl = .None
+                s.awaiting_monotone = true
+            }
+        } else {
+            let next_min: Option<u64> = .None
+            let cur = s.awaiting_head
+            while cur != WAIT_SLOT_NONE {
+                let slot = s.awaiting_slots[cur]
+                let next_idx = slot.next
+                if now_ns >= slot.deadline_ns {
+                    let entry = s.awaiting_unlink(cur, false)
+                    expired.push(entry.id)
+                    let _ = expired_set.insert(entry.id)
+                    let _ = s.release_join_waiters(entry.id)
+                } else {
+                    next_min = min_deadline(next_min, slot.deadline_ns)
+                }
+                cur = next_idx
+            }
+            s.awaiting_earliest_dl = next_min
+            if s.awaiting_len == 0u64 {
+                s.awaiting_monotone = true
             }
         }
-        s.join_waiters = move kept_join
     }
+
+    // Expire any remaining join waiters whose own deadline passed (e.g. on executing calls).
+    if s.join_earliest_dl is .Some(jdl) && now_ns >= jdl {
+        let empty_keys = Vec.new<u64>()
+        let next_join_min: Option<u64> = .None
+        let removed_total: u64 = 0u64
+        let removed_bytes: u64 = 0u64
+        s.join_by_id.for_each_mut(|id: u64, mut waiters: Vec<JoinEntry>| {
+            let parent_expired = expired_set.contains(id)
+            let write_idx: u64 = 0u64
+            let n = waiters.len()
+            for i in 0u64..n {
+                let w = waiters[i]
+                if parent_expired || now_ns >= w.deadline_ns {
+                    removed_bytes = removed_bytes + w.args_bytes
+                    removed_total = removed_total + 1u64
+                    if !expired_set.contains(id) {
+                        expired.push(id)
+                        let _ = expired_set.insert(id)
+                    }
+                } else {
+                    if write_idx != i {
+                        waiters[write_idx] = w
+                    }
+                    write_idx = write_idx + 1u64
+                    next_join_min = min_deadline(next_join_min, w.deadline_ns)
+                }
+            }
+            waiters.truncate(write_idx)
+            if write_idx == 0u64 {
+                empty_keys.push(id)
+            }
+        })
+        for id in empty_keys {
+            let _ = s.join_by_id.remove(id)
+        }
+        s.joining_bytes = s.joining_bytes - removed_bytes
+        s.join_len = s.join_len - removed_total
+        s.join_earliest_dl = next_join_min
+    }
+
     if !expired.is_empty() {
         actions.push(.ExpireAwaiting { ids: move expired })
     }
@@ -92,8 +139,8 @@ pub fn Session.poll(mut s: Session, now_ns: u64) -> Vec<Action> {
     // Send at most one ping at a time when the interval elapses.
     if !s.awaiting_pong && now_ns >= s.next_ping_at_ns {
         s.awaiting_pong = true
-        s.pong_deadline_ns = sat_add(now_ns, s.config.pong_timeout_ns)
-        s.next_ping_at_ns = sat_add(now_ns, s.config.ping_interval_ns)
+        s.pong_deadline_ns = primitives.sat_add(now_ns, s.config.pong_timeout_ns)
+        s.next_ping_at_ns = primitives.sat_add(now_ns, s.config.ping_interval_ns)
         actions.push(.SendPing {
             frame: write_frame_raw(.Ping, true, false, [0u8, 0u8, 0u8, 0u8], b""),
         })

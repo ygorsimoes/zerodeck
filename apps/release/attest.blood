@@ -59,7 +59,7 @@ pub fn ReleaseDescriptor.to_json(d: ReleaseDescriptor) -> str {
 }
 
 /// Parses descriptor JSON, rejecting malformed input; semantic validation happens separately.
-pub fn parse_release_descriptor(text: str) -> Result<ReleaseDescriptor, str> {
+priv fn parse_release_descriptor(text: str) -> Result<ReleaseDescriptor, str> {
     let d: ReleaseDescriptor = try {
         std.json.decode<ReleaseDescriptor>(text)?
     } catch {
@@ -69,7 +69,7 @@ pub fn parse_release_descriptor(text: str) -> Result<ReleaseDescriptor, str> {
 }
 
 /// Checks a 40-character lowercase hexadecimal commit SHA that is not all zeroes.
-pub fn is_valid_source_sha(sha: str) -> bool {
+priv fn is_valid_source_sha(sha: str) -> bool {
     if sha.len != 40u64 {
         return false
     }
@@ -106,7 +106,7 @@ priv fn descriptor_asset(dist: str, name: str) -> Result<NamedAsset, str> needs 
 }
 
 /// Builds the unsigned descriptor from exact bytes in `dist`.
-pub fn build_release_descriptor(
+priv fn build_release_descriptor(
     dist: str,
     tag: str,
     version: str,
@@ -131,9 +131,9 @@ pub fn build_release_descriptor(
     if sequence == 0u64 {
         return .Err("--sequence must be a positive integer")
     }
-    let manual_name: str = manual_asset_name(tag.clone(), "x86_64".clone())
-    let managed_name: str = managed_asset_name(tag.clone(), "x86_64".clone())
-    let helper_name: str = installer_asset_name("x86_64".clone())
+    let manual_name: str = manual_asset_name(tag.clone(), "x86_64")
+    let managed_name: str = managed_asset_name(tag.clone(), "x86_64")
+    let helper_name: str = installer_asset_name("x86_64")
     .Ok(ReleaseDescriptor {
         schema: 1u32,
         tag: tag.clone(),
@@ -154,7 +154,7 @@ pub fn build_release_descriptor(
 ///
 /// Writes `descriptor` (default `<dist>/install-release.json`) and `<descriptor>.sig`, each
 /// durably and atomically. Returns both paths.
-pub fn attest_release(opts: AttestOptions) -> Result<AttestOutcome, str> needs { std.sys.Fs, trust_crypto.SodiumHost } {
+priv fn attest_release(opts: AttestOptions) -> Result<AttestOutcome, str> needs { std.sys.Fs, trust_crypto.SodiumHost } {
     let descriptor: ReleaseDescriptor = build_release_descriptor(
         opts.dist.clone(),
         opts.tag.clone(),
@@ -171,7 +171,7 @@ pub fn attest_release(opts: AttestOptions) -> Result<AttestOutcome, str> needs {
     std.mem.volatile_zero(mut seed)
     let output_path: str = match opts.output {
         .Some(p) => p.clone(),
-        .None => path_join(opts.dist.clone(), "install-release.json".clone()),
+        .None => path_join(opts.dist.clone(), "install-release.json"),
     }
     let parent: str = parent_dir(output_path.clone())
     if parent != "." && parent != "/" {
@@ -216,7 +216,7 @@ priv fn host_from_descriptor(d: ReleaseDescriptor) -> host.ExactInstallDescripto
 
 /// Validates an already signature-checked descriptor with the same structural rules as the
 /// controller/installer (`host.validate_exact_descriptor`).
-pub fn validate_descriptor(
+priv fn validate_descriptor(
     descriptor: ReleaseDescriptor,
     document_len: u64,
     expected_tag: Option<str>,
@@ -236,7 +236,7 @@ pub fn validate_descriptor(
 
 /// Consumer verification: reads exact bytes, verifies the detached signature against pinned keys
 /// BEFORE parsing, then validates identity, expiry, sequence floor and every asset record.
-pub fn verify_release_descriptor(
+priv fn verify_release_descriptor(
     descriptor_path: str,
     signature_path: str,
     trusted_root: str,
@@ -273,7 +273,7 @@ pub fn verify_release_descriptor(
 
 /// Like `verify_release_descriptor` but with an explicit key list (used by tests and offline
 /// callers that already loaded a trusted root).
-pub fn verify_release_descriptor_with_keys(
+priv fn verify_release_descriptor_with_keys(
     descriptor_path: str,
     signature_path: str,
     keys: Vec<[u8; 32]>,

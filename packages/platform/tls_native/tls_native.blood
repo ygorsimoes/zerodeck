@@ -292,7 +292,7 @@ priv fn decode_err(code: i32, buf: [u8], len: u64, phase: str) -> TlsError {
     let detail = if clamped > 0u64 {
         std.text.from_utf8_lossy(buf[0u64..clamped])
     } else {
-        "unknown TLS error".clone()
+        "unknown TLS error"
     }
     if code == ZC_TLS_ERR_INVALID {
         .Invalid { detail }
@@ -472,7 +472,7 @@ pub fn TlsStream.connect_fd(
 
 /// Configures a verified TLS stream over an already-connected descriptor without performing the
 /// handshake; drive it with `TlsStream.handshake_step`.
-pub fn TlsStream.connect_fd_start(
+priv fn TlsStream.connect_fd_start(
     move fd: std.os.Fd,
     server_name: str,
     verify_host: str,
@@ -525,7 +525,7 @@ pub fn TlsStream.connect_fd_start(
 }
 
 /// Advances one non-blocking TLS handshake increment.
-pub fn TlsStream.handshake_step(s: TlsStream) -> TlsHandshakeStep needs { TlsSys } fails { TlsError } {
+priv fn TlsStream.handshake_step(s: TlsStream) -> TlsHandshakeStep needs { TlsSys } fails { TlsError } {
     let err_buf = zeroed_vec(ERR_BUF_LEN)
     let err_len: u64 = 0u64
     let rc = TlsSys.handshake_step(s.handle, mut err_buf, mut err_len)
@@ -542,7 +542,7 @@ pub fn TlsStream.handshake_step(s: TlsStream) -> TlsHandshakeStep needs { TlsSys
 }
 
 /// Reads one non-blocking decrypted chunk.
-pub fn TlsStream.read_step(s: TlsStream, max_bytes: u64) -> TlsReadStep needs { TlsSys } fails { TlsError } {
+priv fn TlsStream.read_step(s: TlsStream, max_bytes: u64) -> TlsReadStep needs { TlsSys } fails { TlsError } {
     if max_bytes == 0u64 {
         return .Data { bytes: Vec.new<u8>() }
     }
@@ -571,7 +571,7 @@ pub fn TlsStream.read_step(s: TlsStream, max_bytes: u64) -> TlsReadStep needs { 
 }
 
 /// Writes one non-blocking encrypted chunk.
-pub fn TlsStream.write_step(s: TlsStream, data: [u8]) -> TlsWriteStep needs { TlsSys } fails { TlsError } {
+priv fn TlsStream.write_step(s: TlsStream, data: [u8]) -> TlsWriteStep needs { TlsSys } fails { TlsError } {
     if data.len() == 0u64 {
         return .Wrote { n: 0u64 }
     }
@@ -597,7 +597,7 @@ pub fn TlsStream.write_step(s: TlsStream, data: [u8]) -> TlsWriteStep needs { Tl
 /// Connects to an IPv4 literal host/port via `std.sys.Net.connect` and performs a verified TLS
 /// handshake with `ca_file` (empty uses system CAs). Refuses DNS hostnames so callers cannot
 /// accidentally bypass `network_policy` resolution and IP pinning.
-pub fn TlsStream.connect_with_ca(
+priv fn TlsStream.connect_with_ca(
     host: str,
     port: u16,
     timeout_ms: u64,

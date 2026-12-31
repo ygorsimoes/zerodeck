@@ -1,0 +1,136 @@
+/// Declarative `std.cli` specification for the public `zerodeck` CLI.
+///
+/// Serves as the single source of truth for argument parsing (`parser.blood`) and
+/// generated Bash/Zsh/Fish shell completions (`completions.blood`). Help layout
+/// remains pinned in `render.blood` so the exact operator help contract stays
+/// byte-identical.
+namespace zerodeck_cli
+
+priv fn spec_flag(
+    mut s: cli.Spec,
+    cmd: cli.CmdId,
+    move field: str,
+    move long: str,
+    move help: str,
+    move conflicts: Vec<str>,
+) {
+    let _ = cli.arg(mut s, cmd, field, .Flag, cli.Attrs {
+        role: .Flag { long },
+        opts: cli.ArgOptions { conflicts },
+        help,
+    })
+}
+
+priv fn spec_opt(
+    mut s: cli.Spec,
+    cmd: cli.CmdId,
+    move field: str,
+    move long: str,
+    move value_name: str,
+    move help: str,
+    move env: str,
+    move default: Option<str>,
+    move choices: Vec<str>,
+) {
+    let _ = cli.arg(mut s, cmd, field, .Maybe, cli.Attrs {
+        role: .Option { long, value_name, default },
+        opts: cli.ArgOptions { env },
+        help,
+        choices,
+    })
+}
+
+/// Builds the complete `cli.Spec` for `zerodeck` using the resolved path defaults.
+priv fn zerodeck_spec(env: EnvDefaults) -> cli.Spec {
+    let s = cli.root("zerodeck", "ZeroDeck plugin loader")
+    s = cli.with_version(move s, contracts.version.DECLARED_VERSION)
+
+    // Global flags accepted before or after any subcommand.
+    spec_flag(mut s, cli.ROOT_CMD, "json", "json", "Print machine-readable JSON where supported (see `<COMMAND> --help`)", [])
+    spec_flag(mut s, cli.ROOT_CMD, "quiet", "quiet", "Suppress human-oriented status lines; JSON and machine-consumed streams are preserved", [])
+    spec_flag(mut s, cli.ROOT_CMD, "no_color", "no-color", "Disable color output (also honors NO_COLOR)", ["color"])
+    spec_flag(mut s, cli.ROOT_CMD, "color", "color", "Force color output even when stdout is not a TTY", ["no_color"])
+    spec_flag(mut s, cli.ROOT_CMD, "check", "check", "Verify only (`update`, `upgrade`, `repair`)", [])
+    spec_flag(mut s, cli.ROOT_CMD, "yes", "yes", "Assume yes for confirmations (`repair`, `uninstall`)", [])
+    spec_flag(mut s, cli.ROOT_CMD, "offline", "offline", "Stay offline (`update`, `status`, `doctor`, `logs`, `rollback`, `completions`, `switch back`)", [])
+    spec_flag(mut s, cli.ROOT_CMD, "no_sudo", "no-sudo", "Never elevate via sudo (for a user-owned dev home)", [])
+    spec_opt(mut s, cli.ROOT_CMD, "root", "root", "ROOT", "Update root", "ZERODECK_UPDATE_ROOT", .Some(env.root.clone()), [])
+    spec_opt(mut s, cli.ROOT_CMD, "controller", "controller", "CONTROLLER", "Controller executable", "ZERODECK_CONTROLLER", .Some(env.controller.clone()), [])
+
+    let bootstrap = cli.sub(mut s, cli.ROOT_CMD, "bootstrap", "Prepare a developer checkout (runs ./scripts/dev bootstrap)")
+    spec_flag(mut s, bootstrap, "docker", "docker", "Prefer the container toolchain", ["native"])
+    spec_flag(mut s, bootstrap, "native", "native", "Require the host Blood toolchain", ["docker"])
+    spec_opt(mut s, bootstrap, "port", "port", "PORT", "Loopback port for the dev daemon (1..=65535)", "", .None, [])
+
+    let qam = cli.sub(mut s, cli.ROOT_CMD, "qam", "Inspect or change the native QAM mode")
+    cli.arg(mut s, qam, "action", .One, cli.Attrs {
+        role: .Positional { value_name: "ACTION" },
+        help: "`status`, `off`, `auto` or `on`",
+        choices: ["status", "off", "auto", "on"],
+    })
+
+    let _status = cli.sub(mut s, cli.ROOT_CMD, "status", "Print the installed, staged and pending state")
+    let _restart = cli.sub(mut s, cli.ROOT_CMD, "restart", "Restart the installed daemon via systemd")
+    let _reset_cef = cli.sub(mut s, cli.ROOT_CMD, "reset-cef", "Reset CEF safe mode using the local daemon")
+
+    let update = cli.sub(mut s, cli.ROOT_CMD, "update", "Check the signed catalog without staging an update (advisory/read-only)")
+    spec_opt(mut s, update, "channel", "channel", "CHANNEL", "Signed release channel", "", .None, ["stable", "beta", "testing"])
+    spec_flag(mut s, update, "check_only", "check-only", "Accepted for symmetry with `zerodeckctl update --check-only`; public `update` is always advisory", [])
+
+    let upgrade = cli.sub(mut s, cli.ROOT_CMD, "upgrade", "Activate the staged update")
+    spec_opt(mut s, upgrade, "channel", "channel", "CHANNEL", "Signed release channel", "", .None, ["stable", "beta", "testing"])
+
+    let sw = cli.sub(mut s, cli.ROOT_CMD, "switch", "Select stable, beta, back, an exact version or a preview")
+    spec_flag(mut s, sw, "full", "full", "Require a PR preview to have full scope", [])
+    cli.arg(mut s, sw, "target", .Many, cli.Attrs {
+        role: .Positional { value_name: "TARGET" },
+        help: "Target channel, `back`, exact version, or `pr <N>`",
+    })
+
+    let _rollback = cli.sub(mut s, cli.ROOT_CMD, "rollback", "Restore the retained rollback generation")
+    let _repair = cli.sub(mut s, cli.ROOT_CMD, "repair", "Check the installation and report repair guidance")
+    let _doctor = cli.sub(mut s, cli.ROOT_CMD, "doctor", "Print read-only diagnostics")
+    let _dashboard = cli.sub_aliased(mut s, cli.ROOT_CMD, "dashboard", ["tui"], "Open the interactive terminal dashboard")
+
+    let logs = cli.sub(mut s, cli.ROOT_CMD, "logs", "Show bounded service logs (or the dev daemon log in a dev home)")
+    spec_flag(mut s, logs, "install", "install", "Show the last desktop installation report", ["follow"])
+    spec_flag(mut s, logs, "follow", "follow", "Stream new log entries (with --json, one {\"line\":...} object per line)", ["install"])
+    spec_opt(mut s, logs, "lines", "lines", "LINES", "Number of lines to show (1..=1000)", "", .Some("${DEFAULT_LOG_LINES}"), [])
+
+    let backup = cli.sub(mut s, cli.ROOT_CMD, "backup", "Export plugin settings and data to a new verified archive (mode 0600)")
+    cli.arg(mut s, backup, "output", .One, cli.Attrs {
+        role: .Option { long: "output", value_name: "OUTPUT" },
+        help: "Output archive path; must not already exist (existing files, symlinks and directories are refused)",
+    })
+    spec_opt(mut s, backup, "homebrew", "homebrew", "HOMEBREW", "Homebrew data directory", "UNPRIVILEGED_PATH", .Some(env.homebrew.clone()), [])
+
+    let restore = cli.sub(mut s, cli.ROOT_CMD, "restore", "Restore plugin settings and data")
+    cli.arg(mut s, restore, "archive", .One, cli.Attrs {
+        role: .Option { long: "archive", value_name: "ARCHIVE" },
+        help: "Backup archive path",
+    })
+    cli.arg(mut s, restore, "sha256", .One, cli.Attrs {
+        role: .Option { long: "sha256", value_name: "SHA256" },
+        help: "Expected archive SHA-256 digest",
+    })
+    spec_opt(mut s, restore, "homebrew", "homebrew", "HOMEBREW", "Homebrew data directory", "UNPRIVILEGED_PATH", .Some(env.homebrew.clone()), [])
+
+    let _uninstall = cli.sub(mut s, cli.ROOT_CMD, "uninstall", "Remove the managed installation and keep user data")
+    let _url = cli.sub(mut s, cli.ROOT_CMD, "url", "Print the loopback daemon URL and health/ready/token endpoints")
+    let _token = cli.sub(mut s, cli.ROOT_CMD, "token", "Fetch the live daemon's ephemeral X-Decky-Auth token")
+
+    let completions = cli.sub(mut s, cli.ROOT_CMD, "completions", "Print a shell completion script")
+    cli.arg(mut s, completions, "shell", .Maybe, cli.Attrs {
+        role: .Positional { value_name: "SHELL", default: .Some("bash") },
+        help: "Shell to generate completions for",
+        choices: ["bash", "elvish", "fish", "powershell", "zsh"],
+    })
+
+    let help = cli.sub(mut s, cli.ROOT_CMD, "help", "Print this message or the help of the given subcommand(s)")
+    cli.arg(mut s, help, "topics", .Many, cli.Attrs {
+        role: .Positional { value_name: "COMMAND" },
+        help: "Optional subcommand name",
+    })
+
+    s
+}

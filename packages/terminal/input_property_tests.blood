@@ -1,0 +1,67 @@
+/// Property and fuzz tests for terminal input decoding and injected JSON parsers.
+namespace terminal
+
+priv fn terminal_key_chunk_case(mut t: std.Tape) -> bool {
+    let raw = t.bytes(96u64)
+    let whole_decoder = KeyDecoder.new()
+    let whole = whole_decoder.feed(raw.view_of())
+    let chunked_decoder = KeyDecoder.new()
+    let chunked = Vec.new<Key>()
+    let offset = 0u64
+    while offset < raw.len() {
+        let remaining = raw.len() - offset
+        let take = std.num.min(t.uint_span(1u64, 8u64), remaining)
+        let keys = chunked_decoder.feed(raw[offset..offset + take])
+        for key in keys {
+            chunked.push(key)
+        }
+        offset = offset + take
+    }
+    if whole.len() != chunked.len() {
+        return false
+    }
+    for i in 0u64..whole.len() {
+        if whole[i] != chunked[i] {
+            return false
+        }
+    }
+    whole_decoder.has_pending() == chunked_decoder.has_pending()
+}
+
+priv fn terminal_json_fuzz_case(mut t: std.Tape) -> bool {
+    let raw = if t.bool() { t.ascii(160u64) } else { t.utf8(110u64) }
+    let status_ok = match parse_status(raw.clone()) {
+        .Ok(_) => true,
+        .Err(message) => message.len() > 0u64,
+    }
+    let doctor_ok = match parse_doctor(raw.clone()) {
+        .Ok(_) => true,
+        .Err(message) => message.len() > 0u64,
+    }
+    let qam_ok = match parse_qam(raw.clone()) {
+        .Ok(_) => true,
+        .Err(message) => message.len() > 0u64,
+    }
+    let plugins_ok = match parse_plugins(raw) {
+        .Ok(_) => true,
+        .Err(message) => message.len() > 0u64,
+    }
+    status_ok && doctor_ok && qam_ok && plugins_ok
+}
+
+test "key decoder chunked feeding matches one-shot decoding for arbitrary bytes" {
+    verify.property(name: "terminal_key_decoder_chunks", seed: 0x5EED_7E41, trials: 128u64) { mut t =>
+        terminal_key_chunk_case(mut t)
+    }
+}
+
+test "arbitrary terminal JSON never traps the status, doctor, QAM and plugin parsers" {
+    verify.property(name: "terminal_json_fuzz", seed: 0x5EED_7E42, trials: 128u64) { mut t =>
+        terminal_json_fuzz_case(mut t)
+    }
+}
+
+test "seeded terminal input and JSON fuzz corpus" (seed: u64, word: u64) {
+    let t = std.tape.fresh(seed ^ word)
+    assert terminal_key_chunk_case(mut t) && terminal_json_fuzz_case(mut t)
+}

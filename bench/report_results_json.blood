@@ -1,0 +1,226 @@
+/// Metric, raw-sample, and `results.json` serialization for benchmark reports.
+namespace bench
+
+priv fn write_metric_json(mut w: std.json.Writer, m: MetricResult) {
+    w.begin_object()
+    w.key("name")
+    w.str(m.name)
+    w.key("unit")
+    w.str(m.unit)
+    w.key("value")
+    write_opt_f64(mut w, m.value)
+    w.key("status")
+    w.str(ResultStatus.as_str(m.status))
+    w.key("reason")
+    write_opt_str(mut w, m.reason)
+    w.key("n")
+    write_opt_u64(mut w, m.n)
+    w.end_object()
+}
+
+priv fn write_raw_json(mut w: std.json.Writer, raw: RawData) {
+    w.begin_object()
+    w.key("startup_ns")
+    w.begin_array()
+    let startup: Vec<u64> = raw.startup_ns.clone()
+    for sample in startup {
+        w.u64(sample)
+    }
+    w.end_array()
+
+    w.key("startup_phases")
+    w.begin_array()
+    let phases: Vec<StartupPhasesRaw> = raw.startup_phases.clone()
+    for p in phases {
+        w.begin_object()
+        w.key("healthz_ns")
+        w.u64(p.healthz_ns)
+        w.key("auth_ns")
+        w.u64(p.auth_ns)
+        w.key("readyz_ns")
+        w.u64(p.readyz_ns)
+        w.key("ws_open_ns")
+        w.u64(p.ws_open_ns)
+        w.key("ping_ns")
+        w.u64(p.ping_ns)
+        w.key("plugins_ns")
+        w.u64(p.plugins_ns)
+        w.key("echo_ns")
+        w.u64(p.echo_ns)
+        w.key("daemon_preflight_ms")
+        w.u64(p.daemon_preflight_ms)
+        w.key("daemon_discovery_ms")
+        w.u64(p.daemon_discovery_ms)
+        w.key("daemon_listener_ms")
+        w.u64(p.daemon_listener_ms)
+        w.key("daemon_python_probe_ms")
+        w.u64(p.daemon_python_probe_ms)
+        w.key("daemon_workers_spawn_ms")
+        w.u64(p.daemon_workers_spawn_ms)
+        w.key("daemon_workers_ready_ms")
+        w.u64(p.daemon_workers_ready_ms)
+        w.key("daemon_python_probe_done")
+        w.bool(p.daemon_python_probe_done)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("idle_plugin_count")
+    w.u64(raw.idle_plugin_count)
+
+    w.key("pss_samples")
+    w.begin_array()
+    let pss: Vec<PssPoint> = raw.pss_samples.clone()
+    for point in pss {
+        w.begin_object()
+        w.key("timestamp_ns")
+        w.u64(point.timestamp_ns)
+        w.key("total_kib")
+        w.u64(point.total_kib)
+        w.key("processes")
+        w.u64(point.processes)
+        w.key("complete")
+        w.bool(point.complete)
+        w.key("missing_pids")
+        w.begin_array()
+        for pid in point.missing_pids {
+            w.u64(pid)
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("fd_counts")
+    w.begin_array()
+    let fds: Vec<u64> = raw.fd_counts.clone()
+    for count in fds {
+        w.u64(count)
+    }
+    w.end_array()
+
+    w.key("cpu_windows")
+    w.begin_array()
+    let windows: Vec<CpuWindow> = raw.cpu_windows.clone()
+    for win in windows {
+        w.begin_object()
+        w.key("usage_before_usec")
+        w.u64(win.usage_before_usec)
+        w.key("usage_after_usec")
+        w.u64(win.usage_after_usec)
+        w.key("elapsed_ns")
+        w.u64(win.elapsed_ns)
+        w.key("percent")
+        write_opt_f64(mut w, win.percent)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("ping_ns")
+    w.begin_array()
+    let pings: Vec<u64> = raw.ping_ns.clone()
+    for sample in pings {
+        w.u64(sample)
+    }
+    w.end_array()
+
+    w.key("echo_ns")
+    w.begin_array()
+    let echoes: Vec<u64> = raw.echo_ns.clone()
+    for sample in echoes {
+        w.u64(sample)
+    }
+    w.end_array()
+
+    w.key("pipeline_echo_ns")
+    w.begin_array()
+    let pipeline_samples: Vec<u64> = raw.pipeline_echo_ns.clone()
+    for sample in pipeline_samples {
+        w.u64(sample)
+    }
+    w.end_array()
+
+    w.key("pipeline_window_ns")
+    w.u64(raw.pipeline_window_ns)
+    w.key("pipeline_successes")
+    w.u64(raw.pipeline_successes)
+    w.key("pipeline_errors")
+    w.u64(raw.pipeline_errors)
+    w.key("warmup_calls")
+    w.u64(raw.warmup_calls)
+    w.key("session_id")
+    write_opt_str(mut w, raw.session_id)
+    w.key("ready_version")
+    write_opt_str(mut w, raw.ready_version)
+    w.key("ready_build_id")
+    write_opt_str(mut w, raw.ready_build_id)
+
+    w.key("error_counts")
+    w.begin_array()
+    let errors: Vec<ErrorCount> = raw.error_counts.clone()
+    for entry in errors {
+        w.begin_object()
+        w.key("class")
+        w.str(entry.class)
+        w.key("count")
+        w.u64(entry.count)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// Renders scenario results as pretty JSON with `schema_version: 1`, embedded environment
+/// context per result, metrics and raw samples.
+pub fn render_results_json(env: EnvironmentInfo, results: Vec<ScenarioResult>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema_version")
+    w.u64(REPORT_SCHEMA_VERSION)
+    w.key("run_id")
+    w.str(env.run_id)
+    w.key("environment")
+    w.str("environment.json".clone())
+    w.key("context")
+    write_context_json(mut w, context_key(env.clone(), env.profile))
+
+    let result_ctx: ContextKey = context_key(env.clone(), env.profile)
+    w.key("results")
+    w.begin_array()
+    let i: u64 = 0u64
+    while i < results.len() {
+        let r: ScenarioResult = results[i].clone()
+        w.begin_object()
+        w.key("target")
+        w.str(TargetId.as_str(r.target))
+        w.key("scenario")
+        w.str(Scenario.as_str(r.scenario))
+        w.key("profile")
+        w.str(Profile.as_str(r.profile))
+        w.key("attempt")
+        w.u64(r.attempt)
+        w.key("status")
+        w.str(ResultStatus.as_str(r.status))
+        w.key("error_class")
+        write_opt_str(mut w, r.error_class)
+        w.key("error_detail")
+        write_opt_str(mut w, r.error_detail)
+        w.key("context")
+        write_context_json(mut w, result_ctx)
+        w.key("metrics")
+        w.begin_array()
+        let j: u64 = 0u64
+        while j < r.metrics.len() {
+            write_metric_json(mut w, r.metrics[j].clone())
+            j = j + 1u64
+        }
+        w.end_array()
+        w.key("raw")
+        write_raw_json(mut w, r.raw.clone())
+        w.end_object()
+        i = i + 1u64
+    }
+    w.end_array()
+    w.end_object()
+    pretty_finish(move w)
+}

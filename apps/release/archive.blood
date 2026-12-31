@@ -1,5 +1,5 @@
 /// Archive layout constants, entry types and canonical path/mode/permission helpers for the
-/// release package. The deterministic tar writer lives in `tar_writer.blood`, validation in
+/// release package. The deterministic tar writer is backed by `pkg/tar`; validation lives in
 /// `validate.blood`, mutation/packaging in `packaging.blood` and manifest formatting in
 /// `manifest.blood`.
 ///
@@ -9,17 +9,17 @@
 namespace release
 
 /// Size in bytes of one POSIX tar block used by the deterministic writer and validator.
-pub const TAR_BLOCK_SIZE: u64 = 512u64
+priv const TAR_BLOCK_SIZE: u64 = 512u64
 /// File-name suffix of managed-generation release archives.
-pub const MANAGED_SUFFIX: str = ".managed.tar.gz"
+priv const MANAGED_SUFFIX: str = ".managed.tar.gz"
 /// File-name suffix of manual diagnostic release archives.
-pub const ARCHIVE_SUFFIX: str = ".tar.gz"
+priv const ARCHIVE_SUFFIX: str = ".tar.gz"
 /// Default gzip compression level used when writing release archives.
-pub const DEFAULT_GZIP_LEVEL: u8 = 6u8
+priv const DEFAULT_GZIP_LEVEL: u8 = 6u8
 
 /// Documentation shipped in every current manual archive. Paths mirror the repository so relative
 /// links validate identically in the checkout and in the unpacked archive.
-pub const CURRENT_MANUAL_DOCS: [str; 20] = [
+priv const CURRENT_MANUAL_DOCS: [str; 20] = [
     "docs/README.md",
     "docs/RELEASE.md",
     "docs/PERFORMANCE.md",
@@ -43,7 +43,7 @@ pub const CURRENT_MANUAL_DOCS: [str; 20] = [
 ]
 
 /// Systemd units that every manual archive must ship.
-pub const REQUIRED_UNITS: [str; 6] = [
+priv const REQUIRED_UNITS: [str; 6] = [
     "zerodeck.service",
     "zerodeck-apply.service",
     "zerodeck-admin.service",
@@ -53,10 +53,10 @@ pub const REQUIRED_UNITS: [str; 6] = [
 ]
 
 /// Top-level entries that every managed archive must contain.
-pub const MANAGED_TOP_LEVEL: [str; 4] = ["bin", "frontend", "python", "release.json"]
+priv const MANAGED_TOP_LEVEL: [str; 4] = ["bin", "frontend", "python", "release.json"]
 
 /// Binaries shipped in every manual archive.
-pub const MANUAL_BINARIES: [str; 5] = [
+priv const MANUAL_BINARIES: [str; 5] = [
     "zerodeckd",
     "zerodeckctl",
     "zerodeck-install",
@@ -72,7 +72,7 @@ pub enum ArchiveMode {
 }
 
 /// Returns the wire/file name (`managed` or `manual`) for an archive mode.
-pub fn ArchiveMode.as_str(m: ArchiveMode) -> str {
+priv fn ArchiveMode.as_str(m: ArchiveMode) -> str {
     match m {
         .Managed => "managed",
         .Manual => "manual",
@@ -136,12 +136,12 @@ pub struct AssetRecord {
 }
 
 /// SHA-256 of an in-memory byte slice, encoded as 64 lowercase hex characters.
-pub fn sha256_hex(bytes: [u8]) -> str {
+priv fn sha256_hex(bytes: [u8]) -> str {
     hash.sha256_hex(bytes)
 }
 
 /// Returns `true` for OS junk paths (`__MACOSX` anywhere or `.DS_Store` leaf).
-pub fn is_ignored_entry_name(name: str) -> bool {
+priv fn is_ignored_entry_name(name: str) -> bool {
     let start: u64 = 0u64
     let i: u64 = 0u64
     while i <= name.len {
@@ -159,7 +159,7 @@ pub fn is_ignored_entry_name(name: str) -> bool {
 
 /// Normalizes POSIX permissions to `0755` (directories and executables) or `0644` (regular files).
 /// Never allows `0777` or group/other-writable bits.
-pub fn canonical_mode(is_dir: bool, raw_mode: u32) -> u32 {
+priv fn canonical_mode(is_dir: bool, raw_mode: u32) -> u32 {
     if is_dir {
         0o755u32
     } else if (raw_mode & 0o111u32) != 0u32 {
@@ -170,7 +170,7 @@ pub fn canonical_mode(is_dir: bool, raw_mode: u32) -> u32 {
 }
 
 /// Rejects absolute or `..`-traversing paths and normalizes separators, `.` segments and empty parts.
-pub fn normalized_entry_name(name: str) -> Result<str, str> {
+priv fn normalized_entry_name(name: str) -> Result<str, str> {
     if name.starts_with("/") {
         return .Err("absolute archive path: '${name}'")
     }
@@ -194,4 +194,86 @@ pub fn normalized_entry_name(name: str) -> Result<str, str> {
         return .Err("empty archive path: '${name}'")
     }
     .Ok(std.text.join(parts, "/"))
+}
+
+priv struct DeterministicEntry {
+    name: str,
+    idx: u64,
+}
+
+/// Builds a deterministic GNU TAR byte stream:
+/// - filters out `__MACOSX` and `.DS_Store`
+/// - sorts entries lexicographically by normalized path
+/// - normalizes permissions to `0755` / `0644`
+/// - sets `mtime = 0`, `uid = 0`, `gid = 0`, empty `uname`/`gname`
+priv fn build_deterministic_tar(entries: Vec<TarWriteEntry>) -> Result<Vec<u8>, str> {
+    let items: Vec<DeterministicEntry> = []
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let entry = entries[i]
+        if !is_ignored_entry_name(entry.name) {
+            let norm: str = normalized_entry_name(entry.name)?
+            if !is_ignored_entry_name(norm) {
+                items.push(DeterministicEntry { name: norm, idx: i })
+            }
+        }
+        i += 1u64
+    }
+    items.sort_by(|a: DeterministicEntry, b: DeterministicEntry| -> std.Ordering {
+        std.text.cmp(a.name, b.name)
+    })
+    for j in 1u64..items.len() {
+        if items[j].name == items[j - 1u64].name {
+            return .Err("duplicate archive entry: '${items[j].name}'")
+        }
+    }
+
+    let writer: tar.Writer = tar.Writer.for_format(.Gnu, tar.Options.standard())
+    let out: Vec<u8> = []
+    for item in move items {
+        let entry = entries[item.idx]
+        let mode: u32 = canonical_mode(entry.is_dir, entry.mode)
+        if entry.is_dir {
+            let header: tar.Header = tar.Header {
+                path: item.name,
+                kind: .Directory,
+                mode,
+                mtime: 0,
+                uid: 0,
+                gid: 0,
+            }
+            try {
+                writer.write_entry(header, b"", mut out)?
+            } catch {
+                e => return .Err("tar write failed: ${e}"),
+            }
+        } else {
+            let header: tar.Header = tar.Header {
+                path: item.name,
+                kind: .Regular,
+                size: entry.data.len(),
+                mode,
+                mtime: 0,
+                uid: 0,
+                gid: 0,
+            }
+            try {
+                writer.write_entry(header, entry.data.view_of(), mut out)?
+            } catch {
+                e => return .Err("tar write failed: ${e}"),
+            }
+        }
+    }
+    try {
+        writer.finish(mut out)?
+    } catch {
+        e => return .Err("tar write failed: ${e}"),
+    }
+    .Ok(out)
+}
+
+/// Builds a deterministic `.tar.gz` byte stream (canonical gzip header with `MTIME=0`, `OS=3`).
+priv fn build_deterministic_tar_gz(entries: Vec<TarWriteEntry>, level: u8) -> Result<Vec<u8>, str> {
+    let tar_bytes: Vec<u8> = build_deterministic_tar(entries)?
+    .Ok(std.compress.gzip.compress_level(tar_bytes.view_of(), level))
 }

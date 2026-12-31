@@ -54,30 +54,10 @@ priv fn lc_prepare_root(root: str) needs { std.sys.Fs, std.sys.Process } fails {
 }
 
 priv fn lc_config(root: str, port: u16) -> DaemonConfig needs { std.sys.Fs } {
-    let is_root = w4_is_root()
-    let host_uid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
-    let host_gid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
-    DaemonConfig {
-        host: "127.0.0.1",
-        port,
-        unprivileged_path: root.clone(),
-        privileged_path: root.clone(),
-        user_home: root.clone(),
-        plugins_dir: "${root}/plugins",
-        settings_dir: "${root}/settings",
-        runtime_dir: "${root}/data",
-        log_dir: "${root}/logs",
-        python_bin: resolve_python_bin(.None),
-        python_host_dir: resolve_python_host_dir(.None),
-        version: "0.1.7",
-        build_id: "validation-w4",
-        invocation_id: "validation-w4",
-        safe_mode: false,
-        check_config: false,
-        healthcheck: false,
-        host_uid,
-        host_gid,
-    }
+    let cfg = test_daemon_config(root, port, "validation-w4", "validation-w4");
+    cfg.cef_debugger_base_url = "http://127.0.0.1:8080";
+    cfg.cef_frontend_base_url = "";
+    cfg
 }
 
 priv fn w4_coord_unit(root: str, python_ready: bool) -> CallCoordinator needs { std.sys.Fs } {
@@ -88,7 +68,7 @@ priv fn w4_coord_unit(root: str, python_ready: bool) -> CallCoordinator needs { 
     coord.safe_mode = cfg.safe_mode
     coord.python_host_ready = python_ready
     coord.invocation_id = cfg.invocation_id.clone()
-    coord.settings_json = "{}".clone()
+    coord.settings_json = "{}"
     coord.filepicker_home = root.clone()
     coord.filepicker_roots = [root.clone()]
     coord.plugins = Vec.new<DiscoveredPlugin>()
@@ -111,14 +91,14 @@ priv fn w4_read_text_or(path: str, fallback: str) -> str needs { std.sys.Fs } {
     try {
         std.sys.Fs.read_text(path)?.clone()
     } catch {
-        _ => fallback,
+        std.sys.IoError { .. } | std.Malformed { .. } => fallback,
     }
 }
 
 priv fn w4_wait_file(path: str, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
     while std.sys.Clock.now() < deadline {
-        match (try std.sys.Fs.exists(path.clone())) {
+        match (try std.sys.Fs.exists(path)) {
             .Ok(true) => return true,
             _ => {}
         }
@@ -303,13 +283,7 @@ else:
 // ---------------------------------------------------------------------------
 
 test "P1-06 writable archive mutated between hash and extraction swaps extracted plugin payload" {
-    provide {
-        storage.SafeFsHost,
-        std.sys.Host,
-        processes.SpawnHost,
-        gateway_fetch.LiteralResolver,
-        gateway_fetch.DisabledFetchTls,
-    } {
+    provide { TestSafeSpawnHosts } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-val-w4-106")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
@@ -322,7 +296,7 @@ test "P1-06 writable archive mutated between hash and extraction swaps extracted
         let meta_path = "${root}/meta.txt"
         let patch_path = "${root}/patch.bin"
         let build_req = processes.SpawnRequest.new(resolve_python_bin(.None))
-        build_req.arg("-c".clone())
+        build_req.arg("-c")
         build_req.arg(w4_p106_build_script())
         build_req.arg(root.clone())
         build_req.arg(old_zip.clone())
@@ -365,7 +339,7 @@ test "P1-06 writable archive mutated between hash and extraction swaps extracted
         let ready_path = "${witness_dir}/ready.txt"
 
         let watch_req = processes.SpawnRequest.new(resolve_python_bin(.None))
-        watch_req.arg("-c".clone())
+        watch_req.arg("-c")
         watch_req.arg(w4_p106_watch_script())
         watch_req.arg("${root}/plugins")
         watch_req.arg(old_zip.clone())
@@ -400,15 +374,15 @@ test "P1-06 writable archive mutated between hash and extraction swaps extracted
         let req = InstallRequest {
             url_or_path: old_zip.clone(),
             is_remote: false,
-            expected_name: .Some("SwapPlug".clone()),
-            expected_version: .Some("1.0.0".clone()),
+            expected_name: .Some("SwapPlug"),
+            expected_version: .Some("1.0.0"),
             sha256: .Some(old_sha.clone()),
-            install_type: "local".clone(),
+            install_type: "local",
             user_confirmed: true,
             directory_hint: .None,
         }
         let install_res = install_plugin_managed(mut coord, req)
-        let witness = w4_read_text_or(witness_path.clone(), "<missing>".clone())
+        let witness = w4_read_text_or(witness_path.clone(), "<missing>")
         let installed_path = "${root}/plugins/SwapPlug/dist/index.js"
         let installed_exists = match (try std.sys.Fs.exists(installed_path.clone())) {
             .Ok(v) => v,
@@ -463,10 +437,10 @@ test "P1-07 startup reconciliation recovers a restored tree beside a stale publi
         // Crash window: rollback removed the candidate and renamed the parked previous tree back
         // into place, then the process died before deleting the still-`published` journal.
         let journal = match plugins.begin(
-            "RollbackPlug".clone(),
-            "candidate-revision".clone(),
-            "candidate-install-id".clone(),
-            .Some(".RollbackPlug.previous-crashed".clone()),
+            "RollbackPlug",
+            "candidate-revision",
+            "candidate-install-id",
+            .Some(".RollbackPlug.previous-crashed"),
             true,
         ) {
             .Ok(j) => j,
@@ -482,7 +456,7 @@ test "P1-07 startup reconciliation recovers a restored tree beside a stale publi
                 return
             }
         }
-        let journal_path = "${plugins_dir}/${plugins.journal_file_name("RollbackPlug".clone())}"
+        let journal_path = "${plugins_dir}/${plugins.journal_file_name("RollbackPlug")}"
         std.sys.Fs.write(journal_path.clone(), plugins.journal_to_bytes(published))?
 
         let recovered = reconcile_plugin_installations(plugins_dir.clone())
@@ -496,7 +470,7 @@ test "P1-07 startup reconciliation recovers a restored tree beside a stale publi
                 return
             }
         }
-        let pkg = w4_read_text_or("${target}/package.json", "".clone())
+        let pkg = w4_read_text_or("${target}/package.json", "")
         if !pkg.contains("1.0.0") {
             std.test.fail_msg("restored previous tree was modified during recovery: ${pkg}")
             return
@@ -806,11 +780,13 @@ priv fn w4_run_p104_daemon(
     std.sys.Random,
     std.sys.Signals,
     std.sys.Stdio,
+    std.tasks.Tasks,
     processes.SpawnHost,
     notify.NotifyHost,
     storage.SafeFs,
     gateway_fetch.HostResolver,
     tls_native.TlsClient,
+    tls.Tls,
 } fails { std.sys.IoError, std.Malformed } {
     let result_path = "${root}/result.json"
     let (ready_tx, ready_rx) = std.sys.Unix.pair()?
@@ -839,28 +815,20 @@ priv fn w4_run_p104_daemon(
     let result_text = if exists {
         std.sys.Fs.read_text(result_path.clone())?
     } else {
-        "".clone()
+        ""
     }
     (exit_code, result_text)
 }
 
 test "P1-04 slow remote plugin install blocks real daemon /healthz and websocket" {
-    provide {
-        storage.SafeFsHost,
-        std.sys.Host,
-        processes.SpawnHost,
-        notify.NotifyHost,
-        gateway_fetch.LiteralResolver,
-        tls_native.TlsHost,
-        tls_native.NativeTls,
-    } {
+    provide { TestDaemonRuntime } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-val-w4-104")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
         lc_prepare_root(root.clone())?
         let port = lc_free_port()?
         let cfg = lc_config(root.clone(), port)
-        let zip_path = "tests/fixtures/plugins/fixture-plugin.zip".clone()
+        let zip_path = "tests/fixtures/plugins/fixture-plugin.zip"
         let zip_sha = match sha256_file_hex(zip_path.clone(), 64_000_000u64) {
             .Ok(v) => v,
             .Err(err) => {
@@ -1037,11 +1005,13 @@ priv fn w4_run_p105_daemon(
     std.sys.Random,
     std.sys.Signals,
     std.sys.Stdio,
+    std.tasks.Tasks,
     processes.SpawnHost,
     notify.NotifyHost,
     storage.SafeFs,
     gateway_fetch.HostResolver,
     tls_native.TlsClient,
+    tls.Tls,
 } fails { std.sys.IoError, std.Malformed } {
     let result_path = "${root}/result.json"
     let (ready_tx, ready_rx) = std.sys.Unix.pair()?
@@ -1068,21 +1038,13 @@ priv fn w4_run_p105_daemon(
     let result_text = if exists {
         std.sys.Fs.read_text(result_path.clone())?
     } else {
-        "".clone()
+        ""
     }
     (exit_code, result_text)
 }
 
 test "P1-05 slow worker startup blocks reconciliation of healthy worker and /healthz" {
-    provide {
-        storage.SafeFsHost,
-        std.sys.Host,
-        processes.SpawnHost,
-        notify.NotifyHost,
-        gateway_fetch.LiteralResolver,
-        tls_native.TlsHost,
-        tls_native.NativeTls,
-    } {
+    provide { TestDaemonRuntime } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-val-w4-105")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
@@ -1143,7 +1105,7 @@ test "P1-05 slow worker startup blocks reconciliation of healthy worker and /hea
 }
 
 test "P1-07 parked previous tree without journal is not orphaned at startup" {
-    provide { std.sys.Host, storage.SafeFsHost } {
+    provide { TestHostSafeFs } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-val-w4-107-legacy")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
@@ -1172,7 +1134,7 @@ test "P1-07 parked previous tree without journal is not orphaned at startup" {
             std.test.fail_msg("P1-07 REPRODUCED: parked previous tree without journal stayed orphaned (plugins.reconcile_legacy is never called by startup reconciliation)")
             return
         }
-        let pkg = w4_read_text_or("${target}/package.json", "".clone())
+        let pkg = w4_read_text_or("${target}/package.json", "")
         assert pkg.contains("1.0.0")
     }
 }

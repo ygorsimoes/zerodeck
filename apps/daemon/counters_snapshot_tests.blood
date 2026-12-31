@@ -33,31 +33,31 @@ test "F37 counters increment on settings persist failure and indeterminate commi
     defer fs_layer.release()
     provide { std.sys.MemFs, FailFs(fs_layer), std.sys.Stdio.Capture } {
         let coord = CallCoordinator.new()
-        coord.settings_dir = "/settings".clone()
-        coord.settings_json = "{\"demo\":{\"x\":1}}".clone()
+        coord.settings_dir = "/settings"
+        coord.settings_json = "{\"demo\":{\"x\":1}}"
         coord.settings_dirty = true
         std.sys.Fs.make_dir_all("/settings")?
         std.sys.Fs.write("/settings/loader.json", std.bytes.of_str("{}"))?
-        fs.add_rule("rename_os", "loader.json".clone(), 1u64, std.os.EIO)
+        fs.add_rule("rename_os", "loader.json", 1u64, std.os.EIO)
 
         let retry = SettingsPersistRetry.new()
         let t0: u64 = 1_000_000_000u64
-        persist_settings_if_dirty(mut coord, "/settings".clone(), mut retry, t0)
+        persist_settings_if_dirty(mut coord, "/settings", mut retry, t0)
         assert coord.settings_dirty
         assert coord.counters.settings_persist_failed == 1u64
         assert coord.counters.settings_persist_indeterminate == 0u64
 
         let t1 = retry.next_attempt_at_ns
-        persist_settings_if_dirty(mut coord, "/settings".clone(), mut retry, t1)
+        persist_settings_if_dirty(mut coord, "/settings", mut retry, t1)
         assert !coord.settings_dirty
         assert coord.counters.settings_persist_failed == 1u64
 
         // A post-rename directory sync failure is reported as an indeterminate commit counter.
         coord.settings_dirty = true
-        coord.settings_json = "{\"demo\":{\"x\":2}}".clone()
-        fs.add_rule("sync_dir_os", "/settings".clone(), 1u64, std.os.EIO)
+        coord.settings_json = "{\"demo\":{\"x\":2}}"
+        fs.add_rule("sync_dir_os", "/settings", 1u64, std.os.EIO)
         let retry2 = SettingsPersistRetry.new()
-        persist_settings_if_dirty(mut coord, "/settings".clone(), mut retry2, t1 + 1_000_000u64)
+        persist_settings_if_dirty(mut coord, "/settings", mut retry2, t1 + 1_000_000u64)
         assert coord.counters.settings_persist_indeterminate == 1u64
         assert coord.counters.settings_persist_failed == 1u64
     }
@@ -81,14 +81,14 @@ test "F37 counters increment on uninstall partial purge and settings route error
         gateway_fetch.DisabledFetchTls,
     } {
         let coord = CallCoordinator.new()
-        pu_seed(mut coord, "Demo".clone(), "Demo".clone())?
-        fs.add_rule("remove_tree", "/plugins/Demo".clone(), 1u64, std.os.EACCES)
+        pu_seed(mut coord, "Demo", "Demo")?
+        fs.add_rule("remove_tree", "/plugins/Demo", 1u64, std.os.EACCES)
         let act = coord.handle_call(
             1000u64,
             1u64,
             replay.SyncScope.Session("counters-uninstall"),
             replay.WS_CODE_CALL,
-            ParsedCall { id: 1u64, route: "loader/uninstall_plugin".clone(), args_json: "[\"Demo\",true]".clone() },
+            ParsedCall { id: 1u64, route: "loader/uninstall_plugin", args_json: "[\"Demo\",true]" },
             "[]",
             "[]",
         )
@@ -104,13 +104,13 @@ test "F37 counters increment on uninstall partial purge and settings route error
         assert coord.counters.uninstall_partial_purge == 1u64
         assert coord.counters.settings_persist_failed == 0u64
 
-        fs.add_rule("rename_os", "loader.json".clone(), 1u64, std.os.EIO)
+        fs.add_rule("rename_os", "loader.json", 1u64, std.os.EIO)
         let act2 = coord.handle_call(
             2000u64,
             1u64,
             replay.SyncScope.Session("counters-settings"),
             replay.WS_CODE_CALL,
-            ParsedCall { id: 2u64, route: "loader/enable_plugin".clone(), args_json: "[\"Demo\"]".clone() },
+            ParsedCall { id: 2u64, route: "loader/enable_plugin", args_json: "[\"Demo\"]" },
             "[]",
             "[]",
         )
@@ -135,8 +135,8 @@ test "F37 counters record fatal reactor ExitReason and daemon shutdown snapshot 
     assert counters.ws_detach_item_rejected == 3u64
     assert counters.ws_rejected_bytes == 4096u64
     assert counters.ws_frame_rejected == 7u64
-    counters.record_reactor_fatal("http".clone())
-    counters.record_reactor_fatal("ws".clone())
+    counters.record_reactor_fatal("http")
+    counters.record_reactor_fatal("ws")
     assert counters.reactor_fatal_http == 1u64
     assert counters.reactor_fatal_ws == 1u64
     let line = format_counters_snapshot(counters.clone())
@@ -157,11 +157,13 @@ test "F37 counters record fatal reactor ExitReason and daemon shutdown snapshot 
         std.sys.Stdio.Capture,
         std.sys.Random.Live,
         std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
         processes.SpawnHost,
         notify.NotifyHost,
         gateway_fetch.LiteralResolver,
         tls_native.TlsHost,
         tls_native.NativeTls,
+        tls.Disabled,
     } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-counters-shutdown")?
         defer std.r#test.TempDir.close_quiet(move td)

@@ -77,39 +77,9 @@ priv fn gv_write_plugin(
 }
 
 priv fn gv_config(root: str, port: u16, update_status_path: Option<str>) -> DaemonConfig needs { std.sys.Fs } {
-    let is_root = gv_is_root()
-    let host_uid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
-    let host_gid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
-    DaemonConfig {
-        host: "127.0.0.1",
-        port,
-        unprivileged_path: root.clone(),
-        privileged_path: root.clone(),
-        user_home: root.clone(),
-        plugins_dir: "${root}/plugins",
-        settings_dir: "${root}/settings",
-        runtime_dir: "${root}/data",
-        log_dir: "${root}/logs",
-        python_bin: resolve_python_bin(.None),
-        python_host_dir: resolve_python_host_dir(.None),
-        version: "0.1.7",
-        build_id: "gv-test",
-        invocation_id: "gv-invocation",
-        safe_mode: false,
-        check_config: false,
-        healthcheck: false,
-        frontend_dir: .None,
-        update_status_path: update_status_path.clone(),
-        host_user: .None,
-        host_uid,
-        host_gid,
-        host_groups: Vec.new<u32>(),
-        update_root: root.clone(),
-        controller_path: "${root}/bin/zerodeckctl",
-        cef_debugger_base_url: "http://127.0.0.1:18080",
-        cef_frontend_base_url: "http://127.0.0.1:1337",
-        disable_cef: false,
-    }
+    let cfg = test_daemon_config(root, port, "gv-test", "gv-invocation");
+    cfg.update_status_path = update_status_path.clone();
+    cfg
 }
 
 priv fn gv_free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
@@ -355,11 +325,13 @@ priv fn gv_run_daemon_case(
     std.sys.Random,
     std.sys.Signals,
     std.sys.Stdio,
+    std.tasks.Tasks,
     processes.SpawnHost,
     notify.NotifyHost,
     storage.SafeFs,
     gateway_fetch.HostResolver,
     tls_native.TlsClient,
+    tls.Tls,
 } fails { std.sys.IoError, std.Malformed } {
     let result_path = "${root}/result.json"
     let (ready_tx, ready_rx) = std.sys.Unix.pair()?
@@ -387,7 +359,7 @@ priv fn gv_run_daemon_case(
     let result_text = if exists {
         std.sys.Fs.read_text(result_path.clone())?
     } else {
-        "".clone()
+        ""
     }
     (exit_code, result_text)
 }
@@ -413,6 +385,18 @@ priv fn gv_json_u64(value: std.json.Value, key: str) -> u64 {
     }
 }
 
+priv fn gv_reply_result_version(reply_text: str) -> u64 {
+    let parsed = gv_json_parse(reply_text)
+    let result = match parsed.get_view("result") {
+        .Some(v) => v,
+        .None => return 0u64,
+    }
+    match result.get_view("version") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+}
+
 priv fn gv_assert_no_fatal(result_text: str, parsed: std.json.Value) needs { std.test.Asserts } {
     let fatal = gv_json_str(parsed.clone(), "fatal")
     if fatal.len() > 0u64 {
@@ -424,14 +408,14 @@ priv fn gv_assert_no_fatal(result_text: str, parsed: std.json.Value) needs { std
 }
 
 test "CEF HTTP endpoints return live supervisor status and JSON instead of 503" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestDaemonRuntime } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-gv-cef")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
         gv_prepare_root(root.clone())?
         let port = gv_free_port()?
         let cfg = gv_config(root.clone(), port, .None)
-        let (code, text) = gv_run_daemon_case(root.clone(), port, "cef".clone(), cfg)?
+        let (code, text) = gv_run_daemon_case(root.clone(), port, "cef", cfg)?
         assert code == 0i32
         let parsed = gv_json_parse(text.clone())
         gv_assert_no_fatal(text, parsed.clone())
@@ -454,14 +438,14 @@ test "CEF HTTP endpoints return live supervisor status and JSON instead of 503" 
 }
 
 test "legacy HTTP call_plugin_method reaches the live plugin worker like WS does" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestDaemonRuntime } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-gv-legacy")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
         gv_write_plugin(root.clone(), "ci-echo", "ci-echo", "[]", GV_ECHO_SOURCE)?
         let port = gv_free_port()?
         let cfg = gv_config(root.clone(), port, .None)
-        let (code, text) = gv_run_daemon_case(root.clone(), port, "legacy".clone(), cfg)?
+        let (code, text) = gv_run_daemon_case(root.clone(), port, "legacy", cfg)?
         assert code == 0i32
         let parsed = gv_json_parse(text.clone())
         gv_assert_no_fatal(text, parsed.clone())
@@ -478,7 +462,7 @@ test "legacy HTTP call_plugin_method reaches the live plugin worker like WS does
 }
 
 test "update_status reflects a controller snapshot written after daemon startup" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestDaemonRuntime } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-gv-update")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
@@ -487,7 +471,7 @@ test "update_status reflects a controller snapshot written after daemon startup"
         std.sys.Fs.write(status_path.clone(), std.bytes.of_str("{\"schema\":1,\"outcome\":\"never\"}"))?
         let port = gv_free_port()?
         let cfg = gv_config(root.clone(), port, .Some(status_path))
-        let (code, text) = gv_run_daemon_case(root.clone(), port, "update".clone(), cfg)?
+        let (code, text) = gv_run_daemon_case(root.clone(), port, "update", cfg)?
         assert code == 0i32
         let parsed = gv_json_parse(text.clone())
         gv_assert_no_fatal(text, parsed.clone())
@@ -500,21 +484,21 @@ test "update_status reflects a controller snapshot written after daemon startup"
 }
 
 test "debug plugin hot reload is watched and emits reload events" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestDaemonRuntime } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-gv-watch")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
         gv_write_plugin(root.clone(), "hot-reload", "HotReload", "[\"debug\"]", GV_DEBUG_V1)?
         let port = gv_free_port()?
         let cfg = gv_config(root.clone(), port, .None)
-        let (code, text) = gv_run_daemon_case(root.clone(), port, "watch".clone(), cfg)?
+        let (code, text) = gv_run_daemon_case(root.clone(), port, "watch", cfg)?
         assert code == 0i32
         let parsed = gv_json_parse(text.clone())
         gv_assert_no_fatal(text, parsed.clone())
         let before = gv_json_str(parsed.clone(), "before")
         let event = gv_json_str(parsed.clone(), "event")
         let after = gv_json_str(parsed.clone(), "after")
-        if !before.contains("\"version\":1") || event.len() == 0u64 || !event.contains("HotReload") || !after.contains("\"version\":2") {
+        if gv_reply_result_version(before.clone()) != 1u64 || event.len() == 0u64 || !event.contains("HotReload") || gv_reply_result_version(after.clone()) != 2u64 {
             std.test.fail_msg("debug hot reload missing: before=${before} event=${event} after=${after}")
         }
     }

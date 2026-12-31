@@ -1,0 +1,302 @@
+/// Worker IPC line framing, JSON parsing and startup readiness line decoding.
+namespace daemon
+
+priv fn make_generation_id(plugin_name: str, seq: u64) -> str {
+    "gen-${plugin_name}-${seq}"
+}
+
+priv fn send_all_nonblock(fd: std.os.Fd, mut tx_buf: std.bytes.Bytes, mut tx_off: u64) -> (u64, bool) needs { std.sys.Net } {
+    let dead = false
+    while tx_off < tx_buf.len() {
+        match (try std.sys.Net.send_from(fd, tx_buf, tx_off)) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                tx_off = tx_off + n
+            }
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    break
+                }
+                dead = true
+                break
+            }
+        }
+    }
+    if tx_off >= tx_buf.len() {
+        tx_buf.clear()
+        tx_off = 0u64
+    } else if tx_off > 0u64 && tx_off * 2u64 >= tx_buf.len() {
+        tx_buf.consume(tx_off)
+        tx_off = 0u64
+    }
+    (tx_off, dead)
+}
+
+priv fn find_newline(bytes: [u8]) -> Option<u64> {
+    let at = std.bytes.find_byte(bytes, 0u64, bytes.len(), 10u8)
+    if at < bytes.len() {
+        .Some(at)
+    } else {
+        .None
+    }
+}
+
+/// Result of inspecting the first buffered worker IPC line.
+priv enum LinePeek {
+    Line(str)
+    NeedMore
+    TooLarge
+}
+
+/// Typed inbound worker IPC message after line framing.
+pub enum IpcInbound {
+    Reply(IpcReply)
+    Event(PluginEvent)
+}
+
+priv fn pop_line_bounded(mut rx_buf: std.bytes.Bytes, max_bytes: u64) -> LinePeek {
+    let view = rx_buf.view_of()
+    let nl_opt = find_newline(view)
+    match nl_opt {
+        .Some(nl) => {
+            if nl > max_bytes {
+                return .TooLarge
+            }
+            let text = std.text.from_utf8_lossy(view[0u64..nl]).clone()
+            rx_buf.consume(nl + 1u64)
+            .Line(text)
+        }
+        .None => {
+            if view.len() > max_bytes {
+                .TooLarge
+            } else {
+                .NeedMore
+            }
+        }
+    }
+}
+
+priv fn parse_ipc_error_name(raw: [u8]) -> Option<str> {
+    let p = std.json.Pull.new(raw)
+    match (try p.peek_kind()) {
+        .Ok(kind) => {
+            if !(kind is .Object) {
+                return .None
+            }
+        }
+        .Err(_) => return .None,
+    }
+    match (try p.enter_object()) {
+        .Ok(()) => {}
+        .Err(_) => return .None,
+    }
+    let name: Option<str> = .None
+    loop {
+        let key_opt = match (try p.next_field_key()) {
+            .Ok(k) => k,
+            .Err(_) => return name,
+        }
+        let .Some(key_raw) = key_opt else {
+            break
+        }
+        match (try p.peek_kind()) {
+            .Ok(kind) => {
+                if std.json.key_eq(key_raw, "name") && kind is .Str {
+                    match (try p.read_str()) {
+                        .Ok(s) => name = .Some(s),
+                        .Err(_) => return name,
+                    }
+                } else {
+                    match (try p.skip_value()) {
+                        .Ok(()) => {}
+                        .Err(_) => return name,
+                    }
+                }
+            }
+            .Err(_) => return name,
+        }
+    }
+    name
+}
+
+priv fn parse_ipc_message_core(plugin_name: str, line: [u8]) -> Option<IpcInbound> fails { std.json.Bad } {
+    let p = std.json.Pull.new(line)
+    let root_kind = p.peek_kind()?
+    if !(root_kind is .Object) {
+        p.skip_value()?
+        if !p.at_end() {
+            fail std.json.Bad {
+                at: p.offset()
+                field: .None
+                expected: "end of JSON document"
+                found: .Other
+            }
+        }
+        return .None
+    }
+    p.enter_object()?
+    let msg_type = -999i64
+    let ipc_id = ""
+    let id_bad = false
+    let success = false
+    let have_success = false
+    let success_bad = false
+    let res_json = "null"
+    let error_name = "PluginFailedError"
+    let error_message = ""
+    let event: Option<str> = .None
+    let event_bad = false
+    let args_json = "[]"
+    let args_bad = false
+    loop {
+        let .Some(key_raw) = p.next_field_key()? else {
+            break
+        }
+        let kind = p.peek_kind()?
+        if std.json.key_eq(key_raw, "type") {
+            if kind is .Number {
+                let raw = p.read_raw()?
+                let c = std.json.Cursor.new(raw)
+                match (try c.as_i64()) {
+                    .Ok(v) => msg_type = v,
+                    .Err(_) => {}
+                }
+            } else {
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(key_raw, "id") {
+            if kind is .Str {
+                ipc_id = p.read_str()?
+            } else {
+                id_bad = true
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(key_raw, "success") {
+            if kind is .Bool {
+                success = p.read_bool()?
+                have_success = true
+            } else {
+                success_bad = true
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(key_raw, "res") {
+            let raw = p.read_raw()?
+            res_json = std.text.from_utf8_lossy(raw)
+            if kind is .Str {
+                let c = std.json.Cursor.new(raw)
+                match (try c.as_str()) {
+                    .Ok(s) => error_message = s,
+                    .Err(_) => {}
+                }
+            }
+        } else if std.json.key_eq(key_raw, "error") {
+            let raw = p.read_raw()?
+            if kind is .Object {
+                match parse_ipc_error_name(raw) {
+                    .Some(name) => error_name = name,
+                    .None => {}
+                }
+            }
+        } else if std.json.key_eq(key_raw, "event") {
+            if kind is .Str {
+                event = .Some(p.read_str()?)
+            } else {
+                event_bad = true
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(key_raw, "args") {
+            let raw = p.read_raw()?
+            if kind is .Array {
+                args_json = std.text.from_utf8_lossy(raw)
+            } else {
+                args_bad = true
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    if !p.at_end() {
+        fail std.json.Bad {
+            at: p.offset()
+            field: .None
+            expected: "end of JSON document"
+            found: .Other
+        }
+    }
+    if msg_type == 1i64 {
+        if id_bad || ipc_id.len() == 0u64 || success_bad || !have_success {
+            return .None
+        }
+        return .Some(.Reply(IpcReply {
+            ipc_id,
+            success,
+            res_json,
+            error_name,
+            error_message,
+        }))
+    }
+    if msg_type == 2i64 {
+        if event_bad || args_bad {
+            return .None
+        }
+        let .Some(event_name) = event else {
+            return .None
+        }
+        return .Some(.Event(PluginEvent {
+            plugin: plugin_name.clone(),
+            event: event_name,
+            args_json,
+        }))
+    }
+    .None
+}
+
+priv fn parse_ipc_message_bytes(plugin_name: str, line: [u8]) -> Option<IpcInbound> {
+    let parsed: Option<IpcInbound> = try {
+        parse_ipc_message_core(plugin_name, line)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    parsed
+}
+
+priv fn parse_ipc_message(plugin_name: str, line: str) -> Option<IpcInbound> {
+    parse_ipc_message_bytes(plugin_name, line)
+}
+
+priv fn is_startup_ready(line: str, generation: str) -> Result<bool, str> {
+    let parsed = match (try std.json.Value.parse(line)) {
+        .Ok(v) => v,
+        .Err(_) => return .Ok(false),
+    }
+    let msg_type: i64 = -999i64
+    let gen = ""
+    let status = ""
+    let err_text = ""
+    if parsed is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let v = values[i]
+            if k == "type" {
+                if v.as_i64() is .Some(t) { msg_type = t }
+            } else if k == "generation" {
+                if v is .Str(s) { gen = s.clone() }
+            } else if k == "status" {
+                if v is .Str(s) { status = s.clone() }
+            } else if k == "error" {
+                if v is .Str(s) { err_text = s.clone() }
+            }
+        }
+    }
+    if msg_type == 3i64 && gen == generation {
+        if status == "ready" {
+            return .Ok(true)
+        }
+        if status == "startup_failed" {
+            return .Err(if err_text.len() > 0u64 { err_text } else { "worker startup failed" })
+        }
+    }
+    .Ok(false)
+}

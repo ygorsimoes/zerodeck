@@ -1,0 +1,163 @@
+/// Verified plugin uninstall and ownership-checked journal cleanup.
+namespace daemon
+
+/// Returns true when an install journal at `journal_path` belongs to `dir_name`; absent or foreign
+/// journals are left untouched (foreign identity is never deleted). Inspection/read/parse errors
+/// and a journal carved for a different install identity of the same directory are reported so
+/// uninstall cannot silently skip a journal it could not verify.
+priv fn uninstall_journal_owned(
+    journal_path: str,
+    target_path: str,
+    dir_name: str,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    match lstat_optional(journal_path.clone()) {
+        .Ok(.None) => return .Ok(false),
+        .Ok(.Some(st)) => {
+            if st.kind is .Dir {
+                return .Err("install journal path is a directory")
+            }
+        }
+        .Err(err) => return .Err("cannot inspect install journal: ${storage.io_error_detail(err)}"),
+    }
+    let bytes_res: Result<std.bytes.Bytes, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read_regular_bounded_nofollow(journal_path.clone(), plugins.MAX_INSTALL_JOURNAL_BYTES)?)
+    } catch {
+        err => .Err(err),
+    }
+    let bytes = match move bytes_res {
+        .Ok(b) => b,
+        .Err(err) => {
+            if err.kind is .NotFound {
+                return .Ok(false)
+            }
+            return .Err("cannot read install journal: ${storage.io_error_detail(err)}")
+        }
+    }
+    let journal = match plugins.parse_journal(bytes.view_of(), plugins.MAX_INSTALL_JOURNAL_BYTES) {
+        .Ok(j) => j,
+        .Err(err) => return .Err("cannot parse install journal: ${plugins.InstallError.code(err)}"),
+    }
+    if journal.directory != dir_name {
+        return .Ok(false)
+    }
+    match read_install_identity(target_path) {
+        .Ok(.Some(target_id)) => {
+            if journal.install_id != target_id {
+                return .Err("install journal belongs to another install identity `${journal.install_id}`".clone())
+            }
+        }
+        .Ok(.None) => {}
+        .Err(detail) => return .Err(detail),
+    }
+    .Ok(true)
+}
+
+/// Removes an installed plugin tree, its install journal/parked backups and optionally its data.
+/// Durable removals are verified and any failure is reported as `uninstall_partial_purge`; the
+/// catalog and settings stay unchanged so an idempotent retry can converge.
+priv fn uninstall_plugin_managed(
+    mut coord: CallCoordinator,
+    plugin_name: str,
+    purge_data: bool,
+    now_ns: u64 = 0u64,
+) -> Result<str, (str, str)> needs { std.sys.Fs } {
+    if install_reservation_blocks(coord, plugin_name.clone()) {
+        return .Err(install_reservation_conflict(plugin_name.clone()))
+    }
+    let .Some(plugin) = find_known_plugin(coord, plugin_name.clone()) else {
+        return .Err(("PluginNotFoundError", "plugin `${plugin_name}` is not loaded".clone()))
+    }
+    if install_reservation_blocks(coord, plugin.name.clone()) || install_reservation_blocks(coord, plugin.directory.clone()) {
+        return .Err(install_reservation_conflict(plugin.name.clone()))
+    }
+    let daemon_is_root = match std.os.current_euid() {
+        .Some(uid) => uid == 0u32,
+        .None => true,
+    }
+    match plugins.check_privileged_admin(daemon_is_root, plugin.root_flag, plugin.root_flag, plugin.name.clone()) {
+        .Ok(()) => {}
+        .Err(_) => return .Err(("PluginAdministrationRequiredError", "plugin `${plugin.name}` requires privileged plugin administration: run `zerodeckctl adopt-plugin` as root".clone())),
+    }
+    let plugins_dir = coord.plugins_dir.clone()
+    let dir_name = plugin.directory.clone()
+    let journal_path = "${plugins_dir}/${plugins.journal_file_name(dir_name.clone())}"
+    let target_path = "${plugins_dir}/${dir_name}"
+    match uninstall_journal_owned(journal_path.clone(), target_path.clone(), dir_name.clone()) {
+        .Ok(false) => {}
+        .Ok(true) => {
+            match remove_path_verified(journal_path.clone()) {
+                .Ok(()) => {}
+                .Err(detail) => return .Err(("BackendError", "${CODE_UNINSTALL_PARTIAL_PURGE}: install journal `${journal_path}`: ${detail}")),
+            }
+        }
+        .Err(detail) => return .Err(("BackendError", "${CODE_UNINSTALL_PARTIAL_PURGE}: install journal `${journal_path}`: ${detail}")),
+    }
+    let prefix = ".${dir_name}.previous-"
+    let backups = Vec.new<str>()
+    match (try std.sys.Fs.list(plugins_dir.clone())) {
+        .Ok(entries) => {
+            for i in 0u64..entries.len() {
+                let name = entries[i].clone().name
+                if name.starts_with(prefix) {
+                    backups.push("${plugins_dir}/${name}")
+                }
+            }
+        }
+        .Err(err) => {
+            if !(err.kind is .NotFound) {
+                return .Err(("BackendError", "${CODE_UNINSTALL_PARTIAL_PURGE}: cannot list plugin backups: ${storage.io_error_detail(err)}"))
+            }
+        }
+    }
+    let backup_failures = Vec.new<str>()
+    for b in backups {
+        match remove_path_verified(b.clone()) {
+            .Ok(()) => {}
+            .Err(detail) => backup_failures.push("`${b}`: ${detail}"),
+        }
+    }
+    if !backup_failures.is_empty() {
+        return .Err(("BackendError", "${CODE_UNINSTALL_PARTIAL_PURGE}: ${std.text.join(backup_failures, "; ")}"))
+    }
+    match remove_path_verified(target_path.clone()) {
+        .Ok(()) => {}
+        .Err(detail) => return .Err(("BackendError", "${CODE_UNINSTALL_PARTIAL_PURGE}: plugin tree `${plugins_dir}/${dir_name}`: ${detail}")),
+    }
+    if purge_data {
+        let data_failures = Vec.new<str>()
+        if coord.settings_dir.len() > 0u64 {
+            let path = "${coord.settings_dir}/${dir_name}"
+            match remove_path_verified(path.clone()) {
+                .Ok(()) => {}
+                .Err(detail) => data_failures.push("`${path}`: ${detail}"),
+            }
+        }
+        if coord.data_dir.len() > 0u64 {
+            let path = "${coord.data_dir}/${dir_name}"
+            match remove_path_verified(path.clone()) {
+                .Ok(()) => {}
+                .Err(detail) => data_failures.push("`${path}`: ${detail}"),
+            }
+        }
+        if !data_failures.is_empty() {
+            return .Err(("BackendError", "${CODE_UNINSTALL_PARTIAL_PURGE}: ${std.text.join(data_failures, "; ")}"))
+        }
+    }
+    let prepared = prepare_strip_plugin_settings(coord, plugin.name.clone())
+    let persisted_settings = prepared.valid_root
+    if prepared.valid_root {
+        match write_loader_settings_json(coord.settings_dir.clone(), prepared.settings_json.clone()) {
+            .Ok(()) => {}
+            .Err(err) => return .Err(err),
+        }
+    }
+    commit_prepared_strip(mut coord, prepared)
+    if persisted_settings {
+        coord.complete_pending_settings_acks(now_ns, coord.settings_revision, true, "")
+    }
+    remove_plugin_entry(mut coord, dir_name.clone())
+    // In-flight RPCs are cancelled only after the durable purge, settings persistence, and catalog
+    // removal committed so a partial purge failure leaves the plugin installed and responsive.
+    coord.discard_and_queue_outputs(now_ns, plugin.name.clone())
+    .Ok("true")
+}

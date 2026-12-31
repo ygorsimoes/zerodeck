@@ -1,0 +1,250 @@
+/// Interrupted plugin install journal recovery and legacy parked-tree reconciliation.
+namespace daemon
+
+priv fn install_state_exists(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    match lstat_optional(path.clone()) {
+        .Ok(.Some(_)) => .Ok(true),
+        .Ok(.None) => .Ok(false),
+        .Err(err) => .Err("cannot inspect `${path}`: ${storage.io_error_detail(err)}"),
+    }
+}
+
+priv fn read_install_identity(target: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let path = "${target}/${plugins.INSTALL_ID_FILE}"
+    match lstat_optional(path.clone()) {
+        .Ok(.Some(_)) => {}
+        .Ok(.None) => return .Ok(.None),
+        .Err(err) => return .Err("cannot inspect plugin install identity: ${storage.io_error_detail(err)}"),
+    }
+    let bytes_res: Result<std.bytes.Bytes, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read_regular_bounded_nofollow(path.clone(), 256u64)?)
+    } catch {
+        err => .Err(err),
+    }
+    let bytes = match move bytes_res {
+        .Ok(b) => b,
+        .Err(err) => {
+            if err.kind is .NotFound {
+                return .Ok(.None)
+            }
+            return .Err("cannot read plugin install identity: ${storage.io_error_detail(err)}")
+        }
+    }
+    match (try std.bytes.to_str(bytes.view_of())) {
+        .Ok(text) => {
+            let trimmed = text.trim().clone()
+            if trimmed.len() > 0u64 && trimmed.len() <= plugins.MAX_INSTALL_ID_LEN {
+                .Ok(.Some(trimmed))
+            } else {
+                .Ok(.None)
+            }
+        }
+        .Err(_) => .Err("plugin install identity is not valid UTF-8"),
+    }
+}
+
+/// Reconciles interrupted install journals under `plugins_dir` using the pure `plugins.recover`
+/// state machine before discovery. Confirmed journals finish cleanup; unconfirmed candidates roll
+/// back only when their `.zerodeck-install-id` matches; stale published journals beside an
+/// already-restored tree converge; unreferenced legacy parked trees are restored by the pure
+/// `plugins.reconcile_legacy` policy. Ambiguous state still fails closed.
+priv fn reconcile_plugin_installations(plugins_dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    match lstat_optional(plugins_dir.clone()) {
+        .Ok(.None) => return .Ok(()),
+        .Ok(.Some(_)) => {}
+        .Err(err) => return .Err("cannot inspect plugins directory: ${storage.io_error_detail(err)}"),
+    }
+    let entries = match (try std.sys.Fs.list(plugins_dir.clone())) {
+        .Ok(list) => list,
+        .Err(err) => return .Err("cannot list plugins directory: ${storage.io_error_detail(err)}"),
+    }
+    let prefix = plugins.INSTALL_JOURNAL_PREFIX
+    let suffix = plugins.INSTALL_JOURNAL_SUFFIX
+    let referenced_backups = Vec.new<str>()
+    for i in 0u64..entries.len() {
+        let name = entries[i].clone().name
+        if !name.starts_with(prefix) || !name.ends_with(suffix) {
+            continue
+        }
+        let journal_path = "${plugins_dir}/${name}"
+        let bytes_res: Result<std.bytes.Bytes, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.read_regular_bounded_nofollow(journal_path.clone(), plugins.MAX_INSTALL_JOURNAL_BYTES)?)
+        } catch {
+            err => .Err(err)
+        }
+        let bytes = match move bytes_res {
+            .Ok(b) => b,
+            .Err(err) => return .Err("cannot read install journal `${name}`: ${storage.io_error_detail(err)}"),
+        }
+        let journal = match plugins.parse_journal(bytes.view_of(), plugins.MAX_INSTALL_JOURNAL_BYTES) {
+            .Ok(j) => j,
+            .Err(err) => return .Err("invalid install journal `${name}`: ${plugins.InstallError.code(err)}"),
+        }
+        if journal.previous is .Some(prev) {
+            referenced_backups.push(prev.clone())
+        }
+        let target = "${plugins_dir}/${journal.directory}"
+        let previous: Option<str> = match journal.previous.clone() {
+            .Some(p) => .Some("${plugins_dir}/${p}"),
+            .None => .None,
+        }
+        let target_exists = match install_state_exists(target.clone()) {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg),
+        }
+        let target_install_id: Option<str> = if target_exists {
+            match read_install_identity(target.clone()) {
+                .Ok(v) => v,
+                .Err(msg) => return .Err(msg),
+            }
+        } else {
+            .None
+        }
+        let previous_exists = match previous.clone() {
+            .Some(p) => match install_state_exists(p) {
+                .Ok(v) => v,
+                .Err(msg) => return .Err(msg),
+            },
+            .None => false,
+        }
+        let disk = plugins.DiskState {
+            target_exists,
+            target_install_id,
+            previous_exists,
+        }
+        match plugins.recover(journal, disk) {
+            .CleanupConfirmed { remove_previous, remove_journal } => {
+                let previous_clean = true
+                if remove_previous {
+                    if previous is .Some(p) {
+                        match remove_path_checked(p) {
+                            .Ok(()) => {}
+                            .Err(_) => previous_clean = false,
+                        }
+                    }
+                }
+                // Keep the confirmed journal when parked-tree cleanup failed so a later boot
+                // retries without treating the committed install as ambiguous.
+                if remove_journal && previous_clean {
+                    remove_path_quiet(journal_path.clone())
+                }
+            }
+            .RemoveTargetAndRestorePrevious => {
+                match remove_path_checked(target.clone()) {
+                    .Ok(()) => {}
+                    .Err(err) => return .Err("cannot remove unconfirmed plugin tree: ${storage.io_error_detail(err)}"),
+                }
+                if previous is .Some(p) {
+                    match (try std.sys.Fs.rename_os(std.path.OsPath.from_str(p), std.path.OsPath.from_str(target.clone()))) {
+                        .Ok(()) => {}
+                        .Err(err) => return .Err("cannot restore parked plugin tree: ${storage.io_error_detail(err)}"),
+                    }
+                }
+                remove_path_quiet(journal_path.clone())
+            }
+            .RestorePreviousAndRemoveJournal => {
+                if previous is .Some(p) {
+                    match (try std.sys.Fs.rename_os(std.path.OsPath.from_str(p), std.path.OsPath.from_str(target.clone()))) {
+                        .Ok(()) => {}
+                        .Err(err) => return .Err("cannot restore parked plugin tree: ${storage.io_error_detail(err)}"),
+                    }
+                }
+                remove_path_quiet(journal_path.clone())
+            }
+            .RemoveCandidateAndJournal => {
+                match remove_path_checked(target.clone()) {
+                    .Ok(()) => {}
+                    .Err(err) => return .Err("cannot remove unconfirmed plugin tree: ${storage.io_error_detail(err)}"),
+                }
+                remove_path_quiet(journal_path.clone())
+            }
+            .RemoveJournalKeepTarget => {
+                remove_path_quiet(journal_path.clone())
+            }
+            .RemoveJournal => {
+                remove_path_quiet(journal_path.clone())
+            }
+            .FailAmbiguous { reason } => {
+                return .Err("ambiguous plugin install state for `${journal.directory}`: ${reason}")
+            }
+        }
+    }
+    // Interrupted hidden extraction/download leftovers are never loadable plugins.
+    let again = match (try std.sys.Fs.list(plugins_dir.clone())) {
+        .Ok(l) => l,
+        .Err(_) => return .Ok(()),
+    }
+    for i in 0u64..again.len() {
+        let name = again[i].clone().name
+        if name.starts_with(".zerodeck-install-") && name.ends_with(".extract-staging") {
+            remove_path_quiet("${plugins_dir}/${name}")
+        } else if name.starts_with(".download-") && name.ends_with(".zip") {
+            remove_path_quiet("${plugins_dir}/${name}")
+        }
+    }
+    // Restore unreferenced legacy `.<dir>.previous-*` parked trees via the pure policy.
+    let parked_dirs = Vec.new<str>()
+    let parked_groups = Vec.new<Vec<str>>()
+    for i in 0u64..again.len() {
+        let name = again[i].clone().name
+        if !name.starts_with(".") {
+            continue
+        }
+        let sep_opt: Option<u64> = try {
+            .Some(name.find(".previous-")?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        let .Some(sep) = sep_opt else {
+            continue
+        }
+        if sep <= 1u64 {
+            continue
+        }
+        let directory = name[1u64..sep].clone()
+        let referenced = false
+        for r in referenced_backups.clone() {
+            if r == name {
+                referenced = true
+            }
+        }
+        if referenced {
+            continue
+        }
+        let path = "${plugins_dir}/${name}"
+        let group_idx: Option<u64> = .None
+        for j in 0u64..parked_dirs.len() {
+            if parked_dirs[j] == directory {
+                group_idx = .Some(j)
+            }
+        }
+        match group_idx {
+            .Some(j) => parked_groups[j].push(path),
+            .None => {
+                parked_dirs.push(directory)
+                let group = Vec.new<str>()
+                group.push(path)
+                parked_groups.push(group)
+            }
+        }
+    }
+    for i in 0u64..parked_dirs.len() {
+        let directory = parked_dirs[i].clone()
+        let items = parked_groups[i].clone()
+        let target = "${plugins_dir}/${directory}"
+        let target_exists = match install_state_exists(target.clone()) {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg),
+        }
+        match plugins.reconcile_legacy(target_exists, items.len()) {
+            .RestoreSingleBackup => {
+                match (try std.sys.Fs.rename_os(std.path.OsPath.from_str(items[0u64].clone()), std.path.OsPath.from_str(target.clone()))) {
+                    .Ok(()) => {}
+                    .Err(err) => return .Err("cannot restore parked plugin tree: ${storage.io_error_detail(err)}"),
+                }
+            }
+            .Nothing | .PreserveBesideTarget | .PreserveMultiple => {}
+        }
+    }
+    .Ok(())
+}

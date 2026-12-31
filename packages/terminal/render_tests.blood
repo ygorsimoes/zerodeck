@@ -57,7 +57,7 @@ fn render_sample(width: u64, height: u64, colored: bool) -> Machine {
         .Ok(q) => m.set_qam(.Ready(q)),
         .Err(_) => {}
     }
-    m.set_logs(.Ready("line 0\nline 1\nline 2\nline 3\nline 4".clone()))
+    m.set_logs(.Ready("line 0\nline 1\nline 2\nline 3\nline 4"))
     match parse_plugins(R_PLUGINS.clone()) {
         .Ok(p) => m.set_plugins(p),
         .Err(_) => {}
@@ -79,7 +79,7 @@ fn fixture(name: str) -> str needs { std.sys.Fs } {
 
 test "golden UI snapshot at 80x24 matches the fixture" {
     provide { std.sys.SystemFs } {
-        let expected = fixture("ui_80x24.txt".clone())
+        let expected = fixture("ui_80x24.txt")
         let actual = render_plain(render_sample(80u64, 24u64, true), CommandContext.default())
         assert actual == expected
     }
@@ -87,7 +87,7 @@ test "golden UI snapshot at 80x24 matches the fixture" {
 
 test "golden UI snapshot at 120x40 matches the fixture" {
     provide { std.sys.SystemFs } {
-        let expected = fixture("ui_120x40.txt".clone())
+        let expected = fixture("ui_120x40.txt")
         let actual = render_plain(render_sample(120u64, 40u64, true), CommandContext.default())
         assert actual == expected
     }
@@ -142,7 +142,7 @@ test "qam tab renders authorization, ready and failed states" {
     let text = render_plain(m.clone(), CommandContext.default())
     assert text.contains("Authorization required")
     assert text.contains("Press Enter to query QAM status via sudo.")
-    m.set_qam(.Failed("permission denied".clone()))
+    m.set_qam(.Failed("permission denied"))
     let text = render_plain(m, CommandContext.default())
     assert text.contains("Failed to load QAM")
     assert text.contains("permission denied")
@@ -233,11 +233,11 @@ test "loading, failed, unavailable and narrow layouts stay readable" {
     let m = Machine.with_theme_size(Theme.color(), 100u64, 30u64)
     let text = render_plain(m.clone(), CommandContext.default())
     assert text.contains("Loading status")
-    m.set_status(.Failed("permission denied".clone()))
+    m.set_status(.Failed("permission denied"))
     let text = render_plain(m.clone(), CommandContext.default())
     assert text.contains("Failed to load status")
     assert text.contains("permission denied")
-    m.set_status(.Ready(StatusView.unavailable("public snapshot missing".clone())))
+    m.set_status(.Ready(StatusView.unavailable("public snapshot missing")))
     let text = render_plain(m.clone(), CommandContext.default())
     assert text.contains("Status unavailable")
     assert text.contains("public snapshot missing")

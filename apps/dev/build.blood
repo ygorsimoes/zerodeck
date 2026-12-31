@@ -1,0 +1,1030 @@
+/// Preflight checks, build plan, Blood/Docker execution, pure-Blood frontend staging
+/// (no `tar`), demo plugin copy and dev-home generation.
+namespace dev
+
+/// Prepared build output metadata passed from `prepare_all` to `launch_daemon`.
+pub struct PreparedState {
+    pub runtime: str,
+    pub python_bin: str,
+    pub frontend_dir: str,
+    pub frontend_expected: bool,
+    pub stats: BuildStats,
+}
+
+/// Excluded root/frontend build outputs matching `scripts/lib/dev-build.sh`.
+pub fn frontend_root_inputs(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let base: [str; 6] = [
+        "package.json",
+        "pnpm-workspace.yaml",
+        "pnpm-lock.yaml",
+        "tsconfig.base.json",
+        "tools/blood/toolchain.env",
+        "tools/node-toolchain.env",
+    ]
+    let out: Vec<str> = []
+    for rel in base {
+        if is_file(std.path.join(root.clone(), rel)) {
+            out.push(rel.clone())
+        }
+    }
+    match (try std.sys.Fs.list(root.clone())) {
+        .Ok(entries) => {
+            for e in entries {
+                if e.kind is .File
+                    && e.name != "tsconfig.base.json"
+                    && std.text.starts_with(e.name.clone(), "tsconfig")
+                    && std.text.ends_with(e.name.clone(), ".json")
+                {
+                    out.push(e.name.clone())
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    out.sort()
+    out
+}
+
+priv fn collect_files_recursive(
+    base_root: str,
+    abs_dir: str,
+    rel_prefix: str,
+    skip_py: bool,
+    skip_fe_excludes: bool,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = match (try std.sys.Fs.list(abs_dir.clone())) {
+        .Ok(e) => e,
+        .Err(_) => return,
+    }
+    for e in entries {
+        if skip_py && (e.name == "__pycache__" || std.text.ends_with(e.name.clone(), ".pyc")) {
+            continue
+        }
+        if skip_fe_excludes {
+            if std.text.ends_with(e.name.clone(), ".tsbuildinfo") {
+                continue
+            }
+            if rel_prefix == "frontend" && is_frontend_excluded_dir(e.name.clone()) {
+                continue
+            }
+        }
+        let child_abs: str = std.path.join(abs_dir.clone(), e.name.clone())
+        let child_rel: str = if rel_prefix.len > 0u64 {
+            "${rel_prefix}/${e.name}"
+        } else {
+            e.name.clone()
+        }
+        if e.kind is .Dir {
+            collect_files_recursive(base_root.clone(), child_abs, child_rel, skip_py, skip_fe_excludes, mut out)
+        } else if e.kind is .File || e.kind is .Symlink {
+            out.push(child_rel)
+        }
+    }
+}
+
+/// Lists sorted relative input paths that invalidate Blood binary builds.
+pub fn blood_input_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for sub in ["apps", "packages"] {
+        let dir: str = std.path.join(root.clone(), sub)
+        if is_dir(dir.clone()) {
+            collect_files_recursive(root.clone(), dir, sub, true, false, mut out)
+        }
+    }
+    for single in ["workspace.blood", "package.lock"] {
+        if is_file(std.path.join(root.clone(), single)) {
+            out.push(single.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Lists sorted relative input paths that invalidate the built frontend bundle.
+pub fn frontend_input_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = frontend_root_inputs(root.clone())
+    let fe_dir: str = std.path.join(root.clone(), "frontend")
+    if is_dir(fe_dir.clone()) {
+        collect_files_recursive(root, fe_dir, "frontend", false, true, mut out)
+    }
+    out.sort()
+    out
+}
+
+/// Recursively copies a directory tree using `std.sys.Fs` (no `tar` or `cp -R`).
+pub fn copy_tree_recursive(src: str, dst: str, exclude_fe_roots: bool, depth: u64) -> Result<(), str> needs {
+    std.sys.Fs
+} {
+    match (try std.sys.Fs.make_dir_all(dst.clone())) {
+        .Ok(_) => {}
+        .Err(e) => return .Err("mkdir ${dst}: ${e.kind}"),
+    }
+    let entries: Vec<std.sys.DirEntry> = match (try std.sys.Fs.list(src.clone())) {
+        .Ok(e) => e,
+        .Err(e) => return .Err("list ${src}: ${e.kind}"),
+    }
+    for e in entries {
+        if exclude_fe_roots {
+            if std.text.ends_with(e.name.clone(), ".tsbuildinfo") {
+                continue
+            }
+            if depth == 0u64 && is_frontend_excluded_dir(e.name.clone()) {
+                continue
+            }
+        }
+        let s_path: str = std.path.join(src.clone(), e.name.clone())
+        let d_path: str = std.path.join(dst.clone(), e.name.clone())
+        if e.kind is .Dir {
+            copy_tree_recursive(s_path, d_path, exclude_fe_roots, depth + 1u64)?
+        } else if e.kind is .Symlink {
+            let target: str = match (try std.sys.Fs.read_link(s_path.clone())) {
+                .Ok(t) => t,
+                .Err(err) => return .Err("readlink ${s_path}: ${err.kind}"),
+            }
+            let _ = try std.sys.Fs.remove(d_path.clone())
+            match (try std.sys.Fs.symlink(target, d_path.clone())) {
+                .Ok(_) => {}
+                .Err(err) => return .Err("symlink ${d_path}: ${err.kind}"),
+            }
+        } else if e.kind is .File {
+            let data: Vec<u8> = match (try std.sys.Fs.read(s_path.clone())) {
+                .Ok(b) => b,
+                .Err(err) => return .Err("read ${s_path}: ${err.kind}"),
+            }
+            match (try std.sys.Fs.write(d_path.clone(), data)) {
+                .Ok(_) => {}
+                .Err(err) => return .Err("write ${d_path}: ${err.kind}"),
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Stages frontend sources into `stage` using pure `std.sys.Fs` copies (no `tar`).
+pub fn stage_frontend_sources(root: str, stage: str) -> Result<(), str> needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(stage.clone())
+    match (try std.sys.Fs.make_dir_all(stage.clone())) {
+        .Ok(_) => {}
+        .Err(e) => return .Err("mkdir ${stage}: ${e.kind}"),
+    }
+    for rel in frontend_root_inputs(root.clone()) {
+        let src: str = std.path.join(root.clone(), rel.clone())
+        let dst: str = std.path.join(stage.clone(), rel)
+        let parent: str = parent_dir(dst.clone())
+        match (try std.sys.Fs.make_dir_all(parent.clone())) {
+            .Ok(_) => {}
+            .Err(e) => return .Err("mkdir ${parent}: ${e.kind}"),
+        }
+        let data: Vec<u8> = match (try std.sys.Fs.read(src.clone())) {
+            .Ok(b) => b,
+            .Err(e) => return .Err("read ${src}: ${e.kind}"),
+        }
+        match (try std.sys.Fs.write(dst.clone(), data)) {
+            .Ok(_) => {}
+            .Err(e) => return .Err("write ${dst}: ${e.kind}"),
+        }
+    }
+    let fe_src: str = std.path.join(root, "frontend")
+    let fe_dst: str = std.path.join(stage, "frontend")
+    copy_tree_recursive(fe_src, fe_dst, true, 0u64)
+}
+
+/// Computes the cache identity header using `packages/platform/hash` SHA-256 fingerprints.
+pub fn compute_cache_identity(root: str, pins: ToolchainPins, runtime: str) -> str needs {
+    std.sys.Fs, std.sys.Process
+} {
+    let os_arch: str = match run_captured("uname", ["-sm"], .None) {
+        .Ok((0i32, out, _)) => {
+            let trimmed: str = std.text.trim(out)
+            let replaced: str = std.text.replace(trimmed, " ", "/")
+            if replaced.len > 0u64 { replaced } else { "unknown/unknown" }
+        }
+        _ => "unknown/unknown",
+    }
+    let blood_fp: str = file_fingerprint(std.path.join(root.clone(), "tools/blood/toolchain.env"))
+    let node_fp: str = file_fingerprint(std.path.join(root.clone(), "tools/node-toolchain.env"))
+    format_cache_identity(
+        normalize_lexical_path(root),
+        pins.blood_version,
+        os_arch,
+        runtime,
+        pins.blood_image,
+        blood_fp,
+        node_fp,
+    )
+}
+
+priv fn file_mtime_ns(path: str) -> u64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => if st.modified.ns >= 0i64 { st.modified.ns.to_u64() } else { 0u64 },
+        .Err(_) => 0u64,
+    }
+}
+
+priv fn write_text_atomic(path: str, content: str) -> Result<(), str> needs { std.sys.Fs } {
+    let parent: str = parent_dir(path.clone())
+    match (try std.sys.Fs.make_dir_all(parent.clone())) {
+        .Ok(_) => {}
+        .Err(e) => return .Err("mkdir ${parent}: ${e.kind}"),
+    }
+    let tmp: str = "${path}.tmp"
+    match (try std.sys.Fs.write(tmp.clone(), std.bytes.of_str(content))) {
+        .Ok(_) => {}
+        .Err(e) => return .Err("write ${tmp}: ${e.kind}"),
+    }
+    match (try std.sys.Fs.rename(tmp.clone(), path.clone())) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => {
+            let _ = try std.sys.Fs.remove(tmp)
+            .Err("rename ${path}: ${e.kind}")
+        }
+    }
+}
+
+/// Computes the build plan for `zerodeckd`, `zerodeck`, `zerodeckctl`.
+pub fn compute_blood_build_plan(
+    paths: DevPaths,
+    pins: ToolchainPins,
+    runtime: str,
+    force_rebuild: bool,
+) -> (Vec<BuildTarget>, str) needs { std.sys.Fs, std.sys.Process } {
+    let inputs: Vec<str> = blood_input_files(paths.root.clone())
+    let id_block: str = compute_cache_identity(paths.root.clone(), pins, runtime)
+    let manifest_content: str = format_manifest(id_block, inputs.view_of())
+    let manifest_path: str = std.path.join(paths.home_dir.clone(), "bin/blood-build.inputs")
+    let manifest_changed: bool = true
+    let latest_ns: u64 = 0u64
+    if !force_rebuild {
+        match read_text_opt(manifest_path) {
+            .Some(stored) => {
+                if stored == manifest_content {
+                    manifest_changed = false
+                }
+            }
+            .None => {}
+        }
+        for rel in inputs {
+            let m: u64 = file_mtime_ns(std.path.join(paths.root.clone(), rel))
+            if m > latest_ns {
+                latest_ns = m
+            }
+        }
+    }
+    let specs: [(str, str); 3] = [
+        ("zerodeckd", "daemon.main"),
+        ("zerodeck", "zerodeck_cli.main"),
+        ("zerodeckctl", "controller.main"),
+    ]
+    let targets: Vec<BuildTarget> = []
+    for (name, entry) in specs {
+        let out_path: str = std.path.join(paths.home_dir.clone(), "bin/${name}")
+        let out_exists: bool = is_file(out_path.clone())
+        let out_mtime: u64 = if out_exists { file_mtime_ns(out_path) } else { 0u64 }
+        let rebuild: bool = force_rebuild || !out_exists || manifest_changed || latest_ns > out_mtime
+        targets.push(BuildTarget { name: name.clone(), main_entry: entry.clone(), rebuild })
+    }
+    (targets, manifest_content)
+}
+
+/// Acquires an exclusive advisory lock on `paths.lock_path` using native `std.sys.Fs.lock`.
+pub fn acquire_cache_lock(paths: DevPaths) -> Result<std.os.Fd, (str, str)> needs { std.sys.Fs } {
+    match (try std.sys.Fs.make_dir_all(paths.cache_host.clone())) {
+        .Ok(_) => {}
+        .Err(e) => {
+            return .Err((
+                "cannot create Blood cache ${paths.cache_host}: ${e.kind}",
+                "set ZERODECK_BLOOD_CACHE to a writable directory",
+            ))
+        }
+    }
+    if !is_file(paths.lock_path.clone()) {
+        match (try std.sys.Fs.write(paths.lock_path.clone(), std.bytes.of_str(""))) {
+            .Ok(_) => {}
+            .Err(e) => {
+                return .Err((
+                    "cannot create build lock ${paths.lock_path}: ${e.kind}",
+                    "check write permission on ${paths.cache_parent} or set ZERODECK_BLOOD_CACHE=<writable-dir>",
+                ))
+            }
+        }
+    }
+    let fd: std.os.Fd = match (try std.sys.Fs.open(paths.lock_path.clone(), std.sys.OpenHow.Read)) {
+        .Ok(f) => f,
+        .Err(e) => {
+            return .Err((
+                "cannot open build lock ${paths.lock_path}: ${e.kind}",
+                "check write permission on ${paths.cache_parent} or set ZERODECK_BLOOD_CACHE=<writable-dir>",
+            ))
+        }
+    }
+    match (try std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)) {
+        .Ok(_) => .Ok(fd),
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            .Err((
+                "cannot lock ${paths.lock_path}: ${e.kind}",
+                "retry once the other ./scripts/dev finishes",
+            ))
+        }
+    }
+}
+
+/// Executes a Blood command natively or inside the pinned Blood Docker image.
+pub fn run_blood(
+    runtime: str,
+    paths: DevPaths,
+    pins: ToolchainPins,
+    blood_args: [str],
+) -> Result<u8, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if runtime == "native" {
+        let blood_bin: str = "blood"
+        let use_user_store: bool = false
+        let on_path_ok: bool = match std.sys.which("blood", .BinaryOnly) {
+            .Some(found) => match run_captured(found, ["--version"], .None) {
+                .Ok((_, out, _)) => {
+                    let ls: Vec<str> = split_lines(out)
+                    ls.len() > 0u64 && version_token_from_line(ls[0u64].clone()) == pins.blood_version
+                }
+                _ => false,
+            },
+            .None => false,
+        }
+        if !on_path_ok && is_executable_file(paths.user_blood_bin.clone()) && is_dir(paths.user_blood_store.clone()) {
+            blood_bin = paths.user_blood_bin.clone()
+            use_user_store = true
+        }
+        let cmd = std.sys.command(blood_bin)
+        for a in blood_args {
+            std.sys.arg(mut cmd, a.clone())
+        }
+        std.sys.in_dir(mut cmd, paths.root)
+        if use_user_store {
+            let env_entries: Vec<str> = []
+            for pair in std.sys.Env.vars() {
+                if pair.0.len > 0u64 && pair.0 != "BLOOD_STD_STORE" {
+                    env_entries.push("${pair.0}=${pair.1}")
+                }
+            }
+            env_entries.push("BLOOD_STD_STORE=${paths.user_blood_store}")
+            cmd.env = .Some(env_entries)
+        }
+        let opts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Inherit,
+            stdout: std.sys.Stream.Inherit,
+            stderr: std.sys.Stream.Inherit,
+            own_group: false,
+            reset_sigpipe: true,
+        }
+        let child = match (try std.sys.spawn_io(cmd, opts)) {
+            .Ok(c) => c,
+            .Err(e) => return .Err("cannot spawn blood: ${e.kind}"),
+        }
+        match (try child.wait()) {
+            .Ok(status) => {
+                let code: u8 = match status {
+                    .Code { code } => code,
+                    .Signal { number } => 128u8 + number,
+                    .Unknown => 1u8,
+                }
+                .Ok(code)
+            }
+            .Err(e) => .Err("wait blood: ${e.kind}"),
+        }
+    } else {
+        let uid_gid: str = get_uid_gid()
+        let args: Vec<str> = [
+            "run", "--rm", "--user", uid_gid,
+            "-e", "HOME=/home/dev",
+            "-e", "BLOOD_CACHE_DIR=/home/dev/.cache/blood",
+            "-v", "${paths.root}:/workspace",
+            "-v", "${paths.home_dir}:/dev-home",
+            "-v", "${paths.cache_host}:/home/dev/.cache/blood",
+            "-w", "/workspace",
+            pins.blood_image.clone(),
+            "blood",
+        ]
+        for a in blood_args {
+            args.push(a.clone())
+        }
+        run_inherited("docker", args.view_of(), .None)
+    }
+}
+
+priv fn run_pnpm_cmd(
+    use_user_fe: bool,
+    paths: DevPaths,
+    args: [str],
+    cwd: Option<str>,
+) -> Result<u8, str> needs { std.sys.Env, std.sys.Process } {
+    if !use_user_fe {
+        return run_inherited("pnpm", args, cwd)
+    }
+    let pnpm_bin: str = std.path.join(paths.user_pnpm_prefix.clone(), "bin/pnpm")
+    let node_bin_dir: str = std.path.join(paths.user_node_dir.clone(), "bin")
+    let cmd = std.sys.command(pnpm_bin)
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    match cwd {
+        .Some(dir) => std.sys.in_dir(mut cmd, dir),
+        .None => {}
+    }
+    let cur_path: str = std.sys.Env.var("PATH") ?? ""
+    let next_path: str = if cur_path.len > 0u64 {
+        "${node_bin_dir}:${cur_path}"
+    } else {
+        node_bin_dir
+    }
+    let env_entries: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        if pair.0.len > 0u64 && pair.0 != "PATH" {
+            env_entries.push("${pair.0}=${pair.1}")
+        }
+    }
+    env_entries.push("PATH=${next_path}")
+    cmd.env = .Some(env_entries)
+    let sopts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child = match (try std.sys.spawn_io(cmd, sopts)) {
+        .Ok(c) => c,
+        .Err(e) => return .Err("cannot spawn pnpm: ${e.kind}"),
+    }
+    match (try child.wait()) {
+        .Ok(status) => {
+            let code: u8 = match status {
+                .Code { code } => code,
+                .Signal { number } => 128u8 + number,
+                .Unknown => 1u8,
+            }
+            .Ok(code)
+        }
+        .Err(e) => .Err("wait pnpm: ${e.kind}"),
+    }
+}
+
+/// Runs a binary built into `<home>/bin/` natively or inside the pinned Blood Docker image.
+pub fn run_dev_tool(
+    runtime: str,
+    paths: DevPaths,
+    pins: ToolchainPins,
+    tool_path: str,
+    tool_args: [str],
+) -> Result<u8, str> needs { std.sys.Process } {
+    if runtime == "native" {
+        run_inherited(tool_path, tool_args, .Some(paths.root.clone()))
+    } else {
+        let uid_gid: str = get_uid_gid()
+        let args: Vec<str> = [
+            "run", "--rm", "--user", uid_gid,
+            "-e", "HOME=/home/dev",
+            "-e", "BLOOD_CACHE_DIR=/home/dev/.cache/blood",
+            "-v", "${paths.root}:/workspace",
+            "-v", "${paths.home_dir}:/dev-home",
+            "-v", "${paths.cache_host}:/home/dev/.cache/blood",
+            "-w", "/workspace",
+            pins.blood_image.clone(),
+            tool_path.clone(),
+        ]
+        for a in tool_args {
+            args.push(a.clone())
+        }
+        run_inherited("docker", args.view_of(), .None)
+    }
+}
+
+priv fn get_uid_gid() -> str needs { std.sys.Process } {
+    let uid: str = match run_captured("id", ["-u"], .None) {
+        .Ok((0i32, out, _)) => std.text.trim(out),
+        _ => "1000",
+    }
+    let gid: str = match run_captured("id", ["-g"], .None) {
+        .Ok((0i32, out, _)) => std.text.trim(out),
+        _ => "1000",
+    }
+    "${uid}:${gid}"
+}
+
+/// Ensures the pinned Blood Docker image exists locally when running in Docker mode.
+pub fn ensure_blood_image(
+    style: TermStyle,
+    runtime: str,
+    paths: DevPaths,
+    pins: ToolchainPins,
+    mut stats: BuildStats,
+) -> Result<(), (str, str)> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if runtime != "docker" {
+        return .Ok(())
+    }
+    if docker_image_present(pins.blood_image.clone()) {
+        return .Ok(())
+    }
+    print_err("dev: building pinned Blood image ${pins.blood_image} from tools/blood/Dockerfile (about 1.5 GB)...")
+    let start_ns: u64 = std.sys.Clock.now()
+    let uid: str = match run_captured("id", ["-u"], .None) {
+        .Ok((0i32, out, _)) => std.text.trim(out),
+        _ => "1000",
+    }
+    let gid: str = match run_captured("id", ["-g"], .None) {
+        .Ok((0i32, out, _)) => std.text.trim(out),
+        _ => "1000",
+    }
+    let rc: u8 = match run_inherited(
+        "docker",
+        [
+            "build",
+            "--build-arg", "DEV_UID=${uid}",
+            "--build-arg", "DEV_GID=${gid}",
+            "-t", pins.blood_image.clone(),
+            "-f", std.path.join(paths.root.clone(), "tools/blood/Dockerfile"),
+            std.path.join(paths.root, "tools/blood"),
+        ],
+        .None,
+    ) {
+        .Ok(c) => c,
+        .Err(e) => return .Err((e, "check network access and tools/blood/Dockerfile")),
+    }
+    if rc != 0u8 {
+        return .Err((
+            "failed to build Blood image ${pins.blood_image}",
+            "check network access and tools/blood/Dockerfile, or install Blood ${pins.blood_version} on PATH",
+        ))
+    }
+    let elapsed_ms: u64 = (std.sys.Clock.now() - start_ns) / 1_000_000u64
+    stats.image_time_ms = stats.image_time_ms + elapsed_ms
+    if style.is_tty {
+        ui_stage(style, "Blood image build: ${format_duration_ms(elapsed_ms)}")
+    }
+    .Ok(())
+}
+
+/// Ensures the lightweight frontend-build Docker image exists locally.
+pub fn ensure_frontend_image(
+    style: TermStyle,
+    paths: DevPaths,
+    pins: ToolchainPins,
+    mut stats: BuildStats,
+) -> Result<(), (str, str)> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if docker_image_present(pins.frontend_image.clone()) {
+        return .Ok(())
+    }
+    if !is_sha256_hex(pins.pnpm_sha256.clone()) {
+        return .Err((
+            "tools/node-toolchain.env is missing a valid pnpm SHA-256 pin",
+            "restore PNPM_SHA256 (64 hex characters) in tools/node-toolchain.env",
+        ))
+    }
+    print_err("dev: building lightweight frontend image ${pins.frontend_image} (Node/pnpm toolchain, about 456 MB)...")
+    let start_ns: u64 = std.sys.Clock.now()
+    let rc: u8 = match run_inherited(
+        "docker",
+        [
+            "build",
+            "--build-arg", "PNPM_VERSION=${pins.pnpm_version}",
+            "--build-arg", "PNPM_SHA256=${pins.pnpm_sha256}",
+            "--build-arg", "NODE_VERSION=${pins.node_version}",
+            "--build-arg", "NODE_SHA256_AMD64=${pins.node_sha256_amd64}",
+            "--build-arg", "NODE_SHA256_ARM64=${pins.node_sha256_arm64}",
+            "--target", "frontend-build",
+            "-t", pins.frontend_image.clone(),
+            "-f", std.path.join(paths.root.clone(), "Dockerfile"),
+            paths.root.clone(),
+        ],
+        .None,
+    ) {
+        .Ok(c) => c,
+        .Err(e) => return .Err((e, "check that the Docker daemon is reachable")),
+    }
+    if rc != 0u8 {
+        return .Err((
+            "failed to build frontend image ${pins.frontend_image}: check that the Docker daemon is reachable and inspect the build output above",
+            "install Node.js >= 26 and pnpm@${pins.pnpm_version} on the host, use --native, or build ${pins.frontend_image} manually",
+        ))
+    }
+    let elapsed_ms: u64 = (std.sys.Clock.now() - start_ns) / 1_000_000u64
+    stats.image_time_ms = stats.image_time_ms + elapsed_ms
+    if style.is_tty {
+        ui_stage(style, "Frontend image build: ${format_duration_ms(elapsed_ms)}")
+    }
+    .Ok(())
+}
+
+/// Runs all preflight checks prior to creating the dev home or launching builds.
+pub fn run_preflight(
+    opts: DevOptions,
+    paths: DevPaths,
+    pins: ToolchainPins,
+    check_port: bool,
+) -> Result<(str, str), (str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let probe: RuntimeProbe = probe_runtime_for_mode(opts.mode, pins.clone(), paths.clone())
+    let res: RuntimeResolution = decide_runtime(opts.mode, pins.blood_version, probe, current_username())
+    if !res.ok {
+        return .Err((res.reason, res.next))
+    }
+    if res.warning.len > 0u64 {
+        print_err("dev: warning: ${res.warning}")
+    }
+    if check_port && tcp_open_loopback(opts.port) {
+        if opts.port == 1337u16 {
+            return .Err((
+                "port 1337 on 127.0.0.1 is already in use (Decky Loader or another zerodeckd may be running)",
+                "stop that process or pass --port 1338",
+            ))
+        }
+        return .Err((
+            "port ${opts.port} on 127.0.0.1 is already in use",
+            "stop that process or pass --port <N> (Decky Loader uses 1337; --port 1338 avoids it)",
+        ))
+    }
+    let (py_ok, py_bin, py_ver) = probe_python()
+    if !py_ok {
+        if py_bin.len == 0u64 {
+            return .Err((
+                "python3 not found on PATH (need >= 3.10 for the Python worker host)",
+                "put Python >= 3.10 first on PATH",
+            ))
+        }
+        let v: str = if py_ver.len > 0u64 { py_ver } else { "unknown" }
+        return .Err((
+            "python3 at ${py_bin} is ${v} (need >= 3.10)",
+            "put Python >= 3.10 first on PATH",
+        ))
+    }
+    let missing_libs: Vec<str> = []
+    for lib in ["libssl.so.3", "libcrypto.so.3", "libsodium.so.23"] {
+        if !library_present(lib) {
+            missing_libs.push(lib.clone())
+        }
+    }
+    if missing_libs.len() > 0u64 {
+        return .Err((
+            "missing runtime shared libraries: ${std.text.join(missing_libs, " ")}",
+            "provide OpenSSL 3 (stock SteamOS ships libssl3) and libsodium.so.23 (Debian bookworm ABI) via LD_LIBRARY_PATH or a user-space copy, or run in the container image / a Distrobox; run ./scripts/dev doctor for details",
+        ))
+    }
+    match dir_writable_problem(paths.cache_host.clone()) {
+        .Some((bad_path, detail)) => {
+            let home_env: str = std.sys.Env.var("HOME") ?? ""
+            let next: str = if bad_path.len > 0u64 && path_is_under(bad_path.clone(), home_env) {
+                "chown -R \"${get_uid_gid()}\" \"${bad_path}\" or set ZERODECK_BLOOD_CACHE=<writable-dir>"
+            } else {
+                "set ZERODECK_BLOOD_CACHE=<writable-dir>"
+            }
+            return .Err(("cannot use Blood cache: ${detail}", next))
+        }
+        .None => {}
+    }
+    match std.sys.which("git", .BinaryOnly) {
+        .Some(git_bin) => {
+            match run_captured(git_bin, ["-C", paths.root.clone(), "rev-parse", "--is-inside-work-tree"], .None) {
+                .Ok((128i32, out, err)) => {
+                    if out.contains("dubious ownership") || err.contains("dubious ownership") {
+                        return .Err((
+                            "git refuses ${paths.root}: dubious ownership (exit 128)",
+                            "git config --global --add safe.directory ${paths.root}",
+                        ))
+                    }
+                }
+                _ => {}
+            }
+        }
+        .None => {
+            if res.runtime == "native" {
+                return .Err((
+                    "git not found on PATH (Blood pkg fetch needs git)",
+                    "install git or use --docker",
+                ))
+            }
+        }
+    }
+    match dir_writable_problem(paths.home_dir.clone()) {
+        .Some((_, detail)) => {
+            return .Err((
+                "cannot use dev home: ${detail}",
+                "pass --home DIR pointing to a writable directory",
+            ))
+        }
+        .None => {}
+    }
+    .Ok((res.runtime, py_bin))
+}
+
+priv fn frontend_is_stale(root: str, out_dir: str, pins: ToolchainPins, runtime: str, force: bool) -> bool needs {
+    std.sys.Fs, std.sys.Process
+} {
+    if force || !is_file(std.path.join(out_dir.clone(), "index.js")) {
+        return true
+    }
+    let manifest_path: str = frontend_manifest_path(out_dir.clone())
+    let stored: str = match read_text_opt(manifest_path) {
+        .Some(t) => t,
+        .None => return true,
+    }
+    let inputs: Vec<str> = frontend_input_files(root.clone())
+    let id_block: str = compute_cache_identity(root.clone(), pins, runtime)
+    let current: str = format_manifest(id_block, inputs.view_of())
+    if current != stored {
+        return true
+    }
+    let index_mtime: u64 = file_mtime_ns(std.path.join(out_dir, "index.js"))
+    for rel in inputs {
+        if file_mtime_ns(std.path.join(root.clone(), rel)) > index_mtime {
+            return true
+        }
+    }
+    false
+}
+
+/// Builds the dev home, Blood binaries, frontend bundle, demo plugin, `dev.env` and `bin/zd`.
+pub fn prepare_all(
+    style: TermStyle,
+    opts: DevOptions,
+    paths: DevPaths,
+    pins: ToolchainPins,
+) -> Result<PreparedState, (str, str)> needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio
+} {
+    let stats: BuildStats = BuildStats.new()
+    let (runtime, py_bin) = run_preflight(opts.clone(), paths.clone(), pins.clone(), !opts.build_only && opts.subcmd is .Run)?
+    ui_stage(style, "Dev home")
+    print_out("dev: dev home: ${style.dim}${paths.home_dir}${style.reset}")
+    for sub in ["bin", "plugins", "data", "settings", "logs", "update-root"] {
+        let d: str = std.path.join(paths.home_dir.clone(), sub)
+        match (try std.sys.Fs.make_dir_all(d.clone())) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(("cannot create dev home ${d}: ${e.kind}", "pass --home DIR pointing to a writable directory")),
+        }
+    }
+    let lock_fd: std.os.Fd = acquire_cache_lock(paths.clone())?
+    defer { std.sys.Fs.close_quiet(move lock_fd) }
+
+    // 1. Blood binaries
+    let build_start: u64 = std.sys.Clock.now()
+    ui_stage(style, "Build")
+    let (plan, manifest_content) = compute_blood_build_plan(paths.clone(), pins.clone(), runtime.clone(), opts.force_rebuild)
+    print_out("dev: build plan: ${format_build_plan(plan.view_of())}")
+    let needed: Vec<BuildTarget> = []
+    for t in plan {
+        if t.rebuild {
+            needed.push(t.clone())
+        }
+    }
+    if needed.len() == 0u64 {
+        stats.cached_count = plan.len()
+        if style.is_tty {
+            for t in plan {
+                print_out("  ${t.name} cached")
+            }
+        }
+        print_out("dev: binaries up to date in ${paths.home_dir}/bin")
+    } else {
+        ensure_blood_image(style.clone(), runtime.clone(), paths.clone(), pins.clone(), mut stats)?
+        let names: Vec<str> = []
+        for t in needed {
+            names.push(t.name.clone())
+        }
+        print_out("dev: building ${std.text.join(names, ", ")} (${runtime})...")
+        match run_blood(runtime.clone(), paths.clone(), pins.clone(), ["pkg", "fetch"]) {
+            .Ok(0u8) => {}
+            _ => return .Err(("blood pkg fetch failed", "check network access or seed the Blood cache")),
+        }
+        let target_prefix: str = if runtime == "docker" {
+            "/dev-home/bin"
+        } else {
+            std.path.join(paths.home_dir.clone(), "bin")
+        }
+        for t in needed {
+            let out_bin: str = "${target_prefix}/${t.name}"
+            match run_blood(runtime.clone(), paths.clone(), pins.clone(), ["build", t.main_entry.clone(), "-o", out_bin]) {
+                .Ok(0u8) => {}
+                _ => return .Err(("failed to build ${t.main_entry}", "run ./scripts/dev check")),
+            }
+        }
+        let manifest_path: str = std.path.join(paths.home_dir.clone(), "bin/blood-build.inputs")
+        match write_text_atomic(manifest_path.clone(), manifest_content) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(("cannot write Blood build input manifest ${manifest_path}: ${e}", "check write permissions on ${paths.home_dir}/bin")),
+        }
+        for t in plan {
+            if t.rebuild {
+                stats.built_count = stats.built_count + 1u64
+                if style.is_tty {
+                    print_out("  ${t.name} built")
+                }
+            } else {
+                stats.cached_count = stats.cached_count + 1u64
+                if style.is_tty {
+                    print_out("  ${t.name} cached")
+                }
+            }
+        }
+        print_out("dev: built binaries in ${paths.home_dir}/bin")
+    }
+    stats.build_time_ms = (std.sys.Clock.now() - build_start) / 1_000_000u64
+    if style.is_tty {
+        ui_stage(style, "Build: ${format_duration_ms(stats.build_time_ms)}")
+    }
+
+    // 2. Frontend bundle
+    let fe_dir: str = ""
+    let fe_expected: bool = false
+    ui_stage(style, "Frontend")
+    if !opts.build_frontend {
+        stats.frontend_state = "skipped"
+        print_out("dev: frontend build skipped (--no-frontend)")
+    } else {
+        let fe_start: u64 = std.sys.Clock.now()
+        let use_repo_out: bool = !paths.home_set && paths.repo_writable
+        let out_dir: str = if use_repo_out {
+            std.path.join(paths.root.clone(), "frontend/dist")
+        } else {
+            std.path.join(paths.home_dir.clone(), "frontend-dist")
+        }
+        if !frontend_is_stale(paths.root.clone(), out_dir.clone(), pins.clone(), runtime.clone(), opts.force_rebuild) {
+            fe_dir = out_dir
+            fe_expected = true
+            stats.frontend_state = "cached"
+            if style.is_tty {
+                print_out("  frontend cached")
+            }
+            print_out("dev: frontend up to date at ${fe_dir}")
+        } else {
+            print_out("dev: building frontend (frontend/dist)...")
+            let stage: str = std.path.join(paths.home_dir.clone(), "frontend-src")
+            let (host_ok, _, _) = probe_host_frontend(pins.pnpm_version.clone())
+            let use_user_fe: bool = !host_ok && user_frontend_ok(paths.clone(), pins.clone())
+            if host_ok || use_user_fe {
+                if use_user_fe {
+                    print_out("dev: using user-space Node.js ${pins.node_version} and pnpm ${pins.pnpm_version}")
+                }
+                if use_repo_out {
+                    if !is_dir(std.path.join(paths.root.clone(), "frontend/node_modules")) {
+                        match run_pnpm_cmd(
+                            use_user_fe,
+                            paths.clone(),
+                            ["install", "--frozen-lockfile", "--filter", "@zerodeck/frontend...", "--config.confirmModulesPurge=false"],
+                            .Some(paths.root.clone()),
+                        ) {
+                            .Ok(0u8) => {}
+                            _ => return .Err(("frontend dependency install failed", "check network access and pnpm ${pins.pnpm_version}")),
+                        }
+                    }
+                    match run_pnpm_cmd(use_user_fe, paths.clone(), ["--dir", "frontend", "build"], .Some(paths.root.clone())) {
+                        .Ok(0u8) => {}
+                        _ => return .Err(("frontend build failed", "run pnpm --dir frontend build manually")),
+                    }
+                } else {
+                    match stage_frontend_sources(paths.root.clone(), stage.clone()) {
+                        .Ok(_) => {}
+                        .Err(e) => return .Err(("failed to stage frontend sources: ${e}", "check read permissions on ${paths.root}/frontend")),
+                    }
+                    let rc1: u8 = match run_pnpm_cmd(
+                        use_user_fe,
+                        paths.clone(),
+                        ["install", "--frozen-lockfile", "--filter", "@zerodeck/frontend...", "--config.confirmModulesPurge=false"],
+                        .Some(stage.clone()),
+                    ) {
+                        .Ok(c) => c,
+                        .Err(_) => 1u8,
+                    }
+                    let rc2: u8 = if rc1 == 0u8 {
+                        match run_pnpm_cmd(use_user_fe, paths.clone(), ["--dir", "frontend", "build"], .Some(stage.clone())) {
+                            .Ok(c) => c,
+                            .Err(_) => 1u8,
+                        }
+                    } else {
+                        1u8
+                    }
+                    if rc2 != 0u8 {
+                        let _ = try std.sys.Fs.remove_tree(stage)
+                        return .Err(("frontend build failed", "check network access and pnpm ${pins.pnpm_version}"))
+                    }
+                    let _ = try std.sys.Fs.remove_tree(out_dir.clone())
+                    match copy_tree_recursive(std.path.join(stage.clone(), "frontend/dist"), out_dir.clone(), false, 0u64) {
+                        .Ok(_) => {}
+                        .Err(e) => {
+                            let _ = try std.sys.Fs.remove_tree(stage)
+                            return .Err(("failed to copy built frontend: ${e}", "check permissions on ${out_dir}"))
+                        }
+                    }
+                    let _ = try std.sys.Fs.remove_tree(stage)
+                }
+            } else if runtime == "native" {
+                return .Err((
+                    "frontend build requires Node.js >= 26 and pnpm ${pins.pnpm_version} on PATH (native mode never invokes Docker)",
+                    "run ./scripts/dev bootstrap --native --yes, install Node.js >= 26 and pnpm@${pins.pnpm_version}, pass --no-frontend, or use --docker",
+                ))
+            } else {
+                ensure_frontend_image(style.clone(), paths.clone(), pins.clone(), mut stats)?
+                let pnpm_store: str = match std.sys.Env.var("XDG_CACHE_HOME") {
+                    .Some(x) => if x.len > 0u64 { std.path.join(x, "pnpm") } else { "" },
+                    .None => "",
+                }
+                if pnpm_store.len == 0u64 {
+                    match std.sys.Env.var("HOME") {
+                        .Some(h) => if h.len > 0u64 { pnpm_store = std.path.join(h, ".cache/pnpm") },
+                        .None => {}
+                    }
+                }
+                if pnpm_store.len == 0u64 {
+                    return .Err(("cannot locate the pnpm store (set XDG_CACHE_HOME or HOME)", "set XDG_CACHE_HOME to a writable directory"))
+                }
+                let _ = try std.sys.Fs.make_dir_all(pnpm_store.clone())
+                match stage_frontend_sources(paths.root.clone(), stage.clone()) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(("failed to stage frontend sources: ${e}", "check read permissions on ${paths.root}/frontend")),
+                }
+                let uid_gid: str = get_uid_gid()
+                let rc: u8 = match run_inherited(
+                    "docker",
+                    [
+                        "run", "--rm", "--user", uid_gid,
+                        "-e", "HOME=/tmp",
+                        "-v", "${stage}:/app",
+                        "-v", "${pnpm_store}:/pnpm-store",
+                        pins.frontend_image.clone(),
+                        "/usr/local/bin/frontend-build",
+                    ],
+                    .None,
+                ) {
+                    .Ok(c) => c,
+                    .Err(_) => 1u8,
+                }
+                if rc != 0u8 {
+                    let _ = try std.sys.Fs.remove_tree(stage)
+                    return .Err((
+                        "frontend build in Docker failed",
+                        "check that the Docker daemon is reachable, network access and the ${pins.frontend_image} image, or use --native with Node.js >= 26 and pnpm@${pins.pnpm_version}",
+                    ))
+                }
+                let _ = try std.sys.Fs.remove_tree(out_dir.clone())
+                match copy_tree_recursive(std.path.join(stage.clone(), "frontend/dist"), out_dir.clone(), false, 0u64) {
+                    .Ok(_) => {}
+                    .Err(e) => {
+                        let _ = try std.sys.Fs.remove_tree(stage)
+                        return .Err(("failed to copy built frontend: ${e}", "check permissions on ${out_dir}"))
+                    }
+                }
+                let _ = try std.sys.Fs.remove_tree(stage)
+            }
+            fe_dir = out_dir.clone()
+            fe_expected = true
+            let fe_inputs: Vec<str> = frontend_input_files(paths.root.clone())
+            let fe_id: str = compute_cache_identity(paths.root.clone(), pins.clone(), runtime.clone())
+            let fe_manifest_path: str = frontend_manifest_path(out_dir)
+            match write_text_atomic(fe_manifest_path.clone(), format_manifest(fe_id, fe_inputs.view_of())) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(("cannot write frontend cache manifest ${fe_manifest_path}: ${e}", "check write permissions")),
+            }
+            stats.frontend_state = "built"
+            stats.frontend_time_ms = (std.sys.Clock.now() - fe_start) / 1_000_000u64
+            if style.is_tty {
+                print_out("  frontend built")
+                ui_stage(style, "Frontend: ${format_duration_ms(stats.frontend_time_ms)}")
+            }
+            print_out("dev: built frontend at ${fe_dir}")
+        }
+    }
+
+    // 3. Environment: demo plugin, dev.env and bin/zd
+    ui_stage(style, "Environment")
+    if opts.demo_plugin {
+        let src: str = std.path.join(paths.root.clone(), "deploy/update/tests/fixtures/ci-echo")
+        let dst: str = std.path.join(paths.home_dir.clone(), "plugins/ci-echo")
+        if is_dir(src.clone()) {
+            let _ = try std.sys.Fs.remove_tree(dst.clone())
+            match copy_tree_recursive(src, dst.clone(), false, 0u64) {
+                .Ok(_) => print_out("dev: installed demo plugin ci-echo at ${dst}"),
+                .Err(e) => return .Err(("failed to install demo plugin: ${e}", "check permissions on ${paths.home_dir}/plugins")),
+            }
+        } else {
+            print_err("dev: warning: demo plugin fixture not found at ${src}")
+        }
+    } else {
+        print_out("dev: demo plugin skipped (--no-demo-plugin)")
+    }
+    let env_path: str = std.path.join(paths.home_dir.clone(), "dev.env")
+    let env_text: str = render_dev_env(paths.root, paths.home_dir.clone(), py_bin.clone(), opts.port, fe_dir.clone())
+    match write_text_atomic(env_path.clone(), env_text) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(("cannot write ${env_path}: ${e}", "check permissions on ${paths.home_dir}")),
+    }
+    let zd_path: str = std.path.join(paths.home_dir, "bin/zd")
+    match write_text_atomic(zd_path.clone(), render_zd_wrapper()) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(("cannot write ${zd_path}: ${e}", "check permissions on ${paths.home_dir}/bin")),
+    }
+    let _ = run_captured("chmod", ["0755", zd_path], .None)
+    .Ok(PreparedState {
+        runtime,
+        python_bin: py_bin,
+        frontend_dir: fe_dir,
+        frontend_expected: fe_expected,
+        stats,
+    })
+}

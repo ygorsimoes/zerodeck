@@ -2,13 +2,6 @@
 /// real Python `ci-echo` worker over `spawn_c --fd`, replay scenario ID 41, and SIGTERM shutdown.
 namespace daemon
 
-/// Minimal test-harness skip primitive: emits a structured marker that `tools/test-harness.py`
-/// counts and reports as `skipped=<test>: <reason>` while `blood test` still runs the file.
-priv fn vs_test_skip(reason: str) {
-    let msg = "BLOOD_TEST_SKIP_V1 ${reason}"
-    let _ = dbg(msg)
-}
-
 priv const IT_AUTH: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 priv const CI_ECHO_SOURCE: str = "class Plugin:\n    async def echo(self, value):\n        return {\"plugin\": \"CI Echo\", \"value\": value}\n"
 priv const WS_MASK: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
@@ -74,11 +67,7 @@ priv fn TestClient.send_ws_text(mut c: TestClient, text: str) -> bool needs { st
 }
 
 priv fn bytes_to_str(data: [u8]) -> str {
-    try {
-        std.bytes.to_str(data)?
-    } catch {
-        std.Malformed { .. } => "",
-    }
+    (std.bytes.to_str(data) ?? "")
 }
 
 priv fn find_header_end(buf: [u8]) -> Option<u64> {
@@ -196,37 +185,6 @@ priv fn chmod_path(path: str, mode: u32) needs { std.sys.Fs } {
     }
 }
 
-priv fn integration_config(root: str) -> DaemonConfig needs { std.sys.Fs } {
-    let plugins_dir = "${root}/plugins"
-    let is_root = match std.os.current_euid() {
-        .Some(u) => u == 0u32,
-        .None => false,
-    }
-    let host_uid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
-    let host_gid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
-    DaemonConfig {
-        host: "127.0.0.1",
-        port: 0u16,
-        unprivileged_path: root.clone(),
-        privileged_path: root.clone(),
-        user_home: root.clone(),
-        plugins_dir,
-        settings_dir: "${root}/settings",
-        runtime_dir: "${root}/data",
-        log_dir: "${root}/logs",
-        python_bin: resolve_python_bin(.None),
-        python_host_dir: resolve_python_host_dir(.None),
-        version: "0.1.7",
-        build_id: "integration-test",
-        invocation_id: "it-invocation",
-        safe_mode: false,
-        check_config: false,
-        healthcheck: false,
-        host_uid,
-        host_gid,
-    }
-}
-
 priv fn prepare_worker_dirs(root: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     chmod_path(root, 0o755u32)
     let is_root = match std.os.current_euid() {
@@ -257,27 +215,6 @@ priv fn write_ci_echo(root: str) -> str needs { std.sys.Fs, std.sys.Process } fa
     plugin_dir
 }
 
-priv fn test_gateway_config() -> gateway_http.GatewayConfig {
-    gateway_http.GatewayConfig {
-        version: "0.1.7",
-        build_id: "integration-test",
-        python_host_ready: true,
-        safe_mode: false,
-        invocation_id: "it-invocation",
-        auth_token: IT_AUTH,
-    }
-}
-
-priv fn test_server_config() -> gateway_http.GatewayServerConfig {
-    gateway_http.GatewayServerConfig {
-        host: "127.0.0.1",
-        port: 0u16,
-        max_conns: 16u64,
-        drain_ms: 12000u64,
-        tick_ms: 5u64,
-    }
-}
-
 /// Pumps the real HTTP reactor, WS loop, coordinator, and (optionally) Python workers.
 priv fn pump_daemon(
     mut server: gateway_http.GatewayServer,
@@ -304,6 +241,7 @@ priv fn pump_daemon(
     processes.SpawnHost,
     storage.SafeFs,
     std.sys.Stdio,
+    tls.Tls,
 } {
     let t = 0u64
     while t < turns {
@@ -367,6 +305,7 @@ priv fn roundtrip_ws(
     processes.SpawnHost,
     storage.SafeFs,
     std.sys.Stdio,
+    tls.Tls,
 } {
     let _ = client.send_ws_text(text)
     let received = Vec.new<str>()
@@ -424,6 +363,7 @@ priv fn upgrade_ws(
     processes.SpawnHost,
     storage.SafeFs,
     std.sys.Stdio,
+    tls.Tls,
 } {
     let req = make_upgrade_request(path_and_query, extra_headers)
     let _ = client.send_nb(req.view_of())
@@ -451,6 +391,7 @@ priv fn upgrade_ws(
 priv fn open_test_server(
     queue: gateway_http.WsDetachQueue,
 ) -> Option<gateway_http.GatewayServer> needs {
+    std.test.Asserts,
     gateway_http.PluginAssetLoader,
     gateway_http.GatewayBackend,
     gateway_fetch.HostResolver,
@@ -461,17 +402,16 @@ priv fn open_test_server(
     std.sys.Signals,
 } {
     let opened: Option<gateway_http.GatewayServer> = try {
-        let s = gateway_http.GatewayServer.open(test_server_config(), test_gateway_config(), queue)?
+        let s = gateway_http.GatewayServer.open(test_server_cfg(16u64, 12000u64), test_gateway_cfg("integration-test", "it-invocation", IT_AUTH, true, false), queue)?
         .Some(move s)
     } catch {
-        std.sys.IoError { .. } => .None,
-        _ => .None,
+        _ => { std.test.fail_msg("gateway test server open failed"); .None },
     }
     opened
 }
 
 test "daemon HTTP routes, auth token, readiness and plugin asset with real loopback client" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestDaemonRuntime } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-http")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -599,7 +539,7 @@ test "daemon HTTP routes, auth token, readiness and plugin asset with real loopb
 }
 
 test "daemon WS auth, handshake, utilities/ping, health, plugins and ci-echo worker" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestDaemonRuntime } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-ws")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -734,7 +674,7 @@ test "daemon WS auth, handshake, utilities/ping, health, plugins and ci-echo wor
 }
 
 test "scenario ID 41 with real clients: drop after admission, FULL_SYNC reattaches, ACK evicts, second FULL_SYNC indeterminate" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestDaemonRuntime } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-id41")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -901,7 +841,7 @@ test "scenario ID 41 with real clients: drop after admission, FULL_SYNC reattach
 }
 
 test "daemon shuts down on SIGTERM within 12 seconds and stops its Python worker" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestDaemonRuntime } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-shutdown")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -945,7 +885,7 @@ test "daemon shuts down on SIGTERM within 12 seconds and stops its Python worker
 }
 
 test "busy port fails before plugin discovery spawns workers" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestDaemonRuntime } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-portbusy")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -1009,6 +949,7 @@ priv fn http_once_test(
     processes.SpawnHost,
     storage.SafeFs,
     std.sys.Stdio,
+    tls.Tls,
 } {
     let client = match (try open_client(port)) {
         .Ok(c) => c,
@@ -1031,13 +972,13 @@ priv fn http_once_test(
 
 priv layer TestActiveCefBackend: gateway_http.GatewayBackend {
     fn cef_status() -> Option<str> {
-        .Some("{\"state\":\"ready\",\"qam\":{\"phase\":\"ready\"}}".clone())
+        .Some("{\"state\":\"ready\",\"qam\":{\"phase\":\"ready\"}}")
     }
     fn cef_bootstrap(_body: str) -> Result<str, (u16, str)> {
-        .Err((400u16, "invalid CEF bootstrap report".clone()))
+        .Err((400u16, "invalid CEF bootstrap report"))
     }
     fn cef_reset() -> Result<str, (u16, str)> {
-        .Ok("{\"reset\":true,\"status\":{\"state\":\"ready\",\"qam\":{\"phase\":\"ready\"}}}".clone())
+        .Ok("{\"reset\":true,\"status\":{\"state\":\"ready\",\"qam\":{\"phase\":\"ready\"}}}")
     }
     fn call_plugin_method(
         _plugin_name: str,
@@ -1047,7 +988,7 @@ priv layer TestActiveCefBackend: gateway_http.GatewayBackend {
     ) -> gateway_http.PluginCallHttpReply {
         gateway_http.PluginCallHttpReply {
             status: 503u16,
-            body: "{\"success\":false,\"result\":\"plugin manager is not initialized\"}".clone(),
+            body: "{\"success\":false,\"result\":\"plugin manager is not initialized\"}",
         }
     }
     fn start_plugin_method(
@@ -1059,7 +1000,7 @@ priv layer TestActiveCefBackend: gateway_http.GatewayBackend {
         .Ready {
             reply: gateway_http.PluginCallHttpReply {
                 status: 503u16,
-                body: "{\"success\":false,\"result\":\"plugin manager is not initialized\"}".clone(),
+                body: "{\"success\":false,\"result\":\"plugin manager is not initialized\"}",
             },
         }
     }
@@ -1070,7 +1011,7 @@ priv layer TestActiveCefBackend: gateway_http.GatewayBackend {
 }
 
 test "daemon HTTP loopback surface serves static, plugin scopes, legacy methods and rejects traversal" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestDaemonRuntime } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-http-full")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -1214,62 +1155,6 @@ priv fn tls_e2e_wait_port(port_path: str, attempts: u64) -> Option<u16> needs { 
     .None
 }
 
-priv fn tls_e2e_py_server() -> str {
-    let s = std.text.with_capacity(2048u64)
-    s.push("import os, socket, ssl, sys\n")
-    s.push("cert, key, port_file, count = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])\n")
-    s.push("ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)\n")
-    s.push("ctx.minimum_version = ssl.TLSVersion.TLSv1_2\n")
-    s.push("ctx.set_alpn_protocols(['http/1.1'])\n")
-    s.push("ctx.load_cert_chain(certfile=cert, keyfile=key)\n")
-    s.push("sni_seen = {'v': ''}\n")
-    s.push("def on_sni(sock, name, _ctx):\n")
-    s.push("    sni_seen['v'] = name or ''\n")
-    s.push("ctx.sni_callback = on_sni\n")
-    s.push("srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n")
-    s.push("srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n")
-    s.push("srv.bind(('127.0.0.1', 0))\n")
-    s.push("srv.listen(8)\n")
-    s.push("srv.settimeout(10.0)\n")
-    s.push("port = srv.getsockname()[1]\n")
-    s.push("tmp = port_file + '.tmp'\n")
-    s.push("with open(tmp, 'w') as f: f.write(str(port))\n")
-    s.push("os.replace(tmp, port_file)\n")
-    s.push("for _ in range(count):\n")
-    s.push("    try:\n")
-    s.push("        conn, _ = srv.accept()\n")
-    s.push("    except OSError:\n")
-    s.push("        break\n")
-    s.push("    sni_seen['v'] = ''\n")
-    s.push("    conn.settimeout(5.0)\n")
-    s.push("    try:\n")
-    s.push("        with ctx.wrap_socket(conn, server_side=True) as tls_sock:\n")
-    s.push("            data = b''\n")
-    s.push("            while b'\\r\\n\\r\\n' not in data and len(data) < 16384:\n")
-    s.push("                chunk = tls_sock.recv(4096)\n")
-    s.push("                if not chunk: break\n")
-    s.push("                data += chunk\n")
-    s.push("            line = data.split(b'\\r\\n', 1)[0].decode('latin1', 'replace')\n")
-    s.push("            method = line.split(' ', 1)[0] if line else 'GET'\n")
-    s.push("            sni = sni_seen['v']\n")
-    s.push("            body = f'https-ok sni={sni}'.encode('utf-8')\n")
-    s.push("            hdr = (\n")
-    s.push("                'HTTP/1.1 200 OK\\r\\n'\n")
-    s.push("                f'Content-Length: {len(body)}\\r\\n'\n")
-    s.push("                f'X-Received-Sni: {sni}\\r\\n'\n")
-    s.push("                'Content-Type: text/plain\\r\\n'\n")
-    s.push("                'Connection: close\\r\\n\\r\\n'\n")
-    s.push("            ).encode('latin1')\n")
-    s.push("            tls_sock.sendall(hdr if method == 'HEAD' else hdr + body)\n")
-    s.push("            try: tls_sock.unwrap()\n")
-    s.push("            except OSError: pass\n")
-    s.push("    except (ssl.SSLError, OSError):\n")
-    s.push("        try: conn.close()\n")
-    s.push("        except OSError: pass\n")
-    s.push("srv.close()\n")
-    s
-}
-
 priv fn tls_e2e_serve_once(
     listener: std.os.Fd,
     cfg: gateway_fetch.FetchConfig,
@@ -1353,7 +1238,6 @@ test "HTTPS fetch pins approved IP with original SNI and fails closed on bad cer
         let px_l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
         defer { std.sys.Net.close_quiet(move px_l) }
         let px_port = std.sys.Net.local_port(px_l)?
-        let script = tls_e2e_py_server()
         let entries: Vec<gateway_fetch.DnsEntry> = [
             gateway_fetch.loopback_dns_entry_for_testing("pinned.test"),
             gateway_fetch.loopback_dns_entry_for_testing("wrong.test"),
@@ -1361,7 +1245,7 @@ test "HTTPS fetch pins approved IP with original SNI and fails closed on bad cer
 
         scope {
             let srv = fork {
-                let _ = tls_e2e_run_cmd("python3", ["-c", script.clone(), cert.clone(), key.clone(), port_file.clone(), "4"])
+                let _ = tls_e2e_run_cmd("python3", ["tests/fixtures/network/fake_tls_server.py", cert.clone(), key.clone(), port_file.clone(), "4", "daemon"])
             }
             let port_opt = tls_e2e_wait_port(port_file, 150u64)
             let .Some(up_port) = port_opt else {
@@ -1408,7 +1292,7 @@ test "HTTPS fetch pins approved IP with original SNI and fails closed on bad cer
 }
 
 test "gateway /fetch with empty fetch_resolver_entries uses injected SystemResolver over HTTPS" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, std.tasks.PoolTasks, dns_native.DnsHost, dns_native.NativeDns, gateway_fetch.SystemResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, std.tasks.PoolTasks, dns_native.DnsHost, dns_native.NativeDns, gateway_fetch.SystemResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-sysdns-tls")?
         defer std.r#test.TempDir.close_quiet(move td)
         let cert = "${td.path()}/cert.pem"
@@ -1424,14 +1308,13 @@ test "gateway /fetch with empty fetch_resolver_entries uses injected SystemResol
             ],
         )
         assert gen_rc == 0i32
-        let script = tls_e2e_py_server()
 
         let empty_dir = "${td.path()}/empty"
         std.sys.Fs.make_dir_all(empty_dir)?
 
         scope {
             let srv = fork {
-                let _ = tls_e2e_run_cmd("python3", ["-c", script.clone(), cert.clone(), key.clone(), port_file.clone(), "2"])
+                let _ = tls_e2e_run_cmd("python3", ["tests/fixtures/network/fake_tls_server.py", cert.clone(), key.clone(), port_file.clone(), "2", "daemon"])
             }
             let port_opt = tls_e2e_wait_port(port_file, 150u64)
             let .Some(up_port) = port_opt else {
@@ -1442,15 +1325,8 @@ test "gateway /fetch with empty fetch_resolver_entries uses injected SystemResol
 
             let fetch_cfg = gateway_fetch.FetchConfig.for_loopback_ports_for_testing([up_port])
             fetch_cfg.tls_ca_file = cert.clone()
-            let gw_cfg = gateway_http.GatewayConfig {
-                version: "0.1.7".clone(),
-                build_id: "test".clone(),
-                python_host_ready: true,
-                safe_mode: false,
-                invocation_id: "inv-sysdns".clone(),
-                auth_token: "tok-sysdns".clone(),
-                fetch_config: .Some(fetch_cfg),
-            }
+            let gw_cfg = test_gateway_cfg("test", "inv-sysdns", "tok-sysdns", true, false)
+            gw_cfg.fetch_config = .Some(fetch_cfg)
             assert gw_cfg.fetch_resolver_entries.len() == 0u64
 
             provide { FsGatewayAssets(empty_dir, .Some(empty_dir.clone()), empty_dir), gateway_http.NoGatewayBackend } {
@@ -1462,7 +1338,7 @@ test "gateway /fetch with empty fetch_resolver_entries uses injected SystemResol
                         std.test.fail_msg("failed to open WsLoop")
                     }
                     .Ok(ws_loop) => {
-                        let srv_res: Option<gateway_http.GatewayServer> = try gateway_http.GatewayServer.open(test_server_config(), gw_cfg, queue)
+                        let srv_res: Option<gateway_http.GatewayServer> = try gateway_http.GatewayServer.open(test_server_cfg(16u64, 12000u64), gw_cfg, queue)
                         match move srv_res {
                             .None => {
                                 ws_loop.close()
@@ -1514,10 +1390,10 @@ test "non-root plugin worker drops privileges away from root (reads /proc/self/s
         .None => false,
     }
     if !is_root {
-        vs_test_skip("requires root privileges")
+        test_skip("requires root privileges")
         return
     }
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestDaemonRuntime } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-privdrop")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -1587,7 +1463,7 @@ test "non-root plugin worker drops privileges away from root (reads /proc/self/s
 }
 
 test "HTTP GET /plugins/<n>/dist/passwd returns 403/404 when dist symlinks to /etc" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestDaemonRuntime } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-distlink")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()

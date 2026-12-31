@@ -14,7 +14,7 @@ namespace installer
 
 fn w4_make_trust_failing_systemctl(base: str, name: str, root: str) -> Result<str, host_fs.HostFsError> needs { std.sys.Fs } {
     let inner = it_stateful_systemctl(base.clone(), "${name}.inner".clone())?
-    let trust_path = host.path_join(host.path_join(root.clone(), "state".clone()), "trust.json".clone())
+    let trust_path = host.path_join(host.path_join(root.clone(), "state"), "trust.json")
     let body = "#!/bin/sh\nset -eu\n\"${inner}\" \"$$@\"\nif [ \"$${1:-}\" = \"start\" ]; then\n    rm -f \"${trust_path}\"\n    mkdir -p \"${trust_path}\"\nfi\n"
     let path = host.path_join(base.clone(), name)
     host_fs.write_file_durable(path.clone(), file_bytes(body).view_of(), 0o755u32, false)?
@@ -23,8 +23,8 @@ fn w4_make_trust_failing_systemctl(base: str, name: str, root: str) -> Result<st
 
 fn w4_make_trust_racing_systemctl(base: str, name: str, root: str, bumped_json: str) -> Result<str, host_fs.HostFsError> needs { std.sys.Fs } {
     let inner = it_stateful_systemctl(base.clone(), "${name}.inner".clone())?
-    let trust_path = host.path_join(host.path_join(root.clone(), "state".clone()), "trust.json".clone())
-    let payload_path = host.path_join(base.clone(), "bumped-trust.json".clone())
+    let trust_path = host.path_join(host.path_join(root.clone(), "state"), "trust.json")
+    let payload_path = host.path_join(base.clone(), "bumped-trust.json")
     host_fs.write_file_durable(payload_path.clone(), file_bytes(bumped_json).view_of(), 0o600u32, false)?
     let body = "#!/bin/sh\nset -eu\n\"${inner}\" \"$$@\"\nif [ \"$${1:-}\" = \"start\" ]; then\n    cp \"${payload_path}\" \"${trust_path}\"\n    chmod 600 \"${trust_path}\"\nfi\n"
     let path = host.path_join(base.clone(), name)
@@ -39,16 +39,16 @@ test "W4-P0-01 run_install as root without --yes must prompt interactively or no
         let base: str = td.path().clone()
         let seed: [u8; 32] = [9u8; 32]
         let keys: str = on_keys(base.clone(), seed)
-        let root: str = host.path_join(base.clone(), "root".clone())
+        let root: str = host.path_join(base.clone(), "root")
         let args: Vec<str> = [
-            "install".clone(),
-            "--keys".clone(), keys,
-            "--channel".clone(), "stable".clone(),
-            "--metadata-url".clone(), "http://updates.test:9/channels".clone(),
-            "--targets-url".clone(), "http://updates.test:9/releases".clone(),
-            "--root".clone(), root,
-            "--allow-http".clone(),
-            "--no-sudo".clone(),
+            "install",
+            "--keys", keys,
+            "--channel", "stable",
+            "--metadata-url", "http://updates.test:9/channels",
+            "--targets-url", "http://updates.test:9/releases",
+            "--root", root,
+            "--allow-http",
+            "--no-sudo",
         ]
         let parsed = match parse(args) {
             .Ok(p) => p,
@@ -74,7 +74,7 @@ test "W4-P0-01 run_install as root without --yes must prompt interactively or no
 }
 
 test "W4-P0-01 run_install as non-root without --no-sudo must attempt elevation" {
-    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, std.tasks.PoolTasks, trust_crypto.SodiumHost } {
+    provide { TestInstallerRuntimeLiteralPool } {
         if current_euid() == 0u32 {
             // Non-root elevation path is exercised directly by running the built zerodeck-install
             // binary as an unprivileged user (e.g. `deck`).
@@ -86,14 +86,14 @@ test "W4-P0-01 run_install as non-root without --no-sudo must attempt elevation"
         let seed: [u8; 32] = [9u8; 32]
         let keys: str = on_keys(base.clone(), seed)
         let args: Vec<str> = [
-            "install".clone(),
-            "--keys".clone(), keys,
-            "--channel".clone(), "stable".clone(),
-            "--metadata-url".clone(), "http://127.0.0.1:9/channels".clone(),
-            "--targets-url".clone(), "http://127.0.0.1:9/releases".clone(),
-            "--root".clone(), host.path_join(base.clone(), "root".clone()),
-            "--allow-http".clone(),
-            "--yes".clone(),
+            "install",
+            "--keys", keys,
+            "--channel", "stable",
+            "--metadata-url", "http://127.0.0.1:9/channels",
+            "--targets-url", "http://127.0.0.1:9/releases",
+            "--root", host.path_join(base.clone(), "root"),
+            "--allow-http",
+            "--yes",
         ]
         let parsed = match parse(args) {
             .Ok(p) => p,
@@ -129,46 +129,46 @@ test "W4-P1-11 run_install_online must not leave host updated when trust.json wr
         let managed_size: u64 = on_file_size(managed.clone())
         let seed: [u8; 32] = [11u8; 32]
         let keys: str = on_keys(base.clone(), seed)
-        let (doc, manifest) = on_channel_docs("stable".clone(), 7u64, 4102444800u64, "0.1.7".clone(), "build-w4-p111".clone(), "v0.1.7".clone(), "manual.tar".clone(), manual_sha.clone(), manual_size, "managed.tar".clone(), managed_sha.clone(), managed_size)
+        let (doc, manifest) = on_channel_docs("stable", 7u64, 4102444800u64, "0.1.7", "build-w4-p111", "v0.1.7", "manual.tar", manual_sha.clone(), manual_size, "managed.tar", managed_sha.clone(), managed_size)
         let doc_sig: str = on_sign(seed, doc.clone())
         let manifest_sig: str = on_sign(seed, manifest.clone())
-        let root: str = host.path_join(base.clone(), "root".clone())
-        let state_dir: str = host.path_join(root.clone(), "state".clone())
+        let root: str = host.path_join(base.clone(), "root")
+        let state_dir: str = host.path_join(root.clone(), "state")
         std.sys.Fs.make_dir_all(state_dir.clone())?
-        let trust_path: str = host.path_join(state_dir.clone(), "trust.json".clone())
-        on_write_text(trust_path.clone(), "{\"schema\":1,\"channel_sequences\":{\"stable\":3},\"descriptor_sequences\":{},\"preview_sequence\":0,\"preview_revocations\":[],\"trusted_time\":null,\"trusted_root\":null,\"preview_root\":null}\n".clone(), 0o600u32)
+        let trust_path: str = host.path_join(state_dir.clone(), "trust.json")
+        on_write_text(trust_path.clone(), "{\"schema\":1,\"channel_sequences\":{\"stable\":3},\"descriptor_sequences\":{},\"preview_sequence\":0,\"preview_revocations\":[],\"trusted_time\":null,\"trusted_root\":null,\"preview_root\":null}\n", 0o600u32)
 
-        let fake = w4_make_trust_failing_systemctl(base.clone(), "systemctl".clone(), root.clone())?
-        let controller: str = host.path_join(base.clone(), "controller".clone())
-        let systemd_dir: str = host.path_join(base.clone(), "systemd".clone())
-        let config_dir: str = host.path_join(base.clone(), "config".clone())
-        let keep_dir: str = host.path_join(base.clone(), "keep".clone())
-        let data_dir: str = host.path_join(base.clone(), "data".clone())
+        let fake = w4_make_trust_failing_systemctl(base.clone(), "systemctl", root.clone())?
+        let controller: str = host.path_join(base.clone(), "controller")
+        let systemd_dir: str = host.path_join(base.clone(), "systemd")
+        let config_dir: str = host.path_join(base.clone(), "config")
+        let keep_dir: str = host.path_join(base.clone(), "keep")
+        let data_dir: str = host.path_join(base.clone(), "data")
 
         let (listener, port) = it_listen()?
         defer std.sys.Net.close_quiet(move listener)
-        let routes = on_route([], "/channels/stable.json".clone(), 200u16, "".clone(), "application/json".clone(), std.bytes.of_str(doc.clone()))
-        let routes = on_route(routes, "/channels/stable.json.sig".clone(), 200u16, "".clone(), "text/plain".clone(), std.bytes.of_str(doc_sig.clone()))
-        let routes = on_route(routes, "/channels/stable-install.json".clone(), 200u16, "".clone(), "application/json".clone(), std.bytes.of_str(manifest.clone()))
-        let routes = on_route(routes, "/channels/stable-install.json.sig".clone(), 200u16, "".clone(), "text/plain".clone(), std.bytes.of_str(manifest_sig.clone()))
-        let routes = on_route(routes, "/releases/v0.1.7/manual.tar".clone(), 200u16, "".clone(), "application/octet-stream".clone(), manual_bytes.clone())
-        let routes = on_route(routes, "/releases/v0.1.7/managed.tar".clone(), 200u16, "".clone(), "application/octet-stream".clone(), managed_bytes.clone())
+        let routes = on_route([], "/channels/stable.json", 200u16, "", "application/json", std.bytes.of_str(doc.clone()))
+        let routes = on_route(routes, "/channels/stable.json.sig", 200u16, "", "text/plain", std.bytes.of_str(doc_sig.clone()))
+        let routes = on_route(routes, "/channels/stable-install.json", 200u16, "", "application/json", std.bytes.of_str(manifest.clone()))
+        let routes = on_route(routes, "/channels/stable-install.json.sig", 200u16, "", "text/plain", std.bytes.of_str(manifest_sig.clone()))
+        let routes = on_route(routes, "/releases/v0.1.7/manual.tar", 200u16, "", "application/octet-stream", manual_bytes.clone())
+        let routes = on_route(routes, "/releases/v0.1.7/managed.tar", 200u16, "", "application/octet-stream", managed_bytes.clone())
         let (ready_listener, ready_port) = it_listen()?
         defer std.sys.Net.close_quiet(move ready_listener)
         let args: Vec<str> = [
-            "install".clone(), "--keys".clone(), keys.clone(), "--channel".clone(), "stable".clone(),
-            "--metadata-url".clone(), "http://updates.test:${port}/channels".clone(),
-            "--targets-url".clone(), "http://updates.test:${port}/releases".clone(),
-            "--root".clone(), root.clone(), "--controller-root".clone(), controller.clone(),
-            "--systemd-dir".clone(), systemd_dir.clone(), "--config-dir".clone(), config_dir.clone(),
-            "--keep-list-dir".clone(), keep_dir.clone(), "--data-dir".clone(), data_dir.clone(),
-            "--systemctl".clone(), fake.clone(),
-            "--ready-url".clone(), "http://127.0.0.1:${ready_port}".clone(),
-            "--allow-http".clone(), "--yes".clone(), "--no-sudo".clone(),
+            "install", "--keys", keys.clone(), "--channel", "stable",
+            "--metadata-url", "http://updates.test:${port}/channels".clone(),
+            "--targets-url", "http://updates.test:${port}/releases".clone(),
+            "--root", root.clone(), "--controller-root", controller.clone(),
+            "--systemd-dir", systemd_dir.clone(), "--config-dir", config_dir.clone(),
+            "--keep-list-dir", keep_dir.clone(), "--data-dir", data_dir.clone(),
+            "--systemctl", fake.clone(),
+            "--ready-url", "http://127.0.0.1:${ready_port}".clone(),
+            "--allow-http", "--yes", "--no-sudo",
         ]
         let outcome = scope {
             let srv = fork { on_serve(listener, routes.clone(), 6u64) }
-            let ready = fork { it_serve_readyz(ready_listener, "tok".clone(), "0.1.7".clone(), "build-w4-p111".clone(), "inv-new".clone(), 2u64) }
+            let ready = fork { it_serve_readyz(ready_listener, "tok", "0.1.7", "build-w4-p111", "inv-new", 2u64) }
             let parsed = match parse(args) {
                 .Ok(p) => p,
                 .Err(err) => { std.test.fail_msg("args rejected: ${err.message}"); let _ = std.tasks.Task.join_ok<()>(move srv); let _ = std.tasks.Task.join_ok<()>(move ready); return },
@@ -178,13 +178,13 @@ test "W4-P1-11 run_install_online must not leave host updated when trust.json wr
             let _ = std.tasks.Task.join_ok<()>(move ready)
             res
         }
-        let current_path = host.path_join(root.clone(), "current".clone())
+        let current_path = host.path_join(root.clone(), "current")
         let current_exists = (try std.sys.Fs.exists(current_path.clone())) is .Ok(true)
         match outcome {
             .Ok(_) => std.test.fail_msg("expected trust.json write failure to fail the install"),
             .Err(failed) => {
                 if current_exists {
-                    let cur_gen = try { std.sys.Fs.read_text(current_path.clone())? } catch { _ => "<unreadable>".clone() }
+                    let cur_gen = try { std.sys.Fs.read_text(current_path.clone())? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "<unreadable>" }
                     std.test.fail_msg("W4-P1-11 REPRODUCED: installer returned error (${failed.mapped.code}: ${failed.mapped.detail}) AFTER committing host generation=${cur_gen.trim()}")
                 }
             }
@@ -208,47 +208,47 @@ test "W4-P1-11 run_install_online must not roll back concurrent trust.json seque
         let managed_size: u64 = on_file_size(managed.clone())
         let seed: [u8; 32] = [12u8; 32]
         let keys: str = on_keys(base.clone(), seed)
-        let (doc, manifest) = on_channel_docs("stable".clone(), 7u64, 4102444800u64, "0.1.7".clone(), "build-w4-race".clone(), "v0.1.7".clone(), "manual.tar".clone(), manual_sha.clone(), manual_size, "managed.tar".clone(), managed_sha.clone(), managed_size)
+        let (doc, manifest) = on_channel_docs("stable", 7u64, 4102444800u64, "0.1.7", "build-w4-race", "v0.1.7", "manual.tar", manual_sha.clone(), manual_size, "managed.tar", managed_sha.clone(), managed_size)
         let doc_sig: str = on_sign(seed, doc.clone())
         let manifest_sig: str = on_sign(seed, manifest.clone())
-        let root: str = host.path_join(base.clone(), "root".clone())
-        let state_dir: str = host.path_join(root.clone(), "state".clone())
+        let root: str = host.path_join(base.clone(), "root")
+        let state_dir: str = host.path_join(root.clone(), "state")
         std.sys.Fs.make_dir_all(state_dir.clone())?
-        let trust_path: str = host.path_join(state_dir.clone(), "trust.json".clone())
-        on_write_text(trust_path.clone(), "{\"schema\":1,\"channel_sequences\":{\"stable\":3},\"descriptor_sequences\":{},\"preview_sequence\":0,\"preview_revocations\":[],\"trusted_time\":null,\"trusted_root\":null,\"preview_root\":null}\n".clone(), 0o600u32)
+        let trust_path: str = host.path_join(state_dir.clone(), "trust.json")
+        on_write_text(trust_path.clone(), "{\"schema\":1,\"channel_sequences\":{\"stable\":3},\"descriptor_sequences\":{},\"preview_sequence\":0,\"preview_revocations\":[],\"trusted_time\":null,\"trusted_root\":null,\"preview_root\":null}\n", 0o600u32)
 
-        let bumped = "{\"schema\":1,\"channel_sequences\":{\"stable\":99},\"descriptor_sequences\":{},\"preview_sequence\":0,\"preview_revocations\":[],\"trusted_time\":null,\"trusted_root\":null,\"preview_root\":null}\n".clone()
-        let fake = w4_make_trust_racing_systemctl(base.clone(), "systemctl".clone(), root.clone(), bumped)?
-        let controller: str = host.path_join(base.clone(), "controller".clone())
-        let systemd_dir: str = host.path_join(base.clone(), "systemd".clone())
-        let config_dir: str = host.path_join(base.clone(), "config".clone())
-        let keep_dir: str = host.path_join(base.clone(), "keep".clone())
-        let data_dir: str = host.path_join(base.clone(), "data".clone())
+        let bumped = "{\"schema\":1,\"channel_sequences\":{\"stable\":99},\"descriptor_sequences\":{},\"preview_sequence\":0,\"preview_revocations\":[],\"trusted_time\":null,\"trusted_root\":null,\"preview_root\":null}\n"
+        let fake = w4_make_trust_racing_systemctl(base.clone(), "systemctl", root.clone(), bumped)?
+        let controller: str = host.path_join(base.clone(), "controller")
+        let systemd_dir: str = host.path_join(base.clone(), "systemd")
+        let config_dir: str = host.path_join(base.clone(), "config")
+        let keep_dir: str = host.path_join(base.clone(), "keep")
+        let data_dir: str = host.path_join(base.clone(), "data")
 
         let (listener, port) = it_listen()?
         defer std.sys.Net.close_quiet(move listener)
-        let routes = on_route([], "/channels/stable.json".clone(), 200u16, "".clone(), "application/json".clone(), std.bytes.of_str(doc.clone()))
-        let routes = on_route(routes, "/channels/stable.json.sig".clone(), 200u16, "".clone(), "text/plain".clone(), std.bytes.of_str(doc_sig.clone()))
-        let routes = on_route(routes, "/channels/stable-install.json".clone(), 200u16, "".clone(), "application/json".clone(), std.bytes.of_str(manifest.clone()))
-        let routes = on_route(routes, "/channels/stable-install.json.sig".clone(), 200u16, "".clone(), "text/plain".clone(), std.bytes.of_str(manifest_sig.clone()))
-        let routes = on_route(routes, "/releases/v0.1.7/manual.tar".clone(), 200u16, "".clone(), "application/octet-stream".clone(), manual_bytes.clone())
-        let routes = on_route(routes, "/releases/v0.1.7/managed.tar".clone(), 200u16, "".clone(), "application/octet-stream".clone(), managed_bytes.clone())
+        let routes = on_route([], "/channels/stable.json", 200u16, "", "application/json", std.bytes.of_str(doc.clone()))
+        let routes = on_route(routes, "/channels/stable.json.sig", 200u16, "", "text/plain", std.bytes.of_str(doc_sig.clone()))
+        let routes = on_route(routes, "/channels/stable-install.json", 200u16, "", "application/json", std.bytes.of_str(manifest.clone()))
+        let routes = on_route(routes, "/channels/stable-install.json.sig", 200u16, "", "text/plain", std.bytes.of_str(manifest_sig.clone()))
+        let routes = on_route(routes, "/releases/v0.1.7/manual.tar", 200u16, "", "application/octet-stream", manual_bytes.clone())
+        let routes = on_route(routes, "/releases/v0.1.7/managed.tar", 200u16, "", "application/octet-stream", managed_bytes.clone())
         let (ready_listener, ready_port) = it_listen()?
         defer std.sys.Net.close_quiet(move ready_listener)
         let args: Vec<str> = [
-            "install".clone(), "--keys".clone(), keys.clone(), "--channel".clone(), "stable".clone(),
-            "--metadata-url".clone(), "http://updates.test:${port}/channels".clone(),
-            "--targets-url".clone(), "http://updates.test:${port}/releases".clone(),
-            "--root".clone(), root.clone(), "--controller-root".clone(), controller.clone(),
-            "--systemd-dir".clone(), systemd_dir.clone(), "--config-dir".clone(), config_dir.clone(),
-            "--keep-list-dir".clone(), keep_dir.clone(), "--data-dir".clone(), data_dir.clone(),
-            "--systemctl".clone(), fake.clone(),
-            "--ready-url".clone(), "http://127.0.0.1:${ready_port}".clone(),
-            "--allow-http".clone(), "--yes".clone(), "--no-sudo".clone(),
+            "install", "--keys", keys.clone(), "--channel", "stable",
+            "--metadata-url", "http://updates.test:${port}/channels".clone(),
+            "--targets-url", "http://updates.test:${port}/releases".clone(),
+            "--root", root.clone(), "--controller-root", controller.clone(),
+            "--systemd-dir", systemd_dir.clone(), "--config-dir", config_dir.clone(),
+            "--keep-list-dir", keep_dir.clone(), "--data-dir", data_dir.clone(),
+            "--systemctl", fake.clone(),
+            "--ready-url", "http://127.0.0.1:${ready_port}".clone(),
+            "--allow-http", "--yes", "--no-sudo",
         ]
         let outcome = scope {
             let srv = fork { on_serve(listener, routes.clone(), 6u64) }
-            let ready = fork { it_serve_readyz(ready_listener, "tok".clone(), "0.1.7".clone(), "build-w4-race".clone(), "inv-new".clone(), 2u64) }
+            let ready = fork { it_serve_readyz(ready_listener, "tok", "0.1.7", "build-w4-race", "inv-new", 2u64) }
             let parsed = match parse(args) {
                 .Ok(p) => p,
                 .Err(err) => { std.test.fail_msg("args rejected: ${err.message}"); let _ = std.tasks.Task.join_ok<()>(move srv); let _ = std.tasks.Task.join_ok<()>(move ready); return },

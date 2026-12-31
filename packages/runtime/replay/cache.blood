@@ -28,28 +28,28 @@
 namespace replay
 
 /// Default completed-entry retention capacity.
-pub const DEFAULT_CACHE_CAPACITY: u64 = 256u64
+priv const DEFAULT_CACHE_CAPACITY: u64 = 256u64
 
 /// Default TTL for completed entries: 300 s in nanoseconds.
-pub const DEFAULT_CACHE_TTL_NS: u64 = 300_000_000_000u64
+priv const DEFAULT_CACHE_TTL_NS: u64 = 300_000_000_000u64
 
 /// Default per-connection executing call cap.
-pub const DEFAULT_MAX_EXECUTING: u64 = 64u64
+priv const DEFAULT_MAX_EXECUTING: u64 = 64u64
 
 /// Default per-connection waiting call cap.
-pub const DEFAULT_MAX_WAITING: u64 = 1024u64
+priv const DEFAULT_MAX_WAITING: u64 = 1024u64
 
 /// Default global executing call cap across all connections.
-pub const DEFAULT_MAX_GLOBAL_EXECUTING: u64 = 256u64
+priv const DEFAULT_MAX_GLOBAL_EXECUTING: u64 = 256u64
 
 /// Default global byte ceiling for retained completed replies in one replay cache.
 /// Bounds the 256 × 16 MiB worst case to a single 64 MiB budget.
-pub const DEFAULT_CACHE_MAX_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const DEFAULT_CACHE_MAX_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 
 /// Largest single completed reply retained by the cache. Aligned with the 16 MiB WS message
 /// ceiling; larger replies are delivered to waiters
 /// but never retained for replay.
-pub const DEFAULT_MAX_REPLY_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const DEFAULT_MAX_REPLY_BYTES: u64 = 16u64 * 1024u64 * 1024u64
 
 const U64_MAX: u64 = 18446744073709551615u64
 const ORDER_COMPACT_MIN_HEAD: u64 = 64u64
@@ -58,9 +58,6 @@ priv fn sat_sub(a: u64, b: u64) -> u64 {
     if a < b { 0u64 } else { a - b }
 }
 
-priv fn sat_add(a: u64, b: u64) -> u64 {
-    if b > U64_MAX - a { U64_MAX } else { a + b }
-}
 
 /// Wire reply frame stored in the replay cache (independent of socket transport).
 @derive(Eq)
@@ -72,7 +69,7 @@ pub enum ReplyFrame {
 
 /// Bytes retained by a `ReplyFrame` payload (sum of owned string lengths; fixed-width ids and
 /// enum tags are not counted as heap retention).
-pub fn ReplyFrame.retained_bytes(frame: ReplyFrame) -> u64 {
+priv fn ReplyFrame.retained_bytes(frame: ReplyFrame) -> u64 {
     match frame {
         .Reply { result_json, .. } => result_json.len(),
         .Error { name, message, .. } => name.len() + message.len(),
@@ -82,7 +79,7 @@ pub fn ReplyFrame.retained_bytes(frame: ReplyFrame) -> u64 {
 
 /// State of one entry in `ReplayCache`.
 @derive(Eq)
-pub enum CacheEntryState {
+priv enum CacheEntryState {
     /// Call has been admitted and has not completed yet. Never expires; never evicted by capacity.
     InFlight {
         has_permit: bool,
@@ -99,14 +96,14 @@ pub enum CacheEntryState {
 
 /// One keyed cache entry `(scope, id, route, args_key) -> CacheEntryState`.
 @derive(Eq)
-pub struct CacheEntry {
+priv struct CacheEntry {
     pub key: DedupKey,
     pub state: CacheEntryState,
 }
 
 /// Outcome returned when a leader publishes a completed reply.
 @derive(Copy, Eq)
-pub struct CompleteOutcome {
+priv struct CompleteOutcome {
     /// `true` if a `Completed` entry is now retained (`false` when `capacity == 0`).
     pub retained: bool,
     /// `true` if a matching `InFlight` entry was transitioned.
@@ -219,12 +216,12 @@ pub fn ReplayCache.retained_bytes(cache: ReplayCache) -> u64 {
 
 /// Maximum per-connection pending calls (`max_executing + max_waiting`).
 pub fn ReplayCache.pending_limit(cache: ReplayCache) -> u64 {
-    sat_add(cache.max_executing, cache.max_waiting)
+    primitives.sat_add(cache.max_executing, cache.max_waiting)
 }
 
 /// Current per-connection pending calls (`conn_executing + conn_waiting`).
 pub fn ReplayCache.pending_count(cache: ReplayCache) -> u64 {
-    sat_add(cache.conn_executing, cache.conn_waiting)
+    primitives.sat_add(cache.conn_executing, cache.conn_waiting)
 }
 
 /// Number of `Completed` entries currently retained (O(1)).
@@ -271,12 +268,12 @@ priv fn ReplayCache.index_completed_id(mut cache: ReplayCache, key: DedupKey) {
     let sid = ScopeIdKey { scope: key.scope.clone(), id: key.id }
     match cache.completed_by_id.remove(sid.clone()) {
         .Some(list) => {
-            let exists = false
-            for existing in list {
+            let exists = for existing in list {
                 if existing == key {
-                    exists = true
-                    break
+                    break true
                 }
+            } else {
+                false
             }
             if !exists {
                 list.push(key.clone())
@@ -333,7 +330,7 @@ priv fn ReplayCache.remove_completed_if_seq(mut cache: ReplayCache, key: DedupKe
 
 /// Lazily removes a single `Completed` entry if it is expired at `now_ns`.
 /// Returns `true` if an expired entry was removed.
-pub fn ReplayCache.expire_key_if_stale(mut cache: ReplayCache, key: DedupKey, now_ns: u64) -> bool {
+priv fn ReplayCache.expire_key_if_stale(mut cache: ReplayCache, key: DedupKey, now_ns: u64) -> bool {
     let expired_info: Option<(u64, u64)> = match cache.completed.get_view(key) {
         .Some(state) => match state {
             .Completed { reply, stored_at_ns, seq } => {
@@ -418,7 +415,7 @@ pub fn ReplayCache.is_in_flight(cache: ReplayCache, key: DedupKey) -> bool {
 /// Evicts the oldest `Completed` entries (smallest `seq`) from the front of `completed_order`
 /// until both entry capacity and global byte ceiling are satisfied. `InFlight` entries are never
 /// evicted.
-pub fn ReplayCache.enforce_capacity(mut cache: ReplayCache) {
+priv fn ReplayCache.enforce_capacity(mut cache: ReplayCache) {
     let total = cache.completed_order.len()
     while (cache.completed.len() > cache.capacity || cache.cache_bytes > cache.max_cache_bytes)
         && cache.order_head < total
@@ -444,7 +441,7 @@ pub fn ReplayCache.insert_in_flight(mut cache: ReplayCache, key: DedupKey) {
             joined_waiters: 0u64,
         },
     )
-    cache.conn_waiting = sat_add(cache.conn_waiting, 1u64)
+    cache.conn_waiting = primitives.sat_add(cache.conn_waiting, 1u64)
 }
 
 /// Increments the joined-waiter count on an existing `InFlight` entry and reserves one pending
@@ -458,10 +455,10 @@ pub fn ReplayCache.add_waiter(mut cache: ReplayCache, key: DedupKey) -> bool {
         .InFlight {
             has_permit,
             leader_waiting,
-            joined_waiters: sat_add(joined_waiters, 1u64),
+            joined_waiters: primitives.sat_add(joined_waiters, 1u64),
         },
     )
-    cache.conn_waiting = sat_add(cache.conn_waiting, 1u64)
+    cache.conn_waiting = primitives.sat_add(cache.conn_waiting, 1u64)
     true
 }
 
@@ -533,8 +530,8 @@ pub fn ReplayCache.try_acquire_permit(mut cache: ReplayCache, key: DedupKey) -> 
             if leader_waiting {
                 cache.conn_waiting = sat_sub(cache.conn_waiting, 1u64)
             }
-            cache.conn_executing = sat_add(cache.conn_executing, 1u64)
-            cache.global_executing = sat_add(cache.global_executing, 1u64)
+            cache.conn_executing = primitives.sat_add(cache.conn_executing, 1u64)
+            cache.global_executing = primitives.sat_add(cache.global_executing, 1u64)
             true
         }
         .Completed { .. } => false,
@@ -573,7 +570,7 @@ priv fn ReplayCache.store_completed(
         }
     }
     let seq = cache.next_seq
-    cache.next_seq = sat_add(cache.next_seq, 1u64)
+    cache.next_seq = primitives.sat_add(cache.next_seq, 1u64)
     let _ = cache.completed.insert(
         key.clone(),
         .Completed {
@@ -588,7 +585,7 @@ priv fn ReplayCache.store_completed(
         seq,
         bytes: reply_bytes,
     })
-    cache.cache_bytes = sat_add(sat_sub(cache.cache_bytes, old_bytes), reply_bytes)
+    cache.cache_bytes = primitives.sat_add(sat_sub(cache.cache_bytes, old_bytes), reply_bytes)
     cache.enforce_capacity()
 }
 
@@ -613,7 +610,7 @@ pub fn ReplayCache.complete(
 
     match cache.in_flight.remove(key.clone()) {
         .Some(.InFlight { has_permit, leader_waiting, joined_waiters }) => {
-            let waiters_to_notify = sat_add(
+            let waiters_to_notify = primitives.sat_add(
                 if leader_waiting { 1u64 } else { 0u64 },
                 joined_waiters,
             )

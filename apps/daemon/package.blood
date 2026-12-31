@@ -3,6 +3,9 @@ Package {
     name: "daemon"
     version: "0.1.0"
     entry: "daemon.main"
+    // .Scheduler enables std.tasks.PoolTasks in main.blood and mirrors gateway_fetch/gateway_http's
+    // declared pkg/http caps (Blood 0.0.28 requires owning caps and Dep edges to cover every
+    // capability declared by a dependency).
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
@@ -24,6 +27,7 @@ Package {
         Dep { name: "steam_bundle", caps: [] }
         Dep { name: "storage", caps: [.Fs, .Clock, .Env], allow_ffi: true }
         Dep { name: "storage_pure", caps: [] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls_native", caps: [.Net, .Clock], allow_ffi: true }
         Dep { name: "ws_session", caps: [] }
     ]

@@ -7,7 +7,7 @@ namespace gateway_http
 
 /// One frozen contract route entry (pattern, method, auth mode, handler kind, router id).
 @derive(Eq)
-pub struct DeclaredHttpRoute {
+priv struct DeclaredHttpRoute {
     pub pattern: str
     pub router_pattern: str
     pub method: str
@@ -17,7 +17,7 @@ pub struct DeclaredHttpRoute {
 }
 
 /// Exact 18 routes in `build_router` / contract declaration order.
-pub const DECLARED_HTTP_ROUTES: [DeclaredHttpRoute; 18] = [
+priv const DECLARED_HTTP_ROUTES: [DeclaredHttpRoute; 18] = [
     DeclaredHttpRoute { pattern: "/healthz", router_pattern: "/healthz", method: "GET", auth: "public", handler_kind: "health", route_id: ROUTE_HEALTHZ },
     DeclaredHttpRoute { pattern: "/readyz", router_pattern: "/readyz", method: "GET", auth: "token", handler_kind: "health", route_id: ROUTE_READYZ },
     DeclaredHttpRoute { pattern: "/cef/status", router_pattern: "/cef/status", method: "GET", auth: "token", handler_kind: "cef", route_id: ROUTE_CEF_STATUS },
@@ -52,7 +52,7 @@ priv fn method_from_name(raw: str) -> http.Method {
 
 /// Registers the exact 18 contract routes. `/fetch` (contract method `ANY`) is registered for
 /// every standard method supported by the router, each with a unique route id.
-pub fn register_declared_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+priv fn register_declared_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     for r in DECLARED_HTTP_ROUTES {
         if r.route_id == ROUTE_FETCH {
             let body_cap: Option<u64> = .Some(MAX_FETCH_BODY_BYTES)

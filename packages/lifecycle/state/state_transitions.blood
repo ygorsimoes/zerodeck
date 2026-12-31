@@ -100,7 +100,7 @@ pub fn UpdateState.confirm(state: UpdateState) -> UpdateState {
             }
         }
     }
-    match confirmed_preview.clone() {
+    match confirmed_preview {
         .Some(session) => {
             next.rollback_target = match session.anchor.clone() {
                 .Some(session_anchor) => if session_anchor.generation != candidate {
@@ -126,7 +126,7 @@ pub fn UpdateState.confirm(state: UpdateState) -> UpdateState {
             }
         }
     }
-    next.last_committed_transaction = .Some(pending.id.clone())
+    next.last_committed_transaction = .Some(pending.id)
     next.pending = .None
     next
 }
@@ -181,7 +181,7 @@ priv fn same_opt_generation(a: Option<GenerationId>, b: GenerationId) -> bool {
 }
 
 /// Migrates schema v1 state bytes to v2, reconciling the externally read `current` generation.
-pub fn migrate_v1(bytes: [u8], current: Option<GenerationId>) -> Result<UpdateState, StateError> {
+priv fn migrate_v1(bytes: [u8], current: Option<GenerationId>) -> Result<UpdateState, StateError> {
     let value = parse_json(bytes)?
     if !value.is_object() {
         return .Err(.MalformedJson)
@@ -226,7 +226,7 @@ pub fn migrate_v1(bytes: [u8], current: Option<GenerationId>) -> Result<UpdateSt
                     )
                 } else {
                     let transaction = runtime_pending(
-                        p.id.clone(),
+                        p.id,
                         p.previous.clone(),
                         p.candidate.clone(),
                         p.phase,

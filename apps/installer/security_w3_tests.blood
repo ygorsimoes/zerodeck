@@ -6,13 +6,6 @@
 ///   compare the computed SHA-256 digests until lines 197-202 — after both archives are extracted.
 namespace installer
 
-/// Minimal test-harness skip primitive: emits a structured marker that `tools/test-harness.py`
-/// counts and reports as `skipped=<test>: <reason>` while `blood test` still runs the file.
-priv fn w3_test_skip_installer(reason: str) {
-    let msg = "BLOOD_TEST_SKIP_V1 ${reason}"
-    let _ = dbg(msg)
-}
-
 fn w3_build_managed_variant(
     base: str,
     name: str,
@@ -22,10 +15,10 @@ fn w3_build_managed_variant(
 ) -> Result<(str, str), host_fs.HostFsError> needs { std.sys.Fs } {
     let out = std.bytes.Bytes.with_capacity(8192u64)
     let body = "#!/bin/sh\n# ${daemon_marker}\n"
-    append_entry(mut out, "bin/zerodeckd".clone(), false, 0o755u32, file_bytes(body))
-    append_entry(mut out, "python/zerodeck_py_host".clone(), false, 0o644u32, file_bytes("#!/usr/bin/env python3\n"))
-    append_entry(mut out, "frontend/index.js".clone(), false, 0o644u32, file_bytes("console.log('ok')\n"))
-    append_entry(mut out, "release.json".clone(), false, 0o644u32, file_bytes(release_json(version, build_id)))
+    append_entry(mut out, "bin/zerodeckd", false, 0o755u32, file_bytes(body))
+    append_entry(mut out, "python/zerodeck_py_host", false, 0o644u32, file_bytes("#!/usr/bin/env python3\n"))
+    append_entry(mut out, "frontend/index.js", false, 0o644u32, file_bytes("console.log('ok')\n"))
+    append_entry(mut out, "release.json", false, 0o644u32, file_bytes(release_json(version, build_id)))
     let bytes = finish_tar(move out)
     let path = host.path_join(base.clone(), name)
     host_fs.write_file_durable(path.clone(), bytes.view_of(), 0o644u32, false)?
@@ -33,9 +26,9 @@ fn w3_build_managed_variant(
 }
 
 test "W3-1.2 run_host must verify sha256 before extracting untrusted manual archive" {
-    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, trust_crypto.SodiumHost } {
+    provide { TestInstallerRuntimeLiteral } {
         if !host_fs.is_root() {
-            w3_test_skip_installer("requires root privileges")
+            test_skip("requires root privileges")
             return
         }
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w3-12-order")?
@@ -47,7 +40,7 @@ test "W3-1.2 run_host must verify sha256 before extracting untrusted manual arch
         let wrong_sha = "0000000000000000000000000000000000000000000000000000000000000000"
 
         let cli = match parse_host_args(
-            bad_manual, wrong_sha.clone(), managed, managed_sha,
+            bad_manual, wrong_sha, managed, managed_sha,
             td.join("root")?, td.join("controller")?, td.join("systemd")?,
             td.join("config")?, td.join("keep")?, td.join("data")?,
             fake, true, .None, .None,
@@ -70,9 +63,9 @@ test "W3-1.2 run_host must verify sha256 before extracting untrusted manual arch
 }
 
 test "W3-1.2 run_host must not extract swapped managed archive after sha256_file" {
-    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, trust_crypto.SodiumHost } {
+    provide { TestInstallerRuntimeLiteral } {
         if !host_fs.is_root() {
-            w3_test_skip_installer("requires root privileges")
+            test_skip("requires root privileges")
             return
         }
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w3-12-toctou")?
@@ -107,14 +100,14 @@ test "W3-1.2 run_host must not extract swapped managed archive after sha256_file
             let iter_dir = td.join("run-${attempt}")?
             let root = host.path_join(iter_dir.clone(), "root")
             let cli = match parse_host_args(
-                manual.clone(), manual_sha.clone(), target_path.clone(), good_sha.clone(),
+                manual, manual_sha, target_path, good_sha,
                 root.clone(),
                 host.path_join(iter_dir.clone(), "controller"),
                 host.path_join(iter_dir.clone(), "systemd"),
                 host.path_join(iter_dir.clone(), "config"),
                 host.path_join(iter_dir.clone(), "keep"),
                 host.path_join(iter_dir.clone(), "data"),
-                fake.clone(), false, .None, .None,
+                fake, false, .None, .None,
             ) {
                 .Ok(c) => c,
                 .Err(_) => {
@@ -123,11 +116,11 @@ test "W3-1.2 run_host must not extract swapped managed archive after sha256_file
                 }
             }
             if run_host(cli) is .Ok(_) {
-                let installed_bin = host.path_join(host.path_join(host.path_join(root.clone(), "generations"), good_sha.clone()), "bin/zerodeckd")
+                let installed_bin = host.path_join(host.path_join(host.path_join(root.clone(), "generations"), good_sha), "bin/zerodeckd")
                 let text_opt: Option<str> = try {
                     .Some(std.sys.Fs.read_text(installed_bin)?)
                 } catch {
-                    _ => .None,
+                    std.sys.IoError { .. } | std.Malformed { .. } => .None,
                 }
                 let text = text_opt ?? ""
                 if std.text.contains(text, "EVIL_DAEMON_SWAPPED") {

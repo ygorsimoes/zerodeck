@@ -168,7 +168,7 @@ pub fn ZipReader.close(move r: ZipReader) needs { std.sys.Fs } {
 }
 
 /// Descriptor size in bytes (from the initial bounded parse).
-pub fn ZipReader.size(r: ZipReader) -> u64 { r.size }
+priv fn ZipReader.size(r: ZipReader) -> u64 { r.size }
 
 /// Central-directory entries in archive order. Duplicate names are preserved, matching the
 /// pre-Blood ZIP reader policy.

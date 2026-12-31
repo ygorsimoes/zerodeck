@@ -1,0 +1,77 @@
+/// CLI dispatcher for `zerodeck-release website <badge|sync-docs|check-dist>` (EXT-16).
+namespace release
+
+priv fn run_website_command(globals: GlobalOpts, args: [str]) needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    if args.len() == 0u64 {
+        usage_and_exit("usage: zerodeck-release website <badge|sync-docs|check-dist> [OPTIONS]")
+        return
+    }
+    let sub: str = args[0u64].clone()
+    let rest: Vec<str> = []
+    let i: u64 = 1u64
+    while i < args.len() {
+        rest.push(args[i].clone())
+        i += 1u64
+    }
+    let repo_root: str = match optional_arg(rest.view_of(), "--repo-root") {
+        .Some(v) => v,
+        .None => globals.root.clone(),
+    }
+
+    if sub == "badge" {
+        let check: bool = arg_present(rest.view_of(), "--check")
+        match website_update_badge(repo_root.clone(), check) {
+            .Ok(res) => {
+                let rel: str = "docs/assets/badge-blood.svg"
+                if check && !res.up_to_date {
+                    std.sys.Stdio.eprintln("[website] ${rel} is stale for Blood ${res.version}; run `zerodeck-release website badge`")
+                    std.sys.Process.exit(1u8)
+                } else if res.wrote {
+                    write_stdout("[website] wrote ${rel} for Blood ${res.version}")
+                } else {
+                    write_stdout("[website] ${rel} matches Blood ${res.version}")
+                }
+            }
+            .Err(msg) => fail_and_exit("[website] badge failed: ${msg}"),
+        }
+    } else if sub == "sync-docs" {
+        let out_dir: Option<str> = optional_arg(rest.view_of(), "--out-dir")
+        let manifest: Option<str> = optional_arg(rest.view_of(), "--manifest")
+        let public_assets: Option<str> = optional_arg(rest.view_of(), "--public-assets")
+        let assets_src: Option<str> = optional_arg(rest.view_of(), "--assets-src")
+        let quiet: bool = arg_present(rest.view_of(), "--quiet")
+        match website_sync_docs(repo_root, out_dir, manifest, public_assets, assets_src) {
+            .Ok(_) => {
+                if !quiet {
+                    write_stdout("[website] synced canonical documentation to website/.generated/content/docs")
+                }
+            }
+            .Err(msg) => fail_and_exit("[website] sync-docs failed: ${msg}"),
+        }
+    } else if sub == "check-dist" {
+        let dist_dir: str = match optional_arg(rest.view_of(), "--dist") {
+            .Some(v) => v,
+            .None => ws_join_path(repo_root, "website/dist"),
+        }
+        match website_collect_dist_issues(dist_dir.clone()) {
+            .Ok(issues) => {
+                if issues.len() > 0u64 {
+                    std.sys.Stdio.eprintln("[website] found ${issues.len()} broken internal reference(s):")
+                    for issue in issues {
+                        std.sys.Stdio.eprintln("- ${issue}")
+                    }
+                    std.sys.Process.exit(1u8)
+                } else {
+                    write_stdout("[website] checked exported HTML links and assets in ${dist_dir}")
+                }
+            }
+            .Err(msg) => fail_and_exit("[website] check-dist failed: ${msg}"),
+        }
+    } else {
+        usage_and_exit("unknown website subcommand: ${sub}")
+    }
+}

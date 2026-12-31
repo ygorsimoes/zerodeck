@@ -6,7 +6,7 @@ namespace signer
 
 /// Normalized option values shared by `sign`, `verify`, and `public-key`.
 @derive(Eq)
-pub struct SignCli {
+priv struct SignCli {
     pub key: Option<str>,
     pub input: Option<str>,
     pub output: Option<str>,
@@ -16,7 +16,7 @@ pub struct SignCli {
 
 /// Parsed offline signer subcommand or informational action.
 @derive(Eq)
-pub enum SignerCommand {
+priv enum SignerCommand {
     Help,
     SubcommandHelp { command: str },
     Version,
@@ -28,17 +28,17 @@ pub enum SignerCommand {
 
 /// Usage error reported before any signing or filesystem operation.
 @derive(Eq)
-pub struct CliError {
+priv struct CliError {
     pub message: str,
 }
 
 /// Returns top-level help text including the command list and exit-code contract.
-pub fn help_text() -> str {
+priv fn help_text() -> str {
     "ZeroDeck offline release document signer\n\nUsage: zerodeck-signer <COMMAND> [OPTIONS]\n\nCommands:\n  sign        Sign a document with an Ed25519 private key\n  verify      Verify a detached signature against a trusted-root key list\n  public-key  Print the hex public key for a private key\n  keygen      Generate a new 32-byte seed key file (mode 0600)\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n\nExit codes:\n  0  Success\n  1  Signing, verification, or I/O failure\n  2  Usage error\n\nRun 'zerodeck-signer <COMMAND> --help' for command-specific options."
 }
 
 /// Returns command-specific help for a known subcommand, falling back to top-level help.
-pub fn subcommand_help_text(command: str) -> str {
+priv fn subcommand_help_text(command: str) -> str {
     if command == "sign" {
         return "Sign a document with an Ed25519 private key\n\nUsage: zerodeck-signer sign --key <PATH> --input <PATH> [--output <PATH>]\n       zerodeck-signer sign --key <PATH> <INPUT> [--output <PATH>]\n\nOptions:\n  -k, --key <PATH>     Private key file (mode 0600 or stricter) [required]\n  -i, --input <PATH>   Document to sign (aliases: --document, --in) [required]\n  -o, --output <PATH>  Signature output [default: <input>.sig]\n  -h, --help           Print help\n  -V, --version        Print version"
     }
@@ -55,7 +55,7 @@ pub fn subcommand_help_text(command: str) -> str {
 }
 
 /// Returns the `zerodeck-signer <version>` string from the shared version constant.
-pub fn version_text() -> str {
+priv fn version_text() -> str {
     "zerodeck-signer ${contracts.version.DECLARED_VERSION}"
 }
 
@@ -67,186 +67,160 @@ priv fn is_known_command(arg: str) -> bool {
     arg == "sign" || arg == "verify" || arg == "public-key" || arg == "keygen"
 }
 
-/// Parses CLI arguments excluding argv[0].
-pub fn parse_cli(args: [str]) -> Result<SignerCommand, CliError> {
+priv fn signer_spec() -> cli.Spec {
+    let s = cli.root("zerodeck-signer", "ZeroDeck offline release document signer")
+    s = cli.with_version(s, version_text())
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "key", .Maybe, cli.Attrs {
+        role: .Option { short: "k", long: "key", value_name: "PATH" },
+        help: "Private key file (mode 0600 or stricter)",
+    })
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "input", .Maybe, cli.Attrs {
+        role: .Option { short: "i", long: "input", aliases: ["document", "in"], value_name: "PATH" },
+        help: "Document to sign or verify",
+    })
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "output", .Maybe, cli.Attrs {
+        role: .Option { short: "o", long: "output", value_name: "PATH" },
+        help: "Signature output",
+    })
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "signature", .Maybe, cli.Attrs {
+        role: .Option { short: "s", long: "signature", value_name: "PATH" },
+        help: "Detached signature to verify",
+    })
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "keys", .Maybe, cli.Attrs {
+        role: .Option { long: "keys", value_name: "PATH" },
+        help: "Trusted root JSON",
+    })
+    let sign = cli.sub(mut s, cli.ROOT_CMD, "sign", "Sign a document with an Ed25519 private key")
+    let _ = cli.arg(mut s, sign, "input_pos", .Maybe, cli.Attrs {
+        role: .Positional { value_name: "INPUT" },
+        help: "Document to sign",
+    })
+    let verify = cli.sub(mut s, cli.ROOT_CMD, "verify", "Verify a detached signature against a trusted-root key list")
+    let _ = cli.arg(mut s, verify, "input_pos", .Maybe, cli.Attrs {
+        role: .Positional { value_name: "INPUT" },
+        help: "Document to verify",
+    })
+    let _ = cli.sub(mut s, cli.ROOT_CMD, "public-key", "Print the hex public key for a private key")
+    let _ = cli.sub(mut s, cli.ROOT_CMD, "keygen", "Generate a new 32-byte seed key file (mode 0600)")
+    s
+}
+
+priv fn signer_help_target(args: [str]) -> Option<str> {
+    let command_seen = false
     let command: str = ""
-    let command_set: bool = false
-    let key: Option<str> = .None
-    let input: Option<str> = .None
-    let output: Option<str> = .None
-    let signature: Option<str> = .None
-    let keys: Option<str> = .None
-    let positional: Option<str> = .None
     let i: u64 = 0u64
     while i < args.len() {
-        let arg: str = args[i]
+        let arg = args[i]
         if arg == "-h" || arg == "--help" {
-            if command_set {
-                return .Ok(.SubcommandHelp { command })
-            }
-            return .Ok(.Help)
+            if command_seen { return .Some(command.clone()) }
+            return .Some("")
         }
         if arg == "-V" || arg == "--version" {
-            return .Ok(.Version)
+            return .None
         }
-        if arg == "--key" || arg == "-k" {
-            if key is .Some(_) {
-                return .Err(usage("duplicate flag '--key'"))
-            }
-            if i + 1u64 >= args.len() || args[i + 1u64].len == 0u64 {
-                return .Err(usage("a value is required for '--key <PATH>'"))
-            }
-            key = .Some(args[i + 1u64].clone())
+        if arg == "-k" || arg == "--key" || arg == "-i" || arg == "--input"
+            || arg == "--document" || arg == "--in" || arg == "-o" || arg == "--output"
+            || arg == "-s" || arg == "--signature" || arg == "--keys"
+        {
             i = i + 2u64
             continue
         }
-        if arg.starts_with("--key=") {
-            if key is .Some(_) {
-                return .Err(usage("duplicate flag '--key'"))
-            }
-            let v: str = arg[6u64..arg.len()].clone()
-            if v.len == 0u64 { return .Err(usage("a non-empty value is required for '--key <PATH>'")) }
-            key = .Some(v)
+        if arg.starts_with("--key=") || arg.starts_with("--input=") || arg.starts_with("--document=")
+            || arg.starts_with("--in=") || arg.starts_with("--output=")
+            || arg.starts_with("--signature=") || arg.starts_with("--keys=")
+        {
             i = i + 1u64
             continue
         }
-        if arg == "--input" || arg == "--document" || arg == "--in" || arg == "-i" {
-            if input is .Some(_) {
-                return .Err(usage("duplicate flag '--input'"))
-            }
-            if positional is .Some(_) {
-                return .Err(usage("cannot specify both positional input and '--input'"))
-            }
-            if i + 1u64 >= args.len() || args[i + 1u64].len == 0u64 {
-                return .Err(usage("a value is required for '--input <PATH>'"))
-            }
-            input = .Some(args[i + 1u64].clone())
-            i = i + 2u64
-            continue
+        if !arg.starts_with("-") && !command_seen {
+            command_seen = true
+            command = arg.clone()
         }
-        if arg.starts_with("--input=") {
-            if input is .Some(_) {
-                return .Err(usage("duplicate flag '--input'"))
-            }
-            if positional is .Some(_) {
-                return .Err(usage("cannot specify both positional input and '--input'"))
-            }
-            let v: str = arg[8u64..arg.len()].clone()
-            if v.len == 0u64 { return .Err(usage("a non-empty value is required for '--input <PATH>'")) }
-            input = .Some(v)
-            i = i + 1u64
-            continue
-        }
-        if arg.starts_with("--document=") {
-            if input is .Some(_) {
-                return .Err(usage("duplicate flag '--input'"))
-            }
-            if positional is .Some(_) {
-                return .Err(usage("cannot specify both positional input and '--document'"))
-            }
-            let v: str = arg[11u64..arg.len()].clone()
-            if v.len == 0u64 { return .Err(usage("a non-empty value is required for '--document <PATH>'")) }
-            input = .Some(v)
-            i = i + 1u64
-            continue
-        }
-        if arg.starts_with("--in=") {
-            if input is .Some(_) {
-                return .Err(usage("duplicate flag '--input'"))
-            }
-            if positional is .Some(_) {
-                return .Err(usage("cannot specify both positional input and '--in'"))
-            }
-            let v: str = arg[5u64..arg.len()].clone()
-            if v.len == 0u64 { return .Err(usage("a non-empty value is required for '--in <PATH>'")) }
-            input = .Some(v)
-            i = i + 1u64
-            continue
-        }
-        if arg == "--output" || arg == "-o" {
-            if output is .Some(_) {
-                return .Err(usage("duplicate flag '--output'"))
-            }
-            if i + 1u64 >= args.len() || args[i + 1u64].len == 0u64 {
-                return .Err(usage("a value is required for '--output <PATH>'"))
-            }
-            output = .Some(args[i + 1u64].clone())
-            i = i + 2u64
-            continue
-        }
-        if arg.starts_with("--output=") {
-            if output is .Some(_) {
-                return .Err(usage("duplicate flag '--output'"))
-            }
-            let v: str = arg[9u64..arg.len()].clone()
-            if v.len == 0u64 { return .Err(usage("a non-empty value is required for '--output <PATH>'")) }
-            output = .Some(v)
-            i = i + 1u64
-            continue
-        }
-        if arg == "--signature" || arg == "-s" {
-            if signature is .Some(_) {
-                return .Err(usage("duplicate flag '--signature'"))
-            }
-            if i + 1u64 >= args.len() || args[i + 1u64].len == 0u64 {
-                return .Err(usage("a value is required for '--signature <PATH>'"))
-            }
-            signature = .Some(args[i + 1u64].clone())
-            i = i + 2u64
-            continue
-        }
-        if arg.starts_with("--signature=") {
-            if signature is .Some(_) {
-                return .Err(usage("duplicate flag '--signature'"))
-            }
-            let v: str = arg[12u64..arg.len()].clone()
-            if v.len == 0u64 { return .Err(usage("a non-empty value is required for '--signature <PATH>'")) }
-            signature = .Some(v)
-            i = i + 1u64
-            continue
-        }
-        if arg == "--keys" {
-            if keys is .Some(_) {
-                return .Err(usage("duplicate flag '--keys'"))
-            }
-            if i + 1u64 >= args.len() || args[i + 1u64].len == 0u64 {
-                return .Err(usage("a value is required for '--keys <PATH>'"))
-            }
-            keys = .Some(args[i + 1u64].clone())
-            i = i + 2u64
-            continue
-        }
-        if arg.starts_with("--keys=") {
-            if keys is .Some(_) {
-                return .Err(usage("duplicate flag '--keys'"))
-            }
-            let v: str = arg[7u64..arg.len()].clone()
-            if v.len == 0u64 { return .Err(usage("a non-empty value is required for '--keys <PATH>'")) }
-            keys = .Some(v)
-            i = i + 1u64
-            continue
-        }
-        if arg.starts_with("-") {
-            return .Err(usage("unexpected argument '${arg}' found"))
-        }
-        if !command_set {
-            if is_known_command(arg) {
-                command = arg.clone()
-                command_set = true
-                i = i + 1u64
-                continue
-            }
-            return .Err(usage("unknown command '${arg}' (expected 'sign', 'verify', 'public-key', or 'keygen')"))
-        }
-        if (command == "sign" || command == "verify") && positional is .None && input is .None {
-            positional = .Some(arg.clone())
-            i = i + 1u64
-            continue
-        }
-        return .Err(usage("unexpected argument '${arg}' found"))
+        i = i + 1u64
     }
-    if !command_set {
+    .Some("")
+}
+
+priv fn map_parse_error(err: cli.ParseError) -> CliError {
+    match err {
+        .UnknownFlag { flag, .. } => CliError { message: "unexpected argument '${flag}' found" },
+        .UnknownSubcommand { name, .. } => CliError { message: "unknown command '${name}' (expected 'sign', 'verify', 'public-key', or 'keygen')" },
+        .UnexpectedArgument { token, .. } => CliError { message: "unexpected argument '${token}' found" },
+        .UnexpectedValue { flag, value, .. } => CliError { message: "unexpected value '${value}' for '${flag}' found; no more were expected" },
+        .MissingValue { flag, .. } => CliError { message: "a value is required for '${flag} <PATH>'" },
+        .InvalidValue { flag, raw, .. } => CliError { message: "invalid value '${raw}' for '${flag}'" },
+        .Duplicate { flag, .. } => CliError { message: "duplicate flag '${flag}'" },
+        .MissingRequired { .. } => CliError { message: "missing required argument" },
+        .MissingSubcommand { .. } => CliError { message: "a command is required ('sign', 'verify', 'public-key', or 'keygen')" },
+        .Conflict { first_flag, second_flag, .. } => CliError { message: "the argument '${first_flag}' cannot be used with '${second_flag}'" },
+        .MissingDependency { flag, .. } => CliError { message: "the argument '${flag}' requires another argument" },
+        .Custom { message, .. } => CliError { message: message.clone() },
+    }
+}
+
+priv fn text_opt(m: cli.Matches, field: str) -> Option<str> {
+    let vals = cli.texts(m, cli.ROOT_CMD, field)
+    if vals.is_empty() {
+        .None
+    } else {
+        .Some(vals[0u64].clone())
+    }
+}
+
+priv fn checked_path_opt(m: cli.Matches, field: str, flag: str) -> Result<Option<str>, CliError> {
+    match text_opt(m, field) {
+        .None => .Ok(.None),
+        .Some(v) => if v.len == 0u64 {
+            .Err(CliError { message: "a non-empty value is required for '${flag} <PATH>'" })
+        } else {
+            .Ok(.Some(v))
+        },
+    }
+}
+
+/// Parses CLI arguments excluding argv[0].
+priv fn parse_cli(args: [str]) -> Result<SignerCommand, CliError> {
+    let owned = Vec.with_capacity(args.len())
+    let ai: u64 = 0u64
+    while ai < args.len() {
+        owned.push(args[ai].clone())
+        ai = ai + 1u64
+    }
+    let spec = signer_spec()
+    let m: cli.Matches = match (try cli.matches(spec, owned)) {
+        .Ok(matched) => matched,
+        .Err(outcome) => match outcome.kind {
+            .Help { .. } => {
+                let target = signer_help_target(args) ?? ""
+                if target.len == 0u64 { return .Ok(.Help) }
+                return .Ok(.SubcommandHelp { command: target })
+            }
+            .Version => return .Ok(.Version),
+            .Completion { .. } => return .Err(usage("shell completions are not supported")),
+            .Error { err } => return .Err(map_parse_error(err)),
+        },
+    }
+    let sub = cli.chosen(m, cli.ROOT_CMD)
+    let command = m.spec.command_name(sub).clone()
+    if !is_known_command(command.clone()) {
         return .Err(usage("a command is required ('sign', 'verify', 'public-key', or 'keygen')"))
+    }
+    let key = checked_path_opt(m, "key", "--key")?
+    let input = checked_path_opt(m, "input", "--input")?
+    let output = checked_path_opt(m, "output", "--output")?
+    let signature = checked_path_opt(m, "signature", "--signature")?
+    let keys = checked_path_opt(m, "keys", "--keys")?
+    if command == "sign" || command == "verify" {
+        let positionals = cli.texts(m, sub, "input_pos")
+        if positionals.len() > 1u64 {
+            return .Err(usage("unexpected argument '${positionals[1u64]}' found"))
+        }
+        if positionals.len() == 1u64 {
+            if input is .Some(_) {
+                return .Err(usage("cannot specify both positional input and '--input'"))
+            }
+            input = .Some(positionals[0u64].clone())
+        }
     }
     if command == "keygen" {
         if key is .Some(_) { return .Err(usage("'--key' is not supported by 'keygen'")) }
@@ -259,11 +233,7 @@ pub fn parse_cli(args: [str]) -> Result<SignerCommand, CliError> {
         }
         return .Ok(.Keygen { output: out })
     }
-    let input_value: Option<str> = match input {
-        .Some(v) => .Some(v),
-        .None => positional,
-    }
-    let cli = SignCli { key, input: input_value, output, signature, keys }
+    let cli = SignCli { key, input, output, signature, keys }
     if command == "sign" {
         if cli.signature is .Some(_) { return .Err(usage("'--signature' is not supported by 'sign'")) }
         if cli.keys is .Some(_) { return .Err(usage("'--keys' is not supported by 'sign'")) }

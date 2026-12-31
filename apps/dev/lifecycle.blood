@@ -1,0 +1,506 @@
+/// Lifecycle command handlers: `check`, `run` (launch), `logs`, `clean`, `sha256`, `http-get`.
+namespace dev
+
+/// Executes `zerodeck-dev check` (fetch, check, policy graph/license, release version check).
+pub fn run_check(
+    style: TermStyle,
+    opts: DevOptions,
+    paths: DevPaths,
+    pins: ToolchainPins,
+) -> Result<(), (str, str)> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    ui_stage(style, "Check")
+    let (runtime, _) = run_preflight(opts, paths.clone(), pins.clone(), false)?
+    let bin_dir: str = std.path.join(paths.home_dir.clone(), "bin")
+    match (try std.sys.Fs.make_dir_all(bin_dir.clone())) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(("cannot create ${bin_dir}: ${e.kind}", "pass --home DIR pointing to a writable directory")),
+    }
+    let lock_fd: std.os.Fd = acquire_cache_lock(paths.clone())?
+    defer { std.sys.Fs.close_quiet(move lock_fd) }
+    let stats: BuildStats = BuildStats.new()
+    ensure_blood_image(style, runtime.clone(), paths.clone(), pins.clone(), mut stats)?
+    print_out("dev: running blood check (${runtime})...")
+    match run_blood(runtime.clone(), paths.clone(), pins.clone(), ["pkg", "fetch"]) {
+        .Ok(0u8) => {}
+        _ => return .Err(("blood pkg fetch failed", "check network access or seed the Blood cache")),
+    }
+    match run_blood(runtime.clone(), paths.clone(), pins.clone(), ["check"]) {
+        .Ok(0u8) => {}
+        _ => return .Err(("blood check failed", "fix the reported diagnostics and rerun")),
+    }
+    let bin_prefix: str = if runtime == "docker" { "/dev-home/bin" } else { bin_dir }
+    match run_blood(runtime.clone(), paths.clone(), pins.clone(), ["build", "policy.main", "-o", "${bin_prefix}/zerodeck-policy"]) {
+        .Ok(0u8) => {}
+        _ => return .Err(("policy build failed", "inspect the output above")),
+    }
+    match run_blood(runtime.clone(), paths.clone(), pins.clone(), ["build", "release.main", "-o", "${bin_prefix}/zerodeck-release"]) {
+        .Ok(0u8) => {}
+        _ => return .Err(("release build failed", "inspect the output above")),
+    }
+    print_out("dev: running zerodeck-policy graph...")
+    match run_dev_tool(runtime.clone(), paths.clone(), pins.clone(), "${bin_prefix}/zerodeck-policy", ["graph"]) {
+        .Ok(0u8) => {}
+        _ => return .Err(("zerodeck-policy graph failed", "inspect the output above")),
+    }
+    print_out("dev: running zerodeck-policy license...")
+    match run_dev_tool(runtime.clone(), paths.clone(), pins.clone(), "${bin_prefix}/zerodeck-policy", ["license"]) {
+        .Ok(0u8) => {}
+        _ => return .Err(("zerodeck-policy license failed", "inspect the output above")),
+    }
+    print_out("dev: running zerodeck-release versions check...")
+    match run_dev_tool(runtime.clone(), paths, pins, "${bin_prefix}/zerodeck-release", ["versions", "check"]) {
+        .Ok(0u8) => {}
+        _ => return .Err(("zerodeck-release versions check failed", "inspect the output above")),
+    }
+    print_out("dev: check passed (${runtime}).")
+    .Ok(())
+}
+
+priv fn readiness_ok(port: u16, token: str, frontend_expected: bool) -> bool needs { std.sys.Net } {
+    let url: str = "http://127.0.0.1:${port}/readyz"
+    let resp: HttpResponse = match http_get_loopback(url, ["X-Decky-Auth: ${token}"], 65536u64) {
+        .Ok(r) => r,
+        .Err(_) => return false,
+    }
+    if resp.status != 200u16 || !resp.body.contains("\"python_host_ready\":true") {
+        return false
+    }
+    if frontend_expected {
+        if !resp.body.contains("\"frontend_ready\":true") {
+            return false
+        }
+        match http_get_loopback("http://127.0.0.1:${port}/frontend/index.js", [], 1024u64) {
+            .Ok(fr) => if fr.status != 200u16 { return false },
+            .Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// Returns up to `limit` `daemon.log` lines matching `worker failed`, formatted as
+/// `<line_number>:<line>` (1-indexed) to match the shell contract.
+pub fn collect_worker_failures(log_text: str, limit: u64) -> Vec<str> {
+    let found: Vec<str> = []
+    let lines: Vec<str> = split_lines(log_text)
+    let i: u64 = 0u64
+    while i < lines.len() && found.len() < limit {
+        let line: str = lines[i].clone()
+        if line.contains("worker failed") {
+            found.push("${i + 1u64}:${line}")
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+priv fn print_last_log(log_file: str) needs { std.sys.Fs, std.sys.Stdio } {
+    match read_text_opt(log_file.clone()) {
+        .Some(text) => {
+            print_err("\n--- last lines of ${log_file} ---")
+            let lines: Vec<str> = split_lines(text)
+            let start: u64 = if lines.len() > 30u64 { lines.len() - 30u64 } else { 0u64 }
+            let i: u64 = start
+            while i < lines.len() {
+                print_err(lines[i].clone())
+                i = i + 1u64
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Launches `zerodeckd`, polls loopback `/healthz` + `/readyz` via `std.sys.Net`, prints the
+/// ready banner, and waits until the daemon exits.
+pub fn launch_daemon(
+    style: TermStyle,
+    opts: DevOptions,
+    paths: DevPaths,
+    prep: PreparedState,
+) -> Result<u8, (str, str)> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    if tcp_open_loopback(opts.port) {
+        if opts.port == 1337u16 {
+            return .Err((
+                "port 1337 on 127.0.0.1 is already in use (Decky Loader or another zerodeckd may be running)",
+                "stop that process or pass --port 1338",
+            ))
+        }
+        return .Err((
+            "port ${opts.port} on 127.0.0.1 is already in use",
+            "stop that process or pass --port <N>",
+        ))
+    }
+    if opts.cef_check {
+        let ctl: str = std.path.join(paths.home_dir.clone(), "bin/zerodeckctl")
+        if is_executable_file(ctl.clone()) {
+            let msg: str = match run_captured(ctl, ["steam-preflight"], .None) {
+                .Ok((_, out, err)) => {
+                    let combined: str = std.text.trim("${out} ${err}")
+                    let one_line: str = std.text.replace(std.text.replace(combined, "\r", ""), "\n", " ")
+                    if one_line.len > 0u64 { one_line } else { "unavailable" }
+                }
+                _ => "unavailable",
+            }
+            print_wrapped_out(style, "dev: CEF/Steam preflight: ${msg}", "", "  ")
+        } else {
+            print_out("dev: CEF/Steam preflight: skipped (zerodeckctl not built)")
+        }
+        if !tcp_open_loopback(8080u16) {
+            print_wrapped_out(
+                style,
+                "dev: note: Steam remote debugging is not reachable on 127.0.0.1:8080; enable ~/.steam/steam/.cef-enable-remote-debugging (or run zerodeckctl steam-preflight --enable-marker) and restart Steam for QAM.",
+                "",
+                "  ",
+            )
+        }
+    }
+    let log_file: str = std.path.join(paths.home_dir.clone(), "logs/daemon.log")
+    match (try std.sys.Fs.write(log_file.clone(), std.bytes.of_str(""))) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(("cannot write daemon log ${log_file}: ${e.kind}", "check permissions on ${paths.home_dir}/logs")),
+    }
+    let daemon_bin: str = std.path.join(paths.home_dir.clone(), "bin/zerodeckd")
+    let env_file: str = std.path.join(paths.home_dir.clone(), "dev.env")
+    let pid_file: str = std.path.join(paths.home_dir.clone(), "daemon.pid")
+    // Source dev.env and exec zerodeckd directly with stdout/stderr redirected to daemon.log.
+    let shell_cmd: str = ". \"${env_file}\"; "
+    if prep.frontend_dir.len == 0u64 {
+        shell_cmd = "${shell_cmd}unset ZERODECK_FRONTEND_DIR; "
+    }
+    shell_cmd = "${shell_cmd}exec \"${daemon_bin}\" --host 127.0.0.1 --port ${opts.port} >\"${log_file}\" 2>&1"
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, shell_cmd)
+    std.sys.in_dir(mut cmd, paths.root)
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let signals: std.sys.SignalWatcher = match (try std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])) {
+        .Ok(sw) => sw,
+        .Err(e) => return .Err(("cannot register signal handler: ${e.kind}", "retry ./scripts/dev")),
+    }
+    let child = match (try std.sys.spawn_io(cmd, spawn_opts)) {
+        .Ok(c) => c,
+        .Err(e) => {
+            let _ = try std.sys.Signals.close(move signals)
+            return .Err(("cannot start zerodeckd: ${e.kind}", "run ./scripts/dev doctor"))
+        }
+    }
+    let pid: u64 = std.sys.IoChild.pid(child).to_u64()
+    let _ = try std.sys.Fs.write(pid_file.clone(), std.bytes.of_str("${pid}\n"))
+    let deadline: u64 = std.sys.Clock.now() + 20_000_000_000u64
+    let ready: bool = false
+    let token: str = ""
+    while std.sys.Clock.now() < deadline {
+        if signal_received(signals) {
+            stop_daemon_child(pid, move child, pid_file)
+            let _ = try std.sys.Signals.close(move signals)
+            print_err("\ndev: stopped.")
+            return .Ok(0u8)
+        }
+        if !pid_alive(pid) {
+            let _ = try child.wait()
+            let _ = try std.sys.Fs.remove(pid_file)
+            let _ = try std.sys.Signals.close(move signals)
+            print_last_log(log_file.clone())
+            return .Err(("zerodeckd exited before becoming ready", "read ${log_file} or run ./scripts/dev doctor"))
+        }
+        match http_get_loopback("http://127.0.0.1:${opts.port}/healthz", [], 4096u64) {
+            .Ok(hr) => {
+                if hr.status == 200u16 {
+                    if token.len == 0u64 {
+                        match http_get_loopback("http://127.0.0.1:${opts.port}/auth/token", [], 4096u64) {
+                            .Ok(tr) => {
+                                if tr.status == 200u16 {
+                                    token = std.text.trim(tr.body)
+                                }
+                            }
+                            .Err(_) => {}
+                        }
+                    }
+                    if token.len > 0u64 && readiness_ok(opts.port, token.clone(), prep.frontend_expected) {
+                        ready = true
+                        break
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+        std.sys.Clock.sleep(std.time.millis(200i64))
+    }
+    if !ready {
+        stop_daemon_child(pid, move child, pid_file)
+        let _ = try std.sys.Signals.close(move signals)
+        print_last_log(log_file.clone())
+        return .Err((
+            "zerodeckd did not become ready at http://127.0.0.1:${opts.port} within 20 seconds",
+            "inspect ${log_file} or try ./scripts/dev doctor",
+        ))
+    }
+    let worker_failures: Vec<str> = match read_text_opt(log_file.clone()) {
+        .Some(text) => collect_worker_failures(text, 5u64),
+        .None => [],
+    }
+    if worker_failures.len() > 0u64 {
+        print_err("\ndev: warning: plugin worker failed during startup:")
+        for wf in worker_failures.view_of() {
+            print_err("  ${wf}")
+        }
+    }
+    print_out("")
+    if style.is_tty {
+        print_wrapped_out(style, format_build_summary(prep.stats), "", "  ")
+    }
+    if worker_failures.len() > 0u64 {
+        print_out("dev: ZeroDeck is reachable, but plugin workers failed (see ${log_file}).")
+    } else {
+        print_out("dev: ZeroDeck is ready.")
+    }
+    print_ready_line(style, "URL", "http://127.0.0.1:${opts.port} (health: /healthz, ready: /readyz with X-Decky-Auth)")
+    print_ready_line(style, "Dev home", paths.home_dir.clone())
+    print_ready_line(style, "Log", log_file)
+    print_ready_line(style, "Frontend", if prep.frontend_dir.len > 0u64 { prep.frontend_dir } else { "skipped (--no-frontend)" })
+    let demo_dir: str = std.path.join(paths.home_dir.clone(), "plugins/ci-echo")
+    print_ready_line(style, "Demo plugin", if is_dir(demo_dir.clone()) { "installed at ${demo_dir} (CI Echo)" } else { "disabled (--no-demo-plugin)" })
+    print_ready_line(style, "CLI", "${paths.home_dir}/bin/zd status | doctor | logs | qam status | dashboard")
+    print_ready_line(style, "Environment", "source ${paths.home_dir}/dev.env")
+    print_ready_line(style, "Stop", "Ctrl-C")
+    print_out("")
+    while true {
+        if signal_received(signals) {
+            stop_daemon_child(pid, move child, pid_file)
+            let _ = try std.sys.Signals.close(move signals)
+            print_err("\ndev: stopped.")
+            return .Ok(0u8)
+        }
+        if !pid_alive(pid) {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(100i64))
+    }
+    let exit_code: u8 = match (try child.wait()) {
+        .Ok(status) => match status {
+            .Code { code } => code,
+            .Signal { number } => if number == 15u8 || number == 2u8 { 0u8 } else { 128u8 + number },
+            .Unknown => 1u8,
+        },
+        .Err(_) => 1u8,
+    }
+    let _ = try std.sys.Signals.close(move signals)
+    let _ = try std.sys.Fs.remove(pid_file)
+    .Ok(exit_code)
+}
+
+priv fn signal_received(signals: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    match (try std.sys.Signals.try_recv(signals)) {
+        .Ok(.Some(_)) => true,
+        _ => false,
+    }
+}
+
+priv fn stop_daemon_child(
+    pid: u64,
+    move child: std.sys.IoChild,
+    pid_file: str,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if pid_alive(pid) {
+        let _ = try std.sys.Process.kill(pid, 15i32)
+        let tries: u64 = 0u64
+        while tries < 15u64 && pid_alive(pid) {
+            std.sys.Clock.sleep(std.time.millis(200i64))
+            tries = tries + 1u64
+        }
+        if pid_alive(pid) {
+            let _ = try std.sys.Process.kill(pid, 9i32)
+        }
+    }
+    let _ = try child.wait()
+    let _ = try std.sys.Fs.remove(pid_file)
+}
+
+priv fn print_ready_line(style: TermStyle, label: str, value: str) needs { std.sys.Stdio } {
+    let key: str = "${label}:"
+    let pad: str = ""
+    let i: u64 = key.len
+    while i < 13u64 {
+        pad = "${pad} "
+        i = i + 1u64
+    }
+    let prefix: str = "  ${key}${pad}"
+    if style.width > 0u64 {
+        print_wrapped_out(style, value, prefix, "               ")
+    } else {
+        print_out("${prefix}${value}")
+    }
+}
+
+priv fn pid_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0u64 {
+        return false
+    }
+    match (try std.sys.Process.kill(pid, 0i32)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Shows or follows `<home>/logs/daemon.log`.
+pub fn show_logs(opts: DevOptions, paths: DevPaths) -> Result<(), (str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let log: str = std.path.join(paths.home_dir, "logs/daemon.log")
+    if !is_file(log.clone()) {
+        return .Err(("no dev daemon log at ${log}", "run ./scripts/dev once, or check --home DIR"))
+    }
+    if opts.follow {
+        match run_inherited("tail", ["-n", "50", "-f", log], .None) {
+            .Ok(_) => .Ok(()),
+            .Err(e) => .Err((e, "check tail availability")),
+        }
+    } else {
+        match read_text_opt(log) {
+            .Some(text) => {
+                let lines: Vec<str> = split_lines(text)
+                let start: u64 = if lines.len() > 100u64 { lines.len() - 100u64 } else { 0u64 }
+                let i: u64 = start
+                while i < lines.len() {
+                    print_out(lines[i].clone())
+                    i = i + 1u64
+                }
+                .Ok(())
+            }
+            .None => .Err(("cannot read daemon log", "check permissions")),
+        }
+    }
+}
+
+/// Safely stops a matching `zerodeckd` recorded in `daemon.pid` and removes the dev home.
+pub fn clean_dev(opts: DevOptions, paths: DevPaths) -> Result<(), (str, str)> needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio
+} {
+    let home_env: Option<str> = std.sys.Env.var("HOME")
+    if !is_safe_clean_target(paths.home_dir.clone(), paths.root.clone(), home_env) {
+        return .Err((
+            "refusing to remove unsafe dev home path: ${paths.home_dir}",
+            "pass --home DIR pointing at the dev home",
+        ))
+    }
+    let target: str = normalize_lexical_path(paths.home_dir.clone())
+    let pid_file: str = std.path.join(paths.home_dir.clone(), "daemon.pid")
+    if is_file(pid_file.clone()) {
+        match read_text_opt(pid_file.clone()) {
+            .Some(raw) => {
+                let digits = std.bytes.Bytes.new()
+                let i: u64 = 0u64
+                while i < raw.len {
+                    let b: u8 = raw.byte(i)
+                    if b >= 48u8 && b <= 57u8 {
+                        digits.push_byte(b)
+                    }
+                    i = i + 1u64
+                }
+                match parse_u64_ascii(digits.into_str_lossy()) {
+                    .Some(pid) => {
+                        if pid_alive(pid) {
+                            let exe: str = match (try std.sys.Fs.read_link("/proc/${pid}/exe")) {
+                                .Ok(p) => p,
+                                .Err(_) => "",
+                            }
+                            let expected: str = "${target}/bin/zerodeckd"
+                            let expected_raw: str = "${paths.home_dir}/bin/zerodeckd"
+                            if exe == expected || exe == "${expected} (deleted)"
+                                || exe == expected_raw || exe == "${expected_raw} (deleted)"
+                            {
+                                print_out("dev: stopping zerodeckd (pid ${pid})...")
+                                let _ = try std.sys.Process.kill(pid, 15i32)
+                                let tries: u64 = 0u64
+                                while tries < 10u64 && pid_alive(pid) {
+                                    std.sys.Clock.sleep(std.time.millis(500i64))
+                                    tries = tries + 1u64
+                                }
+                                if pid_alive(pid) {
+                                    let _ = try std.sys.Process.kill(pid, 9i32)
+                                }
+                            } else {
+                                let label: str = if exe.len > 0u64 { exe } else { "unknown executable" }
+                                print_err("dev: warning: pid ${pid} is not the dev daemon for ${paths.home_dir} (${label}); not stopping it")
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        let _ = try std.sys.Fs.remove(pid_file)
+    }
+    let exists: bool = match (try std.sys.Fs.stat(paths.home_dir.clone())) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if !exists {
+        print_out("dev: nothing to remove (${paths.home_dir} does not exist)")
+        return .Ok(())
+    }
+    if !opts.yes {
+        let prompt = std.bytes.of_str("Remove dev home ${paths.home_dir}? [y/N] ")
+        let _ = try std.sys.Stdio.write_out(prompt.view_of())
+        let reader = std.io.StdinLineReader.new(.{})
+        let line_opt: Option<Option<str>> = try reader.next_line()
+        let ans: str = match line_opt {
+            .Some(.Some(line)) => std.text.trim(line),
+            _ => "",
+        }
+        if ans != "y" && ans != "Y" && ans != "yes" && ans != "YES" {
+            print_out("dev: aborted.")
+            return .Ok(())
+        }
+    }
+    match (try std.sys.Fs.remove_tree(paths.home_dir.clone())) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(("failed to remove ${paths.home_dir}: ${e.kind}", "check permissions")),
+    }
+    print_out("dev: removed ${paths.home_dir}")
+    if is_dir(paths.cache_host.clone()) {
+        print_out("dev: note: shared Blood cache kept at ${paths.cache_host}")
+    }
+    .Ok(())
+}
+
+/// Runs the `sha256` utility subcommand via `packages/platform/hash`.
+pub fn cmd_sha256(file: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match sha256_file_hex(file) {
+        .Ok(hex) => {
+            print_out(hex)
+            EXIT_OK
+        }
+        .Err(err) => {
+            print_err("dev: error: ${err}")
+            EXIT_ERROR
+        }
+    }
+}
+
+/// Runs the `http-get` utility subcommand via `std.sys.Net`.
+pub fn cmd_http_get(url: str, headers: [str], status_only: bool) -> u8 needs { std.sys.Net, std.sys.Stdio } {
+    match http_get_loopback(url, headers, 1_048_576u64) {
+        .Ok(resp) => {
+            if status_only {
+                print_out("${resp.status}")
+                EXIT_OK
+            } else if resp.status >= 200u16 && resp.status < 300u16 {
+                let b = std.bytes.of_str(resp.body)
+                let _ = try std.sys.Stdio.write_out(b.view_of())
+                EXIT_OK
+            } else {
+                print_err("dev: error: HTTP ${resp.status}")
+                EXIT_ERROR
+            }
+        }
+        .Err(err) => {
+            print_err("dev: error: ${err}")
+            EXIT_ERROR
+        }
+    }
+}

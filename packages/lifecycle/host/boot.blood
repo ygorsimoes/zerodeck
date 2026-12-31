@@ -6,22 +6,22 @@
 namespace host
 
 /// Schema version of the boot recovery marker.
-pub const BOOT_MARKER_SCHEMA: u32 = 1u32
+priv const BOOT_MARKER_SCHEMA: u32 = 1u32
 /// Relative path of the boot recovery marker under the update root.
-pub const BOOT_MARKER_FILE: str = "state/boot-recovery.json"
+priv const BOOT_MARKER_FILE: str = "state/boot-recovery.json"
 /// Kernel boot id source used on Linux.
-pub const BOOT_ID_PATH: str = "/proc/sys/kernel/random/boot_id"
+priv const BOOT_ID_PATH: str = "/proc/sys/kernel/random/boot_id"
 
 /// Parsed boot recovery marker.
 @derive(Eq)
-pub struct BootMarker {
+priv struct BootMarker {
     pub schema: u32,
     pub boot_id: str,
 }
 
 /// Typed refusal reasons returned when `exec-current` cannot safely start.
 @derive(Eq)
-pub enum BootRefusalReason {
+priv enum BootRefusalReason {
     BootIdUnavailable,
     MarkerMissing,
     MarkerMalformed,
@@ -33,7 +33,7 @@ pub enum BootRefusalReason {
 }
 
 /// Stable machine-readable code for a boot refusal reason.
-pub fn BootRefusalReason.code(r: BootRefusalReason) -> str {
+priv fn BootRefusalReason.code(r: BootRefusalReason) -> str {
     match r {
         .BootIdUnavailable => "boot_id_unavailable",
         .MarkerMissing => "marker_missing",
@@ -48,7 +48,7 @@ pub fn BootRefusalReason.code(r: BootRefusalReason) -> str {
 
 /// Decision for `exec-current`.
 @derive(Eq)
-pub enum BootDecision {
+priv enum BootDecision {
     Start { boot_id: str, generation: str },
     Refuse { reason: BootRefusalReason },
 }
@@ -101,7 +101,7 @@ pub fn parse_boot_marker(raw: str) -> Result<BootMarker, BootRefusalReason> {
 }
 
 /// Encodes a boot recovery marker deterministically.
-pub fn encode_boot_marker(boot_id: str) -> str {
+priv fn encode_boot_marker(boot_id: str) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("schema")
@@ -118,7 +118,7 @@ pub fn encode_boot_marker(boot_id: str) -> str {
 /// - Marker must exist, have schema 1, and match the current kernel `boot_id`.
 /// - No uncommitted transaction may remain pending.
 /// - Target generation must exist, be a valid 64-char lowercase SHA-256 id, and pass integrity.
-pub fn decide_exec_current(inp: BootCheckInput) -> BootDecision {
+priv fn decide_exec_current(inp: BootCheckInput) -> BootDecision {
     let resolved_boot_id = ""
     match inp.kernel_boot_id {
         .Some(raw_id) => {
@@ -175,7 +175,7 @@ pub fn decide_exec_current(inp: BootCheckInput) -> BootDecision {
 }
 
 /// Returns the boot ID to record after reconciliation, or `None` off Linux without a boot ID.
-pub fn boot_id_to_record(is_linux: bool, kernel_boot_id: Option<str>) -> Result<Option<str>, BootRefusalReason> {
+priv fn boot_id_to_record(is_linux: bool, kernel_boot_id: Option<str>) -> Result<Option<str>, BootRefusalReason> {
     match kernel_boot_id {
         .Some(raw) => {
             let trimmed = raw.trim().clone()

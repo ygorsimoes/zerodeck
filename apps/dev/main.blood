@@ -1,0 +1,218 @@
+/// `zerodeck-dev` entry point.
+namespace dev
+
+priv fn resolve_dev_paths(opts: DevOptions, pins: ToolchainPins) -> Result<DevPaths, (str, str)> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process
+} {
+    let ws_file: str = std.path.join(opts.root.clone(), "workspace.blood")
+    if !is_file(ws_file) {
+        return .Err((
+            "no workspace.blood under ${opts.root}",
+            "pass --root DIR pointing at the ZeroDeck checkout",
+        ))
+    }
+    let root: str = match (try std.sys.Fs.resolve(opts.root.clone())) {
+        .Ok(r) => r,
+        .Err(_) => normalize_lexical_path(opts.root.clone()),
+    }
+    let repo_writable: bool = dir_writable_problem(root.clone()) is .None
+    let home_dir: str = if opts.home_set {
+        if opts.home_dir.len > 0u64 && opts.home_dir.byte(0u64) == 47u8 {
+            normalize_lexical_path(opts.home_dir.clone())
+        } else {
+            match (try std.sys.Fs.resolve(opts.home_dir.clone())) {
+                .Ok(r) => r,
+                .Err(_) => normalize_lexical_path(opts.home_dir.clone()),
+            }
+        }
+    } else if repo_writable {
+        std.path.join(root.clone(), ".dev-home")
+    } else {
+        let state_base: str = match std.sys.Env.var("XDG_STATE_HOME") {
+            .Some(x) => if x.len > 0u64 { x } else { "" },
+            .None => "",
+        }
+        if state_base.len == 0u64 {
+            match std.sys.Env.var("HOME") {
+                .Some(h) => if h.len > 0u64 { state_base = std.path.join(h, ".local/state") },
+                .None => {}
+            }
+        }
+        if state_base.len == 0u64 {
+            return .Err((
+                "cannot resolve the default dev home: HOME is unset and XDG_STATE_HOME is empty",
+                "set HOME or XDG_STATE_HOME, or pass --home DIR",
+            ))
+        }
+        let wid: str = workspace_state_id(root.clone())
+        std.path.join(state_base, "zerodeck/workspaces/${wid}/dev-home")
+    }
+    let data_base: str = match std.sys.Env.var("XDG_DATA_HOME") {
+        .Some(x) => if x.len > 0u64 { x } else { "" },
+        .None => "",
+    }
+    if data_base.len == 0u64 {
+        match std.sys.Env.var("HOME") {
+            .Some(h) => if h.len > 0u64 { data_base = std.path.join(h, ".local/share") },
+            .None => {}
+        }
+    }
+    if data_base.len == 0u64 {
+        return .Err((
+            "cannot resolve the user-space data directory: HOME is unset and XDG_DATA_HOME is empty",
+            "set HOME or XDG_DATA_HOME, or pass --home DIR",
+        ))
+    }
+    let data_root: str = normalize_lexical_path(std.path.join(data_base, "zerodeck"))
+    let (cache_host, cache_parent, lock_path) = match resolve_cache_tuple(
+        std.sys.Env.var("ZERODECK_BLOOD_CACHE"),
+        std.sys.Env.var("XDG_CACHE_HOME"),
+        std.sys.Env.var("HOME"),
+    ) {
+        .Some(t) => t,
+        .None => {
+            return .Err((
+                "cannot locate the Blood cache (set ZERODECK_BLOOD_CACHE, XDG_CACHE_HOME or HOME)",
+                "set ZERODECK_BLOOD_CACHE=<writable-dir>",
+            ))
+        }
+    }
+    .Ok(DevPaths {
+        root,
+        repo_writable,
+        home_dir,
+        home_set: opts.home_set,
+        data_root: data_root.clone(),
+        user_blood_bin: std.path.join(data_root.clone(), "bin/blood"),
+        user_blood_store: std.path.join(data_root.clone(), "std-store"),
+        user_node_dir: std.path.join(data_root.clone(), "node/node-v${pins.node_version}"),
+        user_pnpm_prefix: std.path.join(data_root, "pnpm"),
+        cache_host,
+        cache_parent,
+        lock_path,
+    })
+}
+
+priv fn run_cli(argv: [str]) -> u8 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Tty
+} {
+    let default_root: str = match std.sys.Env.var("ZERODECK_DEV_ROOT") {
+        .Some(r) => if r.len > 0u64 { r } else { "." },
+        .None => ".",
+    }
+    let opts: DevOptions = match parse_args(
+        argv,
+        default_root,
+        std.sys.Env.var("SERVER_PORT"),
+        std.sys.Env.var("ZERODECK_DEV_RUNTIME"),
+    ) {
+        .Ok(o) => o,
+        .Err(err) => {
+            print_err("dev: error: ${err.message}\n\n${usage_text()}")
+            return EXIT_USAGE
+        }
+    }
+    if opts.subcmd is .Help {
+        print_out("zerodeck-dev ${contracts.version.DECLARED_VERSION}\n\n${usage_text()}")
+        return EXIT_OK
+    }
+    if opts.subcmd is .Sha256 {
+        return cmd_sha256(opts.extra_args[0u64].clone())
+    }
+    if opts.subcmd is .HttpGet {
+        return cmd_http_get(opts.extra_args[0u64].clone(), opts.headers.view_of(), opts.status_only)
+    }
+    let style: TermStyle = detect_term_style(opts.color_flag)
+    let pins: ToolchainPins = match load_pins(opts.root.clone()) {
+        .Ok(p) => p,
+        .Err((msg, next)) => {
+            print_dev_error(style, opts.subcmd, msg, next)
+            return EXIT_ERROR
+        }
+    }
+    let paths: DevPaths = match resolve_dev_paths(opts.clone(), pins.clone()) {
+        .Ok(p) => p,
+        .Err((msg, next)) => {
+            print_dev_error(style, opts.subcmd, msg, next)
+            return EXIT_ERROR
+        }
+    }
+    match opts.subcmd {
+        .Doctor => run_doctor(style, opts, paths, pins),
+        .Check => match run_check(style.clone(), opts.clone(), paths, pins) {
+            .Ok(()) => EXIT_OK,
+            .Err((msg, next)) => {
+                print_dev_error(style, opts.subcmd, msg, next)
+                EXIT_ERROR
+            }
+        },
+        .Logs => match show_logs(opts.clone(), paths) {
+            .Ok(()) => EXIT_OK,
+            .Err((msg, next)) => {
+                print_dev_error(style, opts.subcmd, msg, next)
+                EXIT_ERROR
+            }
+        },
+        .Clean => match clean_dev(opts.clone(), paths) {
+            .Ok(()) => EXIT_OK,
+            .Err((msg, next)) => {
+                print_dev_error(style, opts.subcmd, msg, next)
+                EXIT_ERROR
+            }
+        },
+        .Setup => match prepare_all(style.clone(), opts.clone(), paths.clone(), pins) {
+            .Ok(_) => {
+                print_out("dev: setup complete. Run ./scripts/dev to launch, or source ${paths.home_dir}/dev.env")
+                EXIT_OK
+            }
+            .Err((msg, next)) => {
+                print_dev_error(style, opts.subcmd, msg, next)
+                EXIT_ERROR
+            }
+        },
+        .Run | .Bootstrap => {
+            if opts.check_only {
+                return match run_check(style.clone(), opts.clone(), paths, pins) {
+                    .Ok(()) => EXIT_OK,
+                    .Err((msg, next)) => {
+                        print_dev_error(style, opts.subcmd, msg, next)
+                        EXIT_ERROR
+                    }
+                }
+            }
+            match prepare_all(style.clone(), opts.clone(), paths.clone(), pins) {
+                .Ok(prep) => {
+                    if opts.build_only {
+                        let label: str = if opts.subcmd is .Bootstrap { "bootstrap" } else { "dev" }
+                        print_out("${label}: prepared dev home at ${paths.home_dir} (build-only)")
+                        EXIT_OK
+                    } else {
+                        match launch_daemon(style.clone(), opts.clone(), paths, prep) {
+                            .Ok(code) => code,
+                            .Err((msg, next)) => {
+                                print_dev_error(style, opts.subcmd, msg, next)
+                                EXIT_ERROR
+                            }
+                        }
+                    }
+                }
+                .Err((msg, next)) => {
+                    print_dev_error(style, opts.subcmd, msg, next)
+                    EXIT_ERROR
+                }
+            }
+        }
+        _ => EXIT_OK,
+    }
+}
+
+/// Binary entry point for `zerodeck-dev`.
+pub fn main() needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Tty
+} {
+    let args: Vec<str> = std.os.args()
+    let code: u8 = run_cli(args.view_of())
+    if code != EXIT_OK {
+        std.sys.Process.exit(code)
+    }
+}

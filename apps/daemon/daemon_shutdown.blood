@@ -1,0 +1,234 @@
+/// Reactor exit reasons, parallel worker shutdown escalation, and shutdown counter logging.
+namespace daemon
+
+/// Structured log event emitted for a fatal HTTP/WS reactor failure.
+priv const EVENT_REACTOR_FATAL: str = "reactor.fatal"
+
+/// Why the daemon's HTTP/WS reactor loop exited.
+///
+/// A clean shutdown signal (`SIGTERM`/`SIGINT` drain completion) is `Requested` and exits `0`.
+/// I/O failures from either reactor step are fatal: the loop fails fast without retry and
+/// exits non-zero after logging the failing component. There is no silent retry loop.
+pub enum ExitReason {
+    Requested,
+    HttpReactorFatal { detail: str },
+    WsLoopFatal { detail: str },
+}
+
+priv fn stop_all_workers(move workers: Vec<PluginWorker>) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll } {
+    stop_all_workers_within(move workers, 2000u64)
+}
+
+/// Stops every worker in parallel under one shared SIGTERM budget, escalating remaining process
+/// groups to SIGKILL once the shared deadline passes.
+priv fn stop_all_workers_within(move workers: Vec<PluginWorker>, budget_ms: u64) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll } {
+    let pids = Vec.new<i32>()
+    let done = Vec.new<bool>()
+    for w in move workers {
+        let PluginWorker {
+            info: _,
+            pid,
+            generation: _,
+            state: _,
+            sock,
+            out_fd,
+            err_fd,
+            rx_buf: _,
+            tx_buf: _,
+            scratch: _,
+            tx_off: _,
+            dead: _,
+            crash_recorded: _,
+            pending_events: _,
+            in_flight_calls: _,
+            saturated_since_ns: _,
+            degraded: _,
+            out_log_buf: _,
+            err_log_buf: _,
+            socket_path,
+            startup_phase: _,
+            startup_deadline_ns: _,
+            startup_observe_deadline_ns: _,
+            startup_expected_uid: _,
+            io_poller,
+            io_events: _,
+        } = move w
+        close_worker_poller_option(move io_poller)
+        std.sys.Net.close_quiet(move sock)
+        std.sys.Net.close_quiet(move out_fd)
+        std.sys.Net.close_quiet(move err_fd)
+        native_remove_path_quiet(socket_path)
+        if pid > 0i32 {
+            let _ = processes.signal_group(pid, 15i32)
+            pids.push(pid)
+            done.push(false)
+        }
+    }
+    let n = pids.len()
+    if n == 0u64 {
+        return
+    }
+    let start = std.sys.Clock.now()
+    let budget_ns = budget_ms * 1_000_000u64
+    let deadline = if start > u64.MAX - budget_ns { u64.MAX } else { start + budget_ns }
+    let remaining = n
+    while remaining > 0u64 && std.sys.Clock.now() < deadline {
+        for i in 0u64..n {
+            if !done[i] {
+                match (try processes.wait_try(pids[i])) {
+                    .Ok(.Some(_)) => {
+                        done[i] = true
+                        remaining = remaining - 1u64
+                    }
+                    .Ok(.None) => {}
+                    .Err(_) => {
+                        done[i] = true
+                        remaining = remaining - 1u64
+                    }
+                }
+            }
+        }
+        if remaining > 0u64 {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+    }
+    if remaining > 0u64 {
+        for i in 0u64..n {
+            if !done[i] {
+                let _ = processes.signal_group(pids[i], 9i32)
+            }
+        }
+        let kill_start = std.sys.Clock.now()
+        let kill_deadline = if kill_start > u64.MAX - 1_000_000_000u64 { u64.MAX } else { kill_start + 1_000_000_000u64 }
+        while remaining > 0u64 && std.sys.Clock.now() < kill_deadline {
+            for i in 0u64..n {
+                if !done[i] {
+                    match (try processes.wait_try(pids[i])) {
+                        .Ok(.Some(_)) => {
+                            done[i] = true
+                            remaining = remaining - 1u64
+                        }
+                        .Ok(.None) => {}
+                        .Err(_) => {
+                            done[i] = true
+                            remaining = remaining - 1u64
+                        }
+                    }
+                }
+            }
+            if remaining > 0u64 {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+            }
+        }
+    }
+}
+
+priv fn stop_runtime_leftover(move taken: Option<DaemonRuntimeState>) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll } {
+    let .Some(st) = move taken else {
+        return
+    }
+    let DaemonRuntimeState { coord, workers, watch: _ } = move st
+    admin_shutdown_jobs(mut coord)
+    stop_all_workers(move workers)
+}
+
+priv fn stop_runtime_leftover_within(move taken: Option<DaemonRuntimeState>, budget_ms: u64) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll } {
+    let .Some(st) = move taken else {
+        return
+    }
+    let DaemonRuntimeState { coord, workers, watch: _ } = move st
+    admin_shutdown_jobs(mut coord)
+    stop_all_workers_within(move workers, budget_ms)
+}
+
+/// Stops leftover workers and emits the bounded counters snapshot once at shutdown (F37).
+priv fn stop_runtime_leftover_within_logged(
+    move taken: Option<DaemonRuntimeState>,
+    budget_ms: u64,
+    fatal_http: bool,
+    fatal_ws: bool,
+    ws_connection_rejected: u64,
+    ws_detach_item_rejected: u64,
+    ws_rejected_bytes: u64,
+    ws_frame_rejected: u64,
+) needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Poll } {
+    let .Some(st) = move taken else {
+        return
+    }
+    let DaemonRuntimeState { coord, workers, watch: _ } = move st
+    if fatal_http {
+        coord.counters.record_reactor_fatal("http")
+    }
+    if fatal_ws {
+        coord.counters.record_reactor_fatal("ws")
+    }
+    coord.counters.record_ws_rejections(
+        ws_connection_rejected,
+        ws_detach_item_rejected,
+        ws_rejected_bytes,
+        ws_frame_rejected,
+    )
+    let degraded_current = 0u64
+    let orphaned_total = 0u64
+    let worker_count = workers.len_linear()
+    for i in 0u64..worker_count {
+        if workers.items[i].degraded {
+            degraded_current = degraded_current + 1u64
+        }
+        let live = coord.live_client_calls(workers.items[i].info.name.clone())
+        orphaned_total = orphaned_total + workers.items[i].timed_out_outstanding_calls(live)
+    }
+    coord.counters.worker_degraded_current = degraded_current
+    coord.counters.worker_orphaned_calls = orphaned_total
+    std.sys.Stdio.eprintln(format_counters_snapshot(coord.counters.clone()))
+    admin_shutdown_jobs(mut coord)
+    stop_all_workers_within(move workers, budget_ms)
+}
+
+priv fn finalize_daemon_exit(
+    move runtime: DaemonRuntime,
+    exit_reason: ExitReason,
+    notified_stopping: bool,
+    shutdown_deadline_ns: u64,
+    ws_connection_rejected: u64,
+    ws_detach_item_rejected: u64,
+    ws_rejected_bytes: u64,
+    ws_frame_rejected: u64,
+) -> i32 needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Poll, gateway_fetch.HostResolver, tls_native.TlsClient, tls.Tls } {
+    let fatal_http = exit_reason is .HttpReactorFatal { .. }
+    let fatal_ws = exit_reason is .WsLoopFatal { .. }
+    let stop_budget_ms: u64 = if notified_stopping && shutdown_deadline_ns != 0u64 {
+        let now_end = std.sys.Clock.now()
+        let rem_ns = if shutdown_deadline_ns > now_end { shutdown_deadline_ns - now_end } else { 0u64 }
+        let rem_ms = rem_ns / 1_000_000u64
+        if rem_ms < 2000u64 { rem_ms } else { 2000u64 }
+    } else {
+        2000u64
+    }
+    let effective_budget_ms = if stop_budget_ms == 0u64 { 200u64 } else { stop_budget_ms }
+    stop_runtime_leftover_within_logged(
+        runtime.take(),
+        effective_budget_ms,
+        fatal_http,
+        fatal_ws,
+        ws_connection_rejected,
+        ws_detach_item_rejected,
+        ws_rejected_bytes,
+        ws_frame_rejected,
+    )
+    runtime.release()
+    match exit_reason {
+        .Requested => {
+            std.sys.Stdio.eprintln("zerodeckd stopped")
+            0i32
+        }
+        .HttpReactorFatal { detail } => {
+            std.sys.Stdio.eprintln("zerodeckd event=${EVENT_REACTOR_FATAL} component=http error=${detail}")
+            1i32
+        }
+        .WsLoopFatal { detail } => {
+            std.sys.Stdio.eprintln("zerodeckd event=${EVENT_REACTOR_FATAL} component=ws error=${detail}")
+            1i32
+        }
+    }
+}

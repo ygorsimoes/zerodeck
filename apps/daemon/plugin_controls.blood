@@ -1,0 +1,153 @@
+/// Transactional plugin enable/disable, ordering and metadata reload controls.
+namespace daemon
+
+/// Enables or disables an installed plugin by manifest name and persists `loader.json`
+/// transactionally: persist the candidate settings before committing in-memory state or revision.
+priv fn set_plugin_disabled(
+    mut coord: CallCoordinator,
+    plugin_name: str,
+    disable: bool,
+    now_ns: u64 = 0u64,
+) -> Result<str, (str, str)> needs { std.sys.Fs } {
+    if install_reservation_blocks(coord, plugin_name.clone()) {
+        return .Err(install_reservation_conflict(plugin_name.clone()))
+    }
+    let .Some(plugin) = find_known_plugin(coord, plugin_name.clone()) else {
+        return .Err(("PluginNotFoundError", "plugin `${plugin_name}` is not loaded".clone()))
+    }
+    if install_reservation_blocks(coord, plugin.name.clone()) || install_reservation_blocks(coord, plugin.directory.clone()) {
+        return .Err(install_reservation_conflict(plugin.name.clone()))
+    }
+    if !disable && coord.safe_mode {
+        return .Err(("SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins"))
+    }
+    let name = plugin.name.clone()
+    let next = Vec.new<str>()
+    let present = false
+    for p in coord.disabled_plugins.clone() {
+        if p == name {
+            present = true
+            if !disable {
+                continue
+            }
+        }
+        next.push(p.clone())
+    }
+    if disable && !present {
+        next.push(name.clone())
+    }
+    let next_json = match prepare_disabled_settings(coord.settings_json.clone(), next) {
+        .Ok(json) => json,
+        .Err(err) => return .Err(err),
+    }
+    match write_loader_settings_json(coord.settings_dir.clone(), next_json.clone()) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err),
+    }
+    coord.disabled_plugins = next
+    coord.settings_json = next_json
+    coord.settings_dirty = false
+    coord.settings_revision = coord.settings_revision + 1u64
+    coord.complete_pending_settings_acks(now_ns, coord.settings_revision, true, "")
+    if disable {
+        coord.discard_and_queue_outputs(now_ns, name.clone())
+    }
+    coord.plugin_mutation_dirty = true
+    coord.inventory_revision = coord.inventory_revision + 1u64
+    .Ok("true")
+}
+
+/// Updates `pluginOrder` and persists `loader.json` transactionally.
+priv fn set_plugin_order_managed(
+    mut coord: CallCoordinator,
+    order: Vec<str>,
+    now_ns: u64 = 0u64,
+) -> Result<str, (str, str)> needs { std.sys.Fs } {
+    for name in order.clone() {
+        if install_reservation_blocks(coord, name.clone()) {
+            return .Err(install_reservation_conflict(name))
+        }
+    }
+    let next_json = match prepare_order_settings(coord.settings_json.clone(), order) {
+        .Ok(json) => json,
+        .Err(err) => return .Err(err),
+    }
+    match write_loader_settings_json(coord.settings_dir.clone(), next_json.clone()) {
+        .Ok(()) => {}
+        .Err(err) => return .Err(err),
+    }
+    coord.plugin_order = order.clone()
+    coord.settings_json = next_json
+    coord.settings_dirty = false
+    coord.settings_revision = coord.settings_revision + 1u64
+    coord.complete_pending_settings_acks(now_ns, coord.settings_revision, true, "")
+    coord.plugin_mutation_dirty = true
+    coord.inventory_revision = coord.inventory_revision + 1u64
+    .Ok("true")
+}
+
+/// Reloads metadata for an installed plugin from disk and schedules its worker replacement.
+priv fn reload_plugin_managed(
+    mut coord: CallCoordinator,
+    plugin_name: str,
+    now_ns: u64 = 0u64,
+) -> Result<str, (str, str)> needs { std.sys.Fs } {
+    if install_reservation_blocks(coord, plugin_name.clone()) {
+        return .Err(install_reservation_conflict(plugin_name.clone()))
+    }
+    if coord.safe_mode {
+        return .Err(("SafeModeError", "ZeroDeck is in safe mode; restart it without --safe-mode to run plugins"))
+    }
+    let .Some(existing) = find_known_plugin(coord, plugin_name.clone()) else {
+        return .Err(("PluginNotFoundError", "plugin `${plugin_name}` is not loaded".clone()))
+    }
+    if install_reservation_blocks(coord, existing.name.clone()) || install_reservation_blocks(coord, existing.directory.clone()) {
+        return .Err(install_reservation_conflict(existing.name.clone()))
+    }
+    let disabled = false
+    for p in coord.disabled_plugins.clone() {
+        if p == existing.name {
+            disabled = true
+        }
+    }
+    if disabled {
+        return .Err(("PluginDisabledError", "plugin `${existing.name}` is disabled".clone()))
+    }
+    let dir_path = "${coord.plugins_dir}/${existing.directory}"
+    match lstat_optional(dir_path.clone()) {
+        .Ok(.None) => return .Err(("PluginNotFoundError", "plugin `${plugin_name}` is not loaded".clone())),
+        .Ok(.Some(_)) => {}
+        .Err(err) => return .Err(("BackendError", "cannot inspect plugin directory: ${storage.io_error_detail(err)}")),
+    }
+    let refreshed = match discover_single_plugin(dir_path.clone(), existing.directory.clone()) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err(("BackendError", msg)),
+    }
+    for p in coord.plugins.clone() {
+        if p.directory != existing.directory && p.name == refreshed.name {
+            return .Err(("DuplicatePluginNameError", "plugin name `${refreshed.name}` is already used by directory `${p.directory}`".clone()))
+        }
+    }
+    let has_main = match lstat_optional("${dir_path}/main.py") {
+        .Ok(.Some(_)) => true,
+        .Ok(.None) => false,
+        .Err(err) => return .Err(("BackendError", "cannot inspect plugin entrypoint: ${storage.io_error_detail(err)}")),
+    }
+    if refreshed.name != existing.name {
+        coord.discard_and_queue_outputs(now_ns, existing.name.clone())
+        coord.plugin_reload_pending.push(existing.name.clone())
+    } else if has_main || refreshed.has_native_backend {
+        coord.discard_and_queue_outputs(now_ns, existing.name.clone())
+        let exists = false
+        for r in coord.plugin_reload_pending.clone() {
+            if r == refreshed.name {
+                exists = true
+            }
+        }
+        if !exists {
+            coord.plugin_reload_pending.push(refreshed.name.clone())
+        }
+    }
+    replace_plugin_entry(mut coord, refreshed)
+    .Ok("true")
+}

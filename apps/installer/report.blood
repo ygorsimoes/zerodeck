@@ -7,15 +7,15 @@
 namespace installer
 
 /// Prefix of the machine-readable child report line emitted on stderr.
-pub const REPORT_SENTINEL: str = "ZERODECK_INSTALL_REPORT "
+priv const REPORT_SENTINEL: str = "ZERODECK_INSTALL_REPORT "
 /// Maximum length of a sentinel line so stderr consumers stay bounded.
-pub const MAX_REPORT_LINE_BYTES: u64 = 16u64 * 1024u64
+priv const MAX_REPORT_LINE_BYTES: u64 = 16u64 * 1024u64
 /// Number of sanitized desktop report files retained when pruning.
-pub const MAX_REPORT_ENTRIES: u64 = 10u64
+priv const MAX_REPORT_ENTRIES: u64 = 10u64
 
 /// Terminal outcome of an installation attempt.
 @derive(Copy, Eq)
-pub enum InstallResult {
+priv enum InstallResult {
     Success,
     Noop,
     Cancelled,
@@ -23,7 +23,7 @@ pub enum InstallResult {
 }
 
 /// Stable lowercase string representation of an `InstallResult` used in reports.
-pub fn InstallResult.as_str(r: InstallResult) -> str {
+priv fn InstallResult.as_str(r: InstallResult) -> str {
     match r {
         .Success => "success",
         .Noop => "noop",
@@ -78,7 +78,7 @@ pub fn Report.with_stage(r: Report, stage: str, code: Option<str>) -> Report {
     }
 }
 
-fn cap400(raw: str) -> str {
+priv fn cap400(raw: str) -> str {
     if raw.len() <= 400u64 {
         raw.clone()
     } else {
@@ -86,7 +86,7 @@ fn cap400(raw: str) -> str {
     }
 }
 
-fn write_opt(mut w: std.json.Writer, key: str, value: Option<str>) {
+priv fn write_opt(mut w: std.json.Writer, key: str, value: Option<str>) {
     w.key(key)
     match value {
         .Some(v) => w.str(cap400(v)),
@@ -94,7 +94,7 @@ fn write_opt(mut w: std.json.Writer, key: str, value: Option<str>) {
     }
 }
 
-fn write_opt_bool(mut w: std.json.Writer, key: str, value: Option<bool>) {
+priv fn write_opt_bool(mut w: std.json.Writer, key: str, value: Option<bool>) {
     w.key(key)
     match value {
         .Some(v) => w.bool(v),
@@ -103,7 +103,7 @@ fn write_opt_bool(mut w: std.json.Writer, key: str, value: Option<bool>) {
 }
 
 /// Compact `ChildReport` JSON (fields present, optional values null, capped at 400 bytes each).
-pub fn report_json(r: Report) -> str {
+priv fn report_json(r: Report) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("result")
@@ -130,7 +130,7 @@ pub fn report_json(r: Report) -> str {
 }
 
 /// Emits the internal sentinel line on stderr only when the JSON payload fits the 16 KiB bound.
-pub fn emit_child_report(r: Report) needs { std.sys.Stdio } {
+priv fn emit_child_report(r: Report) needs { std.sys.Stdio } {
     let json = report_json(r)
     if json.len() <= MAX_REPORT_LINE_BYTES {
         std.sys.Stdio.eprintln("${REPORT_SENTINEL}${json}")
@@ -138,7 +138,7 @@ pub fn emit_child_report(r: Report) needs { std.sys.Stdio } {
 }
 
 /// Current wall-clock time in milliseconds since the Unix epoch, or `0` if unavailable.
-pub fn now_ms() -> u64 needs { std.sys.Clock } {
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
     let ns = std.time.wall_ns()
     if ns <= 0i64 {
         return 0u64
@@ -146,7 +146,7 @@ pub fn now_ms() -> u64 needs { std.sys.Clock } {
     (ns / 1_000_000i64).to_u64()
 }
 
-fn now_secs() -> u64 needs { std.sys.Clock } {
+priv fn now_secs() -> u64 needs { std.sys.Clock } {
     let ns = std.time.wall_ns()
     if ns <= 0i64 {
         return 0u64
@@ -154,7 +154,7 @@ fn now_secs() -> u64 needs { std.sys.Clock } {
     (ns / 1_000_000_000i64).to_u64()
 }
 
-fn reports_dir() -> Result<str, host_fs.HostFsError> needs { std.sys.Env } {
+priv fn reports_dir() -> Result<str, host_fs.HostFsError> needs { std.sys.Env } {
     let home = match std.sys.Env.var("HOME") {
         .Some(v) => {
             if v.len() > 0u64 && std.text.starts_with(v, "/") {
@@ -163,7 +163,7 @@ fn reports_dir() -> Result<str, host_fs.HostFsError> needs { std.sys.Env } {
                 return .Err(.InvalidPath { path: v, detail: "HOME is not absolute" })
             }
         }
-        .None => return .Err(.InvalidPath { path: "HOME".clone(), detail: "no desktop home" }),
+        .None => return .Err(.InvalidPath { path: "HOME", detail: "no desktop home" }),
     }
     let base = match std.sys.Env.var("XDG_STATE_HOME") {
         .Some(x) => {
@@ -178,7 +178,7 @@ fn reports_dir() -> Result<str, host_fs.HostFsError> needs { std.sys.Env } {
     .Ok(host.path_join(base, "zerodeck/logs"))
 }
 
-fn report_file_json(operation: str, r: Report, elapsed_ms: u64, time_ms: u64, id: str) -> str {
+priv fn report_file_json(operation: str, r: Report, elapsed_ms: u64, time_ms: u64, id: str) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("schema")
@@ -265,7 +265,7 @@ fn report_file_json(operation: str, r: Report, elapsed_ms: u64, time_ms: u64, id
 }
 
 /// Writes one sanitized report file as the invoking desktop user and prunes beyond ten.
-pub fn record_report(
+priv fn record_report(
     operation: str,
     r: Report,
     elapsed_ms: u64,
@@ -309,12 +309,12 @@ pub fn record_report(
     if logs.len() > MAX_REPORT_ENTRIES {
         let excess = logs.len() - MAX_REPORT_ENTRIES
         for index in 0u64..excess {
-            let stale = host.path_join(dir.clone(), logs[index])
+            let stale = host.path_join(dir, logs[index])
             let _ = try {
                 std.sys.Fs.remove_tree(stale)?
                 0u64
             } catch {
-                _ => 0u64,
+                std.sys.IoError { .. } => 0u64,
             }
         }
     }

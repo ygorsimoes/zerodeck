@@ -1,0 +1,254 @@
+/// Fixture fingerprinting (FNV-1a/hex), build/git metadata capture, and full environment snapshotting.
+namespace bench
+
+priv fn fnv1a32_step(hash: u64, byte: u8) -> u64 {
+    let mixed: u64 = (hash ^ byte.to_u64()) & 4294967295u64
+    (mixed * 16777619u64) & 4294967295u64
+}
+
+priv fn fnv1a32_bytes(hash_in: u64, bytes: [u8]) -> u64 {
+    let hash: u64 = hash_in
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        hash = fnv1a32_step(hash, bytes[i])
+        i = i + 1u64
+    }
+    hash
+}
+
+priv fn hex_digit(value: u8) -> str {
+    if value < 10u8 {
+        "${value}"
+    } else {
+        match value {
+            10u8 => "a".clone(),
+            11u8 => "b".clone(),
+            12u8 => "c".clone(),
+            13u8 => "d".clone(),
+            14u8 => "e".clone(),
+            _ => "f".clone(),
+        }
+    }
+}
+
+/// Formats a 32-bit hash as zero-padded lowercase hex.
+pub fn hex_u32(value: u32) -> str {
+    let out: str = ""
+    let shift: u32 = 28u32
+    let remaining: u64 = 8u64
+    while remaining > 0u64 {
+        let nibble: u8 = ((value >> shift) & 15u32).to_u8()
+        out = "${out}${hex_digit(nibble)}"
+        if shift == 0u32 {
+            break
+        }
+        shift = shift - 4u32
+        remaining = remaining - 1u64
+    }
+    out
+}
+
+/// Non-cryptographic FNV-1a 32-bit fingerprint over a byte sequence.
+pub fn fnv1a32_hex(bytes: [u8]) -> str {
+    let hash: u64 = fnv1a32_bytes(2166136261u64, bytes)
+    "fnv1a32:${hex_u32(hash.to_u32())}"
+}
+
+/// Reads the three echo template files, records sizes and an FNV-1a 32 fingerprint over
+/// `name` + NUL + content; an unreadable file yields `fingerprint: None` and a reason.
+pub fn collect_fixture_info() -> FixtureInfo needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let template_dir_res: Result<str, BenchError> = resolve_echo_template_dir()
+    let template_dir: str = match template_dir_res {
+        .Ok(d) => d,
+        .Err(err) => return FixtureInfo {
+            name: "bench-echo".clone(),
+            template_version: "0.1.0".clone(),
+            count: 0u64,
+            files: [],
+            fingerprint: .None,
+            fingerprint_algorithm: "fnv1a32:non-cryptographic".clone(),
+            reason: .Some(err.message),
+        },
+    }
+    let names: [str; 3] = ["main.py".clone(), "package.json".clone(), "plugin.json".clone()]
+    let files: Vec<FixtureFile> = []
+    let reasons: Vec<str> = []
+    let fingerprint_bytes = std.bytes.Bytes.new()
+    let complete: bool = true
+    for name in names {
+        let path: str = "${template_dir}/${name}"
+        match read_text_optional(path.clone()) {
+            .Some(text) => {
+                let bytes: [u8] = text
+                files.push(FixtureFile { name: name.clone(), bytes: bytes.len() })
+                fingerprint_bytes.push_str(name.clone())
+                fingerprint_bytes.push_byte(0u8)
+                fingerprint_bytes.push_bytes(bytes)
+            }
+            .None => {
+                reasons.push("${name}: unreadable under ${template_dir}".clone())
+                complete = false
+            }
+        }
+    }
+    let fingerprint: Option<str> = if complete {
+        .Some(fnv1a32_hex(fingerprint_bytes.view_of()))
+    } else {
+        .None
+    }
+    let reason: Option<str> = if reasons.len() == 0u64 {
+        .None
+    } else {
+        .Some(std.text.join(reasons, "; "))
+    }
+    FixtureInfo {
+        name: BENCH_FIXTURE_NAME.clone(),
+        template_version: FIXTURE_TEMPLATE_VERSION.clone(),
+        count: FIXTURE_COUNT_V1,
+        files,
+        fingerprint,
+        fingerprint_algorithm: FIXTURE_FINGERPRINT_ALGORITHM.clone(),
+        reason,
+    }
+}
+
+priv fn read_git_head_commit(root: str) -> Option<str> needs { std.sys.Fs } {
+    let gitdir_opt: Option<str> = match read_text_optional("${root}/.git") {
+        .Some(text) => {
+            let trimmed: str = std.text.trim(text)
+            if trimmed.starts_with("gitdir: ") {
+                let rel: str = std.text.trim(trimmed[8u64..trimmed.len].clone())
+                if rel.starts_with("/") {
+                    .Some(rel)
+                } else {
+                    .Some(path_join(root, rel))
+                }
+            } else {
+                .Some("${root}/.git")
+            }
+        }
+        .None => .Some("${root}/.git"),
+    }
+    let .Some(gitdir) = gitdir_opt else {
+        return .None
+    }
+    let head: Option<str> = match read_text_optional("${gitdir}/HEAD") {
+        .Some(text) => some_nonempty_trim(text),
+        .None => .None,
+    }
+    let .Some(head_text) = head else {
+        return .None
+    }
+    if head_text.starts_with("ref: ") {
+        let ref_path: str = std.text.trim(head_text[5u64..head_text.len].clone())
+        match read_text_optional("${gitdir}/${ref_path}") {
+            .Some(text) => some_nonempty_trim(text),
+            .None => .None,
+        }
+    } else {
+        .Some(head_text)
+    }
+}
+
+priv fn some_nonempty_trim(text: str) -> Option<str> {
+    let trimmed: str = std.text.trim(text)
+    if trimmed.len > 0u64 { .Some(trimmed.clone()) } else { .None }
+}
+
+/// Captures reproducibility metadata: source commit (env override, then git HEAD), measured daemon
+/// path/size and a BLAKE3 digest over the binary bytes.
+pub fn collect_build_info() -> BuildInfo needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let reasons: Vec<str> = []
+    let commit: Option<str> = match std.sys.Env.var_non_empty("ZERODECK_BENCH_COMMIT") {
+        .Some(v) => .Some(std.text.trim(v)),
+        .None => match std.sys.Env.var_non_empty("GITHUB_SHA") {
+            .Some(v) => .Some(std.text.trim(v)),
+            .None => match resolve_bench_root() {
+                .Ok(root) => {
+                    let head_opt: Option<str> = read_git_head_commit(root)
+                    match head_opt {
+                        .Some(h) => .Some(h),
+                        .None => {
+                            reasons.push("commit: .git HEAD unreadable".clone())
+                            .None
+                        }
+                    }
+                }
+                .Err(_) => {
+                    reasons.push("commit: repository root not found".clone())
+                    .None
+                }
+            },
+        },
+    }
+    let binary_path_text: str = resolve_daemon_bin()
+    let binary_path: Option<str> = .Some(binary_path_text.clone())
+    let binary_res: Result<Vec<u8>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read(binary_path_text.clone())?)
+    } catch {
+        err => .Err(err),
+    }
+    let binary_digest: Option<str> = .None
+    let binary_size_bytes: Option<u64> = .None
+    match binary_res {
+        .Ok(bytes) => {
+            binary_size_bytes = .Some(bytes.len())
+            let digest: [u8; 32] = std.hash.blake3(bytes.view_of())
+            binary_digest = .Some("blake3:${std.enc.hex_str(digest)}")
+        }
+        .Err(err) => {
+            reasons.push("binary: cannot read ${binary_path_text}: ${err.kind}".clone())
+        }
+    }
+    let reason: Option<str> = if reasons.len() == 0u64 {
+        .None
+    } else {
+        .Some(std.text.join(reasons, "; "))
+    }
+    BuildInfo {
+        commit,
+        binary_path,
+        binary_digest,
+        binary_size_bytes,
+        reason,
+    }
+}
+
+/// Captures all environment metadata needed to interpret and compare a run.
+pub fn collect_environment(
+    config: Config,
+    run_id: str,
+    created_at: str,
+) -> EnvironmentInfo needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let scenarios: Vec<Scenario> = selected_scenarios(config.scenario)
+    let toolchain: ToolchainInfo = collect_toolchain_info()
+    let host: HostInfo = collect_host_info()
+    let build: BuildInfo = collect_build_info()
+    let uid: u64 = (std.os.current_euid() ?? 0u32).to_u64()
+    let transport = TransportInfo {
+        backend: TRANSPORT_BACKEND_NAME.clone(),
+        file: "in-process (bench/rpc.blood)".clone(),
+        description: TRANSPORT_DESCRIPTION.clone(),
+    }
+    let cgroup: CgroupEnvInfo = collect_cgroup_info()
+    let fixture: FixtureInfo = collect_fixture_info()
+    EnvironmentInfo {
+        run_id: run_id.clone(),
+        created_at: created_at.clone(),
+        profile: config.profile,
+        scenarios,
+        targets: config.targets.clone(),
+        mode: BENCH_MODE_HEADLESS.clone(),
+        scope: BENCH_SCOPE_ISOLATED.clone(),
+        toolchain,
+        host,
+        build,
+        uid,
+        transport_backend: TRANSPORT_BACKEND_NAME.clone(),
+        transport,
+        cgroup,
+        fixture,
+        order: BENCH_EXECUTION_ORDER.clone(),
+        notes: BENCH_NOTES.clone(),
+    }
+}

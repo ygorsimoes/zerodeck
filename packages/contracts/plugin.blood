@@ -7,7 +7,7 @@ namespace contracts.plugin
 /// Privilege drop target for a plugin worker: run as the unprivileged host user or as root
 /// (only plugins declaring the `"root"` flag).
 @derive(Copy, Eq, Show)
-pub enum PrivilegeTarget {
+priv enum PrivilegeTarget {
     HostUser
     Root
 }
@@ -75,7 +75,7 @@ pub struct PluginEntry {
 /// `loader/get_plugins` response when `{"include_revision": true}` is passed.
 /// Without that argument the route returns a bare `PluginEntry[]` instead.
 @derive(std.Json, Eq, Show)
-pub struct InventorySnapshot {
+priv struct InventorySnapshot {
     pub revision: u64
     pub plugins: Vec<PluginEntry>
 }
@@ -93,14 +93,14 @@ pub struct PluginHealthEntry {
 /// Parsed install source produced by `parse_install_source`, retained as neutral data.
 /// Local archives carry `user_confirmed`; remote archives may pin an optional `sha256`.
 @derive(Eq, Show)
-pub enum InstallSource {
+priv enum InstallSource {
     RemoteZip { url: str, sha256: Option<str> }
     LocalZip { path: str, sha256: Option<str>, user_confirmed: bool }
 }
 
 /// Install type hint accepted alongside an install source, restricting the accepted source kind.
 @derive(Copy, Eq, Show)
-pub enum InstallTypeHint {
+priv enum InstallTypeHint {
     Any
     Remote
     Local

@@ -1,6 +1,6 @@
 /// Independent recovery execution engine for `zerodeck-recover` and `recover-boot`.
 ///
-/// Deliberately depends ONLY on `recover_reader` (never on `journal`, `journal_fs`, `boot_fs`,
+/// Deliberately depends ONLY on `recover_reader` (never on `journal`, `boot_fs`,
 /// `controller`, or `UpdateState`).
 ///
 /// Journal size limit:
@@ -22,26 +22,26 @@
 namespace recover
 
 /// Filename of the write-ahead transaction journal inside the update root.
-pub const JOURNAL_FILE: str = "recovery-journal.json"
+priv const JOURNAL_FILE: str = "recovery-journal.json"
 /// Commit marker naming the single transaction id that was fully applied.
-pub const MARKER_FILE: str = "last-committed"
+priv const MARKER_FILE: str = "last-committed"
 /// Per-boot recovery marker written by `recover-boot`.
-pub const BOOT_MARKER_FILE: str = "state/boot-recovery.json"
+priv const BOOT_MARKER_FILE: str = "state/boot-recovery.json"
 /// Schema version of `state/boot-recovery.json`.
-pub const BOOT_MARKER_SCHEMA: u32 = 1u32
+priv const BOOT_MARKER_SCHEMA: u32 = 1u32
 /// Kernel-supplied boot identifier source used to bind boot markers to one boot.
-pub const BOOT_ID_PATH: str = "/proc/sys/kernel/random/boot_id"
+priv const BOOT_ID_PATH: str = "/proc/sys/kernel/random/boot_id"
 
 /// Default upper bound on journal size, shared with `recover_reader`.
-pub const DEFAULT_MAX_JOURNAL_BYTES: u64 = recover_reader.MAX_JOURNAL_BYTES
+priv const DEFAULT_MAX_JOURNAL_BYTES: u64 = recover_reader.MAX_JOURNAL_BYTES
 /// Upper bound on the size of the `last-committed` marker file.
-pub const MAX_MARKER_BYTES: u64 = 1024u64
+priv const MAX_MARKER_BYTES: u64 = 1024u64
 /// Upper bound on the size of the kernel boot id file.
-pub const MAX_BOOT_ID_BYTES: u64 = 256u64
+priv const MAX_BOOT_ID_BYTES: u64 = 256u64
 /// Private mode (`0o600`) for durable temp files created during restore.
-pub const PRIVATE_FILE_MODE: u32 = 384u32 // 0o600
+priv const PRIVATE_FILE_MODE: u32 = 384u32 // 0o600
 /// Mode (`0o644`) for schema marker files.
-pub const BOOT_MARKER_MODE: u32 = 420u32 // 0o644, Rust SchemaFile::MODE default
+priv const BOOT_MARKER_MODE: u32 = 420u32 // 0o644, Rust SchemaFile::MODE default
 
 priv const READ_CHUNK_BYTES: u64 = 65536u64
 priv const MAX_TEMP_ATTEMPTS: u64 = 64u64
@@ -131,7 +131,7 @@ priv fn read_file_limited(path: str, max_bytes: u64)
         }
     }
     defer {
-        let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+        std.sys.Fs.close_quiet(move fd)
     }
     let st: std.sys.Stat = try {
         std.sys.Fs.stat_fd(fd)?
@@ -176,7 +176,7 @@ priv fn read_boot_id_from(path: str) -> Result<str, RecoverError> needs { std.sy
         std.sys.IoError { .. } => return .Err(.BootIdUnavailable { path: path.clone() }),
     }
     defer {
-        let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+        std.sys.Fs.close_quiet(move fd)
     }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
     let total: u64 = 0u64
@@ -236,16 +236,16 @@ priv fn apply_dir_mode(path: str, mode: u32) -> Result<(), RecoverError> needs {
     let st = match st_res {
         .Ok(s) => s,
         .Err(err) => {
-            let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+            std.sys.Fs.close_quiet(move fd)
             return .Err(map_io(err))
         }
     }
     if st.kind != .Dir {
-        let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+        std.sys.Fs.close_quiet(move fd)
         return .Err(.Io { path: path.clone(), kind: .NotDir })
     }
     let res = apply_file_mode(fd, safe_mode, path)
-    let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+    std.sys.Fs.close_quiet(move fd)
     res
 }
 
@@ -266,8 +266,8 @@ priv fn open_unique_temp(path: str, mode: u32)
             .Ok(fd) => {
                 let mode_res = apply_file_mode(fd, safe_mode, candidate)
                 if mode_res is .Err(err) {
-                    let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
-                    let _ = try { std.sys.Fs.remove_os(candidate_os)?; () } catch { _ => () }
+                    std.sys.Fs.close_quiet(move fd)
+                    let _ = std.sys.Fs.remove_os(candidate_os) ?? ()
                     return .Err(err)
                 }
                 return .Ok((candidate, fd))
@@ -312,11 +312,11 @@ priv fn write_file_atomic_mode(path: str, bytes: [u8], mode: u32)
         err => .Err(err),
     }
     if write_res is .Err(err) {
-        let _ = try { std.sys.Fs.remove_os(tmp_os)?; () } catch { _ => () }
+        let _ = std.sys.Fs.remove_os(tmp_os) ?? ()
         return .Err(map_io(err))
     }
     if close_res is .Err(err) {
-        let _ = try { std.sys.Fs.remove_os(tmp_os)?; () } catch { _ => () }
+        let _ = std.sys.Fs.remove_os(tmp_os) ?? ()
         return .Err(map_io(err))
     }
     let target_os: std.path.OsPath = std.path.OsPath.from_str(path)
@@ -327,7 +327,7 @@ priv fn write_file_atomic_mode(path: str, bytes: [u8], mode: u32)
         err => .Err(err),
     }
     if rename_res is .Err(err) {
-        let _ = try { std.sys.Fs.remove_os(tmp_os)?; () } catch { _ => () }
+        let _ = std.sys.Fs.remove_os(tmp_os) ?? ()
         return .Err(map_io(err))
     }
     let parent_os: std.path.OsPath = std.path.OsPath.from_str(parent)
@@ -401,7 +401,7 @@ priv fn copy_file_durable(from: str, to: str, mode: u32)
         err => return .Err(map_io(err)),
     }
     defer {
-        let _ = try { std.sys.Fs.close(move src_fd)?; () } catch { _ => () }
+        std.sys.Fs.close_quiet(move src_fd)
     }
     let st: std.sys.Stat = try {
         std.sys.Fs.stat_fd(src_fd)?
@@ -466,11 +466,11 @@ priv fn copy_file_durable(from: str, to: str, mode: u32)
         err => .Err(err),
     }
     if stream_res is .Some(err) {
-        let _ = try { std.sys.Fs.remove_os(tmp_os)?; () } catch { _ => () }
+        let _ = std.sys.Fs.remove_os(tmp_os) ?? ()
         return .Err(map_io(err))
     }
     if close_res is .Err(err) {
-        let _ = try { std.sys.Fs.remove_os(tmp_os)?; () } catch { _ => () }
+        let _ = std.sys.Fs.remove_os(tmp_os) ?? ()
         return .Err(map_io(err))
     }
     let target_os: std.path.OsPath = std.path.OsPath.from_str(to)
@@ -481,7 +481,7 @@ priv fn copy_file_durable(from: str, to: str, mode: u32)
         err => .Err(err),
     }
     if rename_res is .Err(err) {
-        let _ = try { std.sys.Fs.remove_os(tmp_os)?; () } catch { _ => () }
+        let _ = std.sys.Fs.remove_os(tmp_os) ?? ()
         return .Err(map_io(err))
     }
     sync_dir(parent)
@@ -632,7 +632,7 @@ priv fn remove_journal_and_retained(root: str, tx_id: str)
         std.sys.Fs.remove_tree(retained)?
         .Ok(())
     } catch {
-        _ => .Ok(())
+        std.sys.IoError { .. } => .Ok(())
     }
     let _ = ignored_cleanup
     sync_dir(state_dir)
@@ -702,7 +702,7 @@ priv fn describe_journal_error(err: recover_reader.JournalError) -> str {
 
 /// Runs recovery against `opts.root` with an explicit journal byte limit and boot-ID path.
 /// Returns stdout message lines on success so CLI output is directly testable.
-pub fn run_with_limit(opts: RunOptions, max_journal_bytes: u64, boot_id_path: str)
+priv fn run_with_limit(opts: RunOptions, max_journal_bytes: u64, boot_id_path: str)
     -> Result<Vec<str>, RecoverError> needs { std.sys.Fs } {
     let lines: Vec<str> = Vec.new<str>()
 
@@ -790,7 +790,7 @@ pub fn run_with_limit(opts: RunOptions, max_journal_bytes: u64, boot_id_path: st
 
     // Validate every backup and target path before mutating any file.
     for entry in journal.backups {
-        if is_trust_target(entry.path, root.clone()) {
+        if is_trust_target(entry.path, root) {
             return .Err(.ForbiddenTrustTarget { path: entry.path.clone() })
         }
         if !normalized_abs(entry.path) {

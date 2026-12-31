@@ -25,7 +25,7 @@ priv fn chmod_path(path: str, mode: u32) needs { std.sys.Fs, std.test.Asserts } 
     } catch {
         e => .Err(e),
     }
-    let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+    std.sys.Fs.close_quiet(move fd)
     match res {
         .Ok(()) => {}
         .Err(e) => std.test.fail_msg("chmod ${path}: ${e.kind}"),
@@ -33,12 +33,12 @@ priv fn chmod_path(path: str, mode: u32) needs { std.sys.Fs, std.test.Asserts } 
 }
 
 test "CLI parses help, version, sign, verify and usage errors" {
-    assert parse_cli(["--help".clone()]) is .Ok(.Help)
-    assert parse_cli(["-V".clone()]) is .Ok(.Version)
-    assert parse_cli(["sign".clone(), "--help".clone()]) is .Ok(.SubcommandHelp { .. })
-    assert parse_cli(["verify".clone(), "--help".clone()]) is .Ok(.SubcommandHelp { .. })
-    assert parse_cli(["public-key".clone(), "--help".clone()]) is .Ok(.SubcommandHelp { .. })
-    assert parse_cli(["keygen".clone(), "--help".clone()]) is .Ok(.SubcommandHelp { .. })
+    assert parse_cli(["--help"]) is .Ok(.Help)
+    assert parse_cli(["-V"]) is .Ok(.Version)
+    assert parse_cli(["sign", "--help"]) is .Ok(.SubcommandHelp { .. })
+    assert parse_cli(["verify", "--help"]) is .Ok(.SubcommandHelp { .. })
+    assert parse_cli(["public-key", "--help"]) is .Ok(.SubcommandHelp { .. })
+    assert parse_cli(["keygen", "--help"]) is .Ok(.SubcommandHelp { .. })
     assert help_text().contains("zerodeck-signer")
     assert !help_text().contains("zerodeck-sign ")
     assert version_text().starts_with("zerodeck-signer ")
@@ -47,78 +47,78 @@ test "CLI parses help, version, sign, verify and usage errors" {
     assert subcommand_help_text("public-key").contains("Usage: zerodeck-signer public-key")
     assert subcommand_help_text("keygen").contains("Usage: zerodeck-signer keygen")
     let sign_env = parse_cli([
-        "sign".clone(),
-        "--key".clone(),
-        "/k".clone(),
-        "--input".clone(),
-        "/doc".clone(),
-        "--output".clone(),
-        "/sig".clone(),
+        "sign",
+        "--key",
+        "/k",
+        "--input",
+        "/doc",
+        "--output",
+        "/sig",
     ])
     match sign_env {
         .Ok(.Sign { cli }) => {
-            assert cli.key == .Some("/k".clone())
-            assert cli.input == .Some("/doc".clone())
-            assert cli.output == .Some("/sig".clone())
+            assert cli.key == .Some("/k")
+            assert cli.input == .Some("/doc")
+            assert cli.output == .Some("/sig")
         }
         _ => assert false,
     }
-    let sign_pos = parse_cli(["sign".clone(), "/doc".clone(), "-k".clone(), "/k".clone()])
+    let sign_pos = parse_cli(["sign", "/doc", "-k", "/k"])
     match sign_pos {
         .Ok(.Sign { cli }) => {
-            assert cli.input == .Some("/doc".clone())
-            assert cli.key == .Some("/k".clone())
+            assert cli.input == .Some("/doc")
+            assert cli.key == .Some("/k")
             assert cli.output is .None
         }
         _ => assert false,
     }
     let verify_pos = parse_cli([
-        "verify".clone(),
-        "/doc".clone(),
-        "--signature".clone(),
-        "/doc.sig".clone(),
-        "--keys".clone(),
-        "/root.json".clone(),
+        "verify",
+        "/doc",
+        "--signature",
+        "/doc.sig",
+        "--keys",
+        "/root.json",
     ])
     match verify_pos {
         .Ok(.Verify { cli }) => {
-            assert cli.input == .Some("/doc".clone())
-            assert cli.signature == .Some("/doc.sig".clone())
-            assert cli.keys == .Some("/root.json".clone())
+            assert cli.input == .Some("/doc")
+            assert cli.signature == .Some("/doc.sig")
+            assert cli.keys == .Some("/root.json")
         }
         _ => assert false,
     }
     let verify_flag = parse_cli([
-        "verify".clone(),
-        "--input".clone(),
-        "/doc".clone(),
-        "--signature".clone(),
-        "/doc.sig".clone(),
-        "--keys".clone(),
-        "/root.json".clone(),
+        "verify",
+        "--input",
+        "/doc",
+        "--signature",
+        "/doc.sig",
+        "--keys",
+        "/root.json",
     ])
     assert verify_flag is .Ok(.Verify { .. })
     // Unknown commands / typos fail closed instead of falling back to sign.
     assert parse_cli([]) is .Err(_)
-    assert parse_cli(["verfy".clone(), "--key".clone(), "/k".clone(), "--input".clone(), "/doc".clone()]) is .Err(_)
-    assert parse_cli(["bogus".clone(), "--key".clone(), "/k".clone(), "--input".clone(), "/doc".clone()]) is .Err(_)
-    assert parse_cli(["-k".clone(), "/k".clone(), "/doc".clone()]) is .Err(_)
-    assert parse_cli(["-k".clone(), "/k".clone(), "--input".clone(), "/doc".clone()]) is .Err(_)
+    assert parse_cli(["verfy", "--key", "/k", "--input", "/doc"]) is .Err(_)
+    assert parse_cli(["bogus", "--key", "/k", "--input", "/doc"]) is .Err(_)
+    assert parse_cli(["-k", "/k", "/doc"]) is .Err(_)
+    assert parse_cli(["-k", "/k", "--input", "/doc"]) is .Err(_)
     // Positional conflicts with --input and duplicate flags are rejected.
-    assert parse_cli(["sign".clone(), "--key".clone(), "/k".clone(), "--input".clone(), "/a".clone(), "/b".clone()]) is .Err(_)
-    assert parse_cli(["sign".clone(), "--key".clone(), "/k".clone(), "/a".clone(), "--input".clone(), "/b".clone()]) is .Err(_)
-    assert parse_cli(["sign".clone(), "--key".clone(), "/k".clone(), "--key".clone(), "/k2".clone(), "--input".clone(), "/a".clone()]) is .Err(_)
-    assert parse_cli(["sign".clone(), "--key".clone(), "/k".clone(), "--input".clone(), "/a".clone(), "--input".clone(), "/b".clone()]) is .Err(_)
-    assert parse_cli(["keygen".clone(), "--output".clone(), "/a".clone(), "--output".clone(), "/b".clone()]) is .Err(_)
-    assert parse_cli(["verify".clone(), "--input".clone(), "/a".clone(), "--signature".clone(), "/s".clone(), "--signature".clone(), "/s2".clone(), "--keys".clone(), "/k".clone()]) is .Err(_)
-    assert parse_cli(["verify".clone(), "--input".clone(), "/a".clone(), "--signature".clone(), "/s".clone(), "--keys".clone(), "/k".clone(), "--keys".clone(), "/k2".clone()]) is .Err(_)
-    assert parse_cli(["public-key".clone(), "--key".clone(), "/k".clone(), "/extra".clone()]) is .Err(_)
-    assert parse_cli(["--bogus".clone()]) is .Err(_)
-    assert parse_cli(["sign".clone(), "--key".clone(), "/k".clone()]) is .Err(_)
-    assert parse_cli(["verify".clone(), "--input".clone(), "/a".clone()]) is .Err(_)
-    assert parse_cli(["keygen".clone(), "--key".clone(), "/k".clone(), "--output".clone(), "/out".clone()]) is .Err(_)
-    assert parse_cli(["sign".clone(), "--key".clone(), "/k".clone(), "--input".clone(), "/a".clone(), "--keys".clone(), "/r".clone()]) is .Err(_)
-    assert parse_cli(["public-key".clone(), "--key".clone(), "/k".clone(), "--output".clone(), "/o".clone()]) is .Err(_)
+    assert parse_cli(["sign", "--key", "/k", "--input", "/a", "/b"]) is .Err(_)
+    assert parse_cli(["sign", "--key", "/k", "/a", "--input", "/b"]) is .Err(_)
+    assert parse_cli(["sign", "--key", "/k", "--key", "/k2", "--input", "/a"]) is .Err(_)
+    assert parse_cli(["sign", "--key", "/k", "--input", "/a", "--input", "/b"]) is .Err(_)
+    assert parse_cli(["keygen", "--output", "/a", "--output", "/b"]) is .Err(_)
+    assert parse_cli(["verify", "--input", "/a", "--signature", "/s", "--signature", "/s2", "--keys", "/k"]) is .Err(_)
+    assert parse_cli(["verify", "--input", "/a", "--signature", "/s", "--keys", "/k", "--keys", "/k2"]) is .Err(_)
+    assert parse_cli(["public-key", "--key", "/k", "/extra"]) is .Err(_)
+    assert parse_cli(["--bogus"]) is .Err(_)
+    assert parse_cli(["sign", "--key", "/k"]) is .Err(_)
+    assert parse_cli(["verify", "--input", "/a"]) is .Err(_)
+    assert parse_cli(["keygen", "--key", "/k", "--output", "/out"]) is .Err(_)
+    assert parse_cli(["sign", "--key", "/k", "--input", "/a", "--keys", "/r"]) is .Err(_)
+    assert parse_cli(["public-key", "--key", "/k", "--output", "/o"]) is .Err(_)
 }
 
 test "signer signs and verifies exact document bytes with generated keys" {

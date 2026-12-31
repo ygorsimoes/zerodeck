@@ -6,7 +6,7 @@
 namespace zerodeck_cli
 
 /// Maps global `--no-color`/`--color` flags onto the terminal color policy.
-pub fn color_mode_for_flags(flags: GlobalFlags) -> terminal.ColorMode {
+priv fn color_mode_for_flags(flags: GlobalFlags) -> terminal.ColorMode {
     if flags.no_color {
         return .Never
     }
@@ -17,7 +17,7 @@ pub fn color_mode_for_flags(flags: GlobalFlags) -> terminal.ColorMode {
 }
 
 /// Scans raw argv for `--no-color`/`--color` so parse errors honor explicit color flags.
-pub fn color_mode_for_args(args: [str]) -> terminal.ColorMode {
+priv fn color_mode_for_args(args: [str]) -> terminal.ColorMode {
     let mode: terminal.ColorMode = .Auto
     let i = 0u64
     while i < args.len {
@@ -36,7 +36,7 @@ pub fn color_mode_for_args(args: [str]) -> terminal.ColorMode {
 }
 
 /// Pure theme resolution from flags and host-supplied terminal facts.
-pub fn theme_for_facts(
+priv fn theme_for_facts(
     flags: GlobalFlags,
     stdout_tty: bool,
     no_color_env: bool,
@@ -53,7 +53,7 @@ pub fn theme_for_facts(
 }
 
 /// True when `NO_COLOR` is set to a non-empty value.
-pub fn env_no_color() -> bool needs { std.sys.Env } {
+priv fn env_no_color() -> bool needs { std.sys.Env } {
     match std.sys.Env.var("NO_COLOR") {
         .Some(value) => value.len > 0u64,
         .None => false,
@@ -61,7 +61,7 @@ pub fn env_no_color() -> bool needs { std.sys.Env } {
 }
 
 /// True when `TERM=dumb`.
-pub fn env_term_dumb() -> bool needs { std.sys.Env } {
+priv fn env_term_dumb() -> bool needs { std.sys.Env } {
     match std.sys.Env.var("TERM") {
         .Some(value) => value == "dumb",
         .None => false,
@@ -69,7 +69,7 @@ pub fn env_term_dumb() -> bool needs { std.sys.Env } {
 }
 
 /// True when `CI` is set to a non-empty value.
-pub fn env_ci() -> bool needs { std.sys.Env } {
+priv fn env_ci() -> bool needs { std.sys.Env } {
     match std.sys.Env.var("CI") {
         .Some(value) => value.len > 0u64,
         .None => false,
@@ -77,7 +77,7 @@ pub fn env_ci() -> bool needs { std.sys.Env } {
 }
 
 /// Resolves a theme from `mode` and the current process environment/stdout TTY.
-pub fn theme_from_process(mode: terminal.ColorMode) -> terminal.Theme
+priv fn theme_from_process(mode: terminal.ColorMode) -> terminal.Theme
     needs { std.sys.Env, std.sys.Stdio } {
     terminal.Theme.from_policy(
         mode,
@@ -89,25 +89,25 @@ pub fn theme_from_process(mode: terminal.ColorMode) -> terminal.Theme
 }
 
 /// Resolves a theme from parsed global flags and the current process environment/stdout TTY.
-pub fn theme_from_flags(flags: GlobalFlags) -> terminal.Theme
+priv fn theme_from_flags(flags: GlobalFlags) -> terminal.Theme
     needs { std.sys.Env, std.sys.Stdio } {
     theme_from_process(color_mode_for_flags(flags))
 }
 
 /// Resolves a theme from raw argv and the current process environment/stdout TTY.
-pub fn theme_from_args(args: [str]) -> terminal.Theme
+priv fn theme_from_args(args: [str]) -> terminal.Theme
     needs { std.sys.Env, std.sys.Stdio } {
     theme_from_process(color_mode_for_args(args))
 }
 
 /// Resolves a theme from parsed flags with a caller-supplied TTY fact (dashboard adapter).
-pub fn theme_for_tty(flags: GlobalFlags, stdout_tty: bool) -> terminal.Theme
+priv fn theme_for_tty(flags: GlobalFlags, stdout_tty: bool) -> terminal.Theme
     needs { std.sys.Env } {
     theme_for_facts(flags, stdout_tty, env_no_color(), env_term_dumb(), env_ci())
 }
 
 /// Wraps plain output to `width` display cells; `0` (pipe/CI) keeps stable unwrapped text.
-pub fn wrap_output(text: str, width: u64) -> str {
+priv fn wrap_output(text: str, width: u64) -> str {
     if width == 0u64 {
         return text.clone()
     }
@@ -115,7 +115,7 @@ pub fn wrap_output(text: str, width: u64) -> str {
 }
 
 /// Real stdout width in cells when `stdout_tty` is true; `0` for pipes/CI or unknown size.
-pub fn terminal_width(stdout_tty: bool) -> u64 needs { std.sys.Tty } {
+priv fn terminal_width(stdout_tty: bool) -> u64 needs { std.sys.Tty } {
     if !stdout_tty {
         return 0u64
     }
@@ -129,6 +129,6 @@ pub fn terminal_width(stdout_tty: bool) -> u64 needs { std.sys.Tty } {
 }
 
 /// Current stdout descriptor width for non-dashboard output (TTY only).
-pub fn current_terminal_width() -> u64 needs { std.sys.Stdio, std.sys.Tty } {
+priv fn current_terminal_width() -> u64 needs { std.sys.Stdio, std.sys.Tty } {
     terminal_width(std.sys.Stdio.is_tty(1i32))
 }

@@ -284,7 +284,7 @@ test "admission state table covers CALL, FULL_SYNC, ACK, and invalid inputs" {
     // Row 11: Unexpected wire directions (-1, 1, 2, 5, 99) -> UnexpectedMessageDirection
     let bad_codes: [i16; 5] = [WS_CODE_ERROR, WS_CODE_REPLY, WS_CODE_DISCARD, WS_CODE_EVENT, 99i16]
     for bc in bad_codes {
-        let rb = admit(mut cache, sec(11u64), scope.clone(), bc, 50u64, safe, "[]")
+        let rb = admit(mut cache, sec(11u64), scope, bc, 50u64, safe, "[]")
         assert rb == .Indeterminate { reason: .UnexpectedMessageDirection { code: bc } }
     }
 
@@ -313,7 +313,7 @@ test "FULL_SYNC allowlist accepts all 8 safe routes and rejects unknown and muta
     for route in REPLAY_SAFE_ROUTES {
         assert is_replay_safe(route)
         let cache = ReplayCache.default()
-        let out = admit(mut cache, sec(0u64), scope.clone(), WS_CODE_FULL_SYNC, 100u64 + i, route, "[]")
+        let out = admit(mut cache, sec(0u64), scope, WS_CODE_FULL_SYNC, 100u64 + i, route, "[]")
         let .Leader { replay_safe, .. } = out else { assert false; return }
         assert replay_safe
         assert cache.in_flight_count() == 1u64
@@ -333,7 +333,7 @@ test "FULL_SYNC allowlist accepts all 8 safe routes and rejects unknown and muta
     for route in blocked {
         assert !is_replay_safe(route)
         let cache = ReplayCache.default()
-        let out = admit(mut cache, sec(0u64), scope.clone(), WS_CODE_FULL_SYNC, 200u64, route, "[]")
+        let out = admit(mut cache, sec(0u64), scope, WS_CODE_FULL_SYNC, 200u64, route, "[]")
         assert out == .Indeterminate { reason: .IndeterminateCallOutcome }
         assert cache.in_flight_count() == 0u64
     }
@@ -389,7 +389,7 @@ test "256 completed retained, 257th evicts oldest completed, InFlight is never e
     // Fill exactly 256 completed entries (ids 1..=256).
     let id = 1u64
     while id <= 256u64 {
-        let out = admit(mut cache, sec(1u64), scope.clone(), WS_CODE_CALL, id, route, "[$id]")
+        let out = admit(mut cache, sec(1u64), scope, WS_CODE_CALL, id, route, "[$id]")
         let .Leader { key, .. } = out else { assert false; return }
         let _ = cache.complete(sec(1u64), key, reply_ok(id, "$id"))
         id = id + 1u64
@@ -547,7 +547,7 @@ test "queue full (64 executing + 1024 waiting) returns TooManyPendingCalls witho
     // Admit and grant execution permits to 64 calls.
     let i = 1u64
     while i <= 64u64 {
-        let out = admit(mut cache, sec(0u64), scope.clone(), WS_CODE_CALL, i, route, "[]")
+        let out = admit(mut cache, sec(0u64), scope, WS_CODE_CALL, i, route, "[]")
         let .Leader { key, .. } = out else { assert false; return }
         let res = acquire_or_rollback(mut cache, sec(0u64), key, sec(60u64))
         assert res == .Acquired
@@ -561,7 +561,7 @@ test "queue full (64 executing + 1024 waiting) returns TooManyPendingCalls witho
     let last_waiting_key = must_key(scope.clone(), 0u64, route, "[]")
     let j = 65u64
     while j <= 1088u64 {
-        let out = admit(mut cache, sec(0u64), scope.clone(), WS_CODE_CALL, j, route, "[]")
+        let out = admit(mut cache, sec(0u64), scope, WS_CODE_CALL, j, route, "[]")
         let .Leader { key, .. } = out else { assert false; return }
         last_waiting_key = key
         j = j + 1u64
@@ -739,7 +739,7 @@ test "large multi-MiB replies evict in O(1) order, expire lazily, and ACK via in
         buf.push_byte(97u8)
     }
     buf.push_byte(34u8) // '"'
-    let big_json = try { buf.into_str()? } catch { _ => "" }
+    let big_json = buf.into_str() ?? ""
     assert big_json.len() == one_mib
 
     // 256 completed × 1 MiB replies under a 64 MiB budget: at most 64 stay live at once.
@@ -747,7 +747,7 @@ test "large multi-MiB replies evict in O(1) order, expire lazily, and ACK via in
     let scope = SyncScope.Session("big-cache")
     let i: u64 = 1u64
     while i <= 256u64 {
-        let adm = admit(mut cache, sec(i), scope.clone(), WS_CODE_CALL, i, "utilities/ping", "[]")
+        let adm = admit(mut cache, sec(i), scope, WS_CODE_CALL, i, "utilities/ping", "[]")
         match adm {
             .Leader { key, .. } => {
                 let done = cache.complete(sec(i), key, ReplyFrame.Reply { id: i, result_json: big_json.clone() })

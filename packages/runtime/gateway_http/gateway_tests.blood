@@ -333,7 +333,7 @@ test "ws upgrade handshake validates RFC 6455 headers and auth via call_stream" 
     let key = "dGhlIHNhbXBsZSBub25jZQ=="
     let expected_accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
 
-    provide { std.sys.Host, GatewayStreamApp(test_config()) } {
+    provide { std.sys.Host, tls.Disabled, GatewayStreamApp(test_config()) } {
         // Missing auth -> 403.
         let unauth_req = http.TestReq.get("/ws")
             .header("Upgrade", "websocket")
@@ -391,7 +391,7 @@ test "ws upgrade handshake validates RFC 6455 headers and auth via call_stream" 
 }
 
 test "ws duplex bridge handles ping and close handshake against ws_session" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let (client_fd, server_fd) = std.sys.Unix.pair_nonblocking()?
         defer { std.sys.Net.close_quiet(move client_fd) }
 
@@ -544,7 +544,7 @@ fn test_now(ms: u64) -> http.Now {
 }
 
 test "ws_loop enforces ping and idle-close deadlines and drains pipelined bytes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let cfg = ws_session.Config {
             max_message_bytes: ws_session.DEFAULT_MAX_MESSAGE_BYTES,
             max_frame_payload: ws_session.DEFAULT_MAX_MESSAGE_BYTES,
@@ -634,7 +634,7 @@ test "loopback server multiplexes two simultaneous WS clients with ping/pong and
     let accept2 = "HSmrc0sMlYUkAGmm5OPpG2HaGWk="
     let mask = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
 
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
         defer { std.sys.Net.close_quiet(move listener) }
         let port = std.sys.Net.local_port(listener)?
@@ -791,7 +791,7 @@ test "GatewayStreamAppWithQueue records validated query session into WsLoop.sess
         auth_token: "super-secret-token-xyz",
     }
     let key = "dGhlIHNhbXBsZSBub25jZQ=="
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let listener = http.listen_on(http.LOOPBACK, 0u16)?
         defer { std.sys.Net.close_quiet(move listener) }
         let port = std.sys.Net.local_port(listener)?
@@ -844,7 +844,7 @@ test "unauthenticated /ws is rejected with 403 before capacity admission" {
         ws_max_connections: 1u64,
     }
     let key = "dGhlIHNhbXBsZSBub25jZQ=="
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let listener = http.listen_on(http.LOOPBACK, 0u16)?
         defer { std.sys.Net.close_quiet(move listener) }
         let port = std.sys.Net.local_port(listener)?
@@ -1032,7 +1032,7 @@ test "GatewayServer streams >16 MiB /fetch response and handles a slow client" {
             let s = GatewayServer.open(srv_cfg, gw_cfg, queue)?
             .Some(move s)
         } catch {
-            _ => .None
+            _ => { std.test.fail_msg("gateway server open failed"); .None }
         }
         let .Some(server) = move server_opt else {
             assert false

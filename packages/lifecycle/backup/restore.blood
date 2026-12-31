@@ -71,7 +71,7 @@ pub fn plan_restore(
             return .Err(.DuplicatePath { path: entry.path.clone() })
         }
         let _ = seen_paths.insert_str_view(entry.path)
-        total_entry_bytes = sat_add(total_entry_bytes, entry.size)
+        total_entry_bytes = primitives.sat_add(total_entry_bytes, entry.size)
         if total_entry_bytes > MAX_BACKUP_BYTES {
             return .Err(.ArchiveTooLarge { size: total_entry_bytes, max: MAX_BACKUP_BYTES })
         }
@@ -101,10 +101,10 @@ pub fn plan_restore(
                 return .Err(.MissingRootState { root: root.clone() })
             }
             let root_entry = manifest.root_states[root_idx]
-            let files = entries_for_root(archive_entries.clone(), root)
+            let files = entries_for_root(archive_entries, root)
             // A directory-only staged root counts as contents for absent/empty and as present
             // for a present root.
-            let staged_exists = str_vec_contains(staged_roots.clone(), root.clone()) || !files.is_empty()
+            let staged_exists = str_vec_contains(staged_roots, root) || !files.is_empty()
             match root_entry.state {
                 .Absent => {
                     if staged_exists {
@@ -130,8 +130,8 @@ pub fn plan_restore(
         // Schema 1 compatibility: missing entries are ambiguous (absent vs empty), so preserve
         // the installed tree with a warning instead of inferring deletion or emptying.
         for root in covered {
-            let files = entries_for_root(archive_entries.clone(), root)
-            let staged_exists = str_vec_contains(staged_roots.clone(), root.clone()) || !files.is_empty()
+            let files = entries_for_root(archive_entries, root)
+            let staged_exists = str_vec_contains(staged_roots, root) || !files.is_empty()
             if !staged_exists {
                 let warning = "legacy backup does not record whether `$root` was absent or empty; preserving the existing `$root` tree"
                 warnings.push(warning.clone())

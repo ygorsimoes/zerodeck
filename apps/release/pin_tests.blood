@@ -1,0 +1,1099 @@
+/// Tests for `pin.blood`: parsing, `show`, repo-wide `check`, `upgrade` rewrites and
+/// `sync-licenses`, ported from `tools/test-blood-pin.py` to synthetic file trees.
+namespace release
+
+priv const PT_OLD_VERSION: str = "0.0.25"
+priv const PT_NEW_VERSION: str = "0.0.26"
+priv const PT_OLD_AMD64: str = "1111111111111111111111111111111111111111111111111111111111111111"
+priv const PT_OLD_ARM64: str = "2222222222222222222222222222222222222222222222222222222222222222"
+priv const PT_OLD_COMMIT: str = "3333333333333333333333333333333333333333"
+priv const PT_NEW_AMD64: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const PT_NEW_ARM64: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+priv const PT_NEW_COMMIT: str = "4444444444444444444444444444444444444444"
+priv const PT_PNPM_VERSION: str = "12.29.0"
+priv const PT_PNPM_SHA256: str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+priv fn pt_join(base: str, rel: str) -> str {
+    if base.len == 0u64 || base == "." {
+        rel.clone()
+    } else if base.ends_with("/") {
+        "${base}${rel}"
+    } else {
+        "${base}/${rel}"
+    }
+}
+
+priv fn pt_dir(path: str) -> str {
+    let slash: u64 = path.len
+    let i: u64 = 0u64
+    while i < path.len {
+        if path.byte(i) == 47u8 {
+            slash = i
+        }
+        i += 1u64
+    }
+    if slash == path.len {
+        "."
+    } else if slash == 0u64 {
+        "/"
+    } else {
+        path[0u64..slash].clone()
+    }
+}
+
+priv fn pt_write(root: str, rel: str, content: str) needs { std.sys.Fs, std.test.Asserts } {
+    let path: str = pt_join(root, rel.clone())
+    let dir: str = pt_dir(path.clone())
+    if dir != "." && dir.len > 0u64 {
+        try {
+            std.sys.Fs.make_dir_all(dir.clone())?
+        } catch {
+            e => std.test.fail_msg("mkdir ${dir}: ${e.kind}"),
+        }
+    }
+    let bytes: [u8] = content
+    try {
+        std.sys.Fs.write_durable(path.clone(), bytes, .Stable)?
+    } catch {
+        e => std.test.fail_msg("write ${path}: ${e.kind}"),
+    }
+}
+
+priv fn pt_read(root: str, rel: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    let path: str = pt_join(root, rel.clone())
+    try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.test.fail_msg("read ${path}: ${kind}")
+            ""
+        }
+        std.Malformed { .. } => {
+            std.test.fail_msg("utf8 ${path}")
+            ""
+        }
+    }
+}
+
+priv fn pt_remove(root: str, rel: str) needs { std.sys.Fs, std.test.Asserts } {
+    let path: str = pt_join(root, rel.clone())
+    try {
+        std.sys.Fs.remove(path.clone())?
+    } catch {
+        e => std.test.fail_msg("remove ${path}: ${e.kind}"),
+    }
+}
+
+priv fn pt_pin_text(
+    version: str,
+    amd64: str,
+    arm64: str,
+    commit: str,
+) -> str {
+    "# pin comment preserved by upgrades\nBLOOD_VERSION=${version}\nBLOOD_SHA256_AMD64=${amd64}\nBLOOD_SHA256_ARM64=${arm64}\nBLOOD_COMMIT=${commit}\n"
+}
+
+priv fn pt_node_toolchain_text(pnpm_version: str, pnpm_sha: str) -> str {
+    let node_amd64: str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    let node_arm64: str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    "# node toolchain pin\nNODE_VERSION=26.15.1\nNODE_SHA256_AMD64=${node_amd64}\nNODE_SHA256_ARM64=${node_arm64}\nPNPM_VERSION=${pnpm_version}\nPNPM_SHA256=${pnpm_sha}\n"
+}
+
+priv fn pt_make_check_fixture(root: str) needs { std.sys.Fs, std.test.Asserts } {
+    pt_write(root.clone(), "tools/blood/toolchain.env", pt_pin_text(PT_OLD_VERSION.clone(), PT_OLD_AMD64.clone(), PT_OLD_ARM64.clone(), PT_OLD_COMMIT.clone()))
+    pt_write(root.clone(), "tools/node-toolchain.env", pt_node_toolchain_text(PT_PNPM_VERSION.clone(), PT_PNPM_SHA256.clone()))
+    pt_write(root.clone(), "workspace.blood", "Workspace {\n    toolchain: \"${PT_OLD_VERSION}\"\n    members: []\n}\n")
+    pt_write(root.clone(), "package.json", "{\n  \"name\": \"zerodeck\",\n  \"private\": true,\n  \"packageManager\": \"pnpm@12.29.0\"\n}\n")
+    pt_write(
+        root.clone(),
+        "Dockerfile",
+        "FROM ubuntu:26.04 AS blood\nARG PNPM_VERSION=12.29.0\nARG PNPM_SHA256=${PT_PNPM_SHA256}\nCOPY tools/blood/toolchain.env /tmp/blood-toolchain.env\nRUN set -eu; . /tmp/blood-toolchain.env; echo $${BLOOD_VERSION}\nRUN tarball=/tmp/pnpm-$${PNPM_VERSION}.tgz; echo \"$${PNPM_SHA256}  $${tarball}\" | sha256sum -c -; npm install --global \"$${tarball}\"\n".clone(),
+    )
+    pt_write(
+        root.clone(),
+        "tools/blood/Dockerfile",
+        "FROM ubuntu:26.04\nCOPY toolchain.env /tmp/blood-toolchain.env\nRUN set -eu; . /tmp/blood-toolchain.env; echo $${BLOOD_VERSION}\n",
+    )
+    pt_write(root.clone(), "justfile", "blood_version := `sed -n 's/^BLOOD_VERSION=//p' tools/blood/toolchain.env | head -n1`\nblood_image := env(\"ZERODECK_BLOOD_IMAGE\", \"zerodeck-blood-dev:\" + blood_version)\n")
+    pt_write(
+        root.clone(),
+        "scripts/dev.sh",
+        "#!/usr/bin/env bash\nPNPM_VERSION=\"12.29.0\"\nPNPM_SHA256=\"${PT_PNPM_SHA256}\"\npnpm_tarball=\"pnpm-$${PNPM_VERSION}.tgz\"\nTOOLCHAIN_ENV=\"$${ROOT}/tools/blood/toolchain.env\"\nBLOOD_VERSION=\"$$(sed -n 's/^BLOOD_VERSION=//p' \"$${TOOLCHAIN_ENV}\" | head -n 1)\"\nBLOOD_IMAGE=\"$${ZERODECK_BLOOD_IMAGE:-zerodeck-blood-dev:$${BLOOD_VERSION}}\"\n".clone(),
+    )
+    pt_write(
+        root.clone(),
+        ".github/actions/blood-image/action.yml",
+        "runs:\n  using: composite\n  steps:\n    - name: Read Blood toolchain pin\n      id: pin\n      shell: bash\n      run: |\n        version=\"$$(sed -n 's/^BLOOD_VERSION=//p' tools/blood/toolchain.env | head -n 1)\"\n        echo \"version=$${version}\" >>\"$${GITHUB_OUTPUT}\"\n    - name: Build\n      with:\n        tags: zerodeck-blood-dev:$${{ steps.pin.outputs.version }}\n",
+    )
+}
+
+priv fn pt_make_upgrade_fixture(root: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    pt_write(root.clone(), "tools/blood/toolchain.env", pt_pin_text(PT_OLD_VERSION.clone(), PT_OLD_AMD64.clone(), PT_OLD_ARM64.clone(), PT_OLD_COMMIT.clone()))
+    pt_write(root.clone(), "workspace.blood", "Workspace {\n    toolchain: \"${PT_OLD_VERSION}\"\n    members: []\n}\n")
+    pt_write(root.clone(), "README.md", "# ZeroDeck\nBuilt with Blood ${PT_OLD_VERSION}; v${PT_OLD_VERSION}; pin ${PT_OLD_VERSION}; not 10.0.25 or 0.0.250.\n")
+    pt_write(root.clone(), "AGENTS.md", "Blood ${PT_OLD_VERSION} guide.\n")
+    pt_write(root.clone(), "CONTRIBUTING.md", "Blood ${PT_OLD_VERSION} contributing.\n")
+    pt_write(root.clone(), "bench/README.md", "Blood ${PT_OLD_VERSION} bench.\n")
+    pt_write(root.clone(), "docs/guides/dev.md", "Image zerodeck-blood-dev:${PT_OLD_VERSION} on host Blood ${PT_OLD_VERSION}.\n")
+    pt_write(root.clone(), "docs/guides/checksums.md", "SHA-256: `${PT_OLD_AMD64}` and `${PT_OLD_ARM64}`.\n")
+    pt_write(root.clone(), "docs/architecture/performance-budget.md", "Measured on Blood ${PT_OLD_VERSION} with digest ${PT_OLD_AMD64}.\n")
+    pt_write(root.clone(), "tools/blood/README.md", "Pin ${PT_OLD_VERSION}.\nSHA-256: `${PT_OLD_AMD64}` and `${PT_OLD_ARM64}`.\n")
+    pt_write(root.clone(), "frontend/src/protocol/README.md", "Host Blood ${PT_OLD_VERSION}.\n")
+    pt_write(root.clone(), "website/src/pages/index.astro", "const v = 'Blood ${PT_OLD_VERSION}';\n")
+    pt_write(root.clone(), "website/src/lib/note.ts", "// Blood ${PT_OLD_VERSION}\n")
+    pt_write(root.clone(), "website/src/lib/image.ts", "export const tag = 'zerodeck-blood-dev:${PT_OLD_VERSION}';\n")
+    pt_write(root.clone(), ".github/actions/blood-image/action.yml", "# tag zerodeck-blood-dev:${PT_OLD_VERSION}\n")
+    pt_write(root.clone(), ".github/workflows/ci.yml", "# Blood ${PT_OLD_VERSION}\n")
+    pt_write(root.clone(), ".github/ISSUE_TEMPLATE/bug.yml", "description: Blood ${PT_OLD_VERSION}\n")
+    pt_write(root.clone(), "Dockerfile", "# Blood ${PT_OLD_VERSION} comment\nRUN echo ${PT_OLD_VERSION}\n")
+    pt_write(root.clone(), "apps/policy/graph_tests.blood", "toolchain: \"${PT_OLD_VERSION}\"\n")
+    pt_write(root.clone(), "apps/policy/policy_tests.blood", "refs/tags/v${PT_OLD_VERSION}\n")
+    pt_write(root.clone(), "bench/report_tests.blood", "blood ${PT_OLD_VERSION}\n")
+    pt_write(root.clone(), "packages/runtime/replay/dedup_key.blood", "Blood ${PT_OLD_VERSION}\n")
+    pt_write(root.clone(), "notes/audit.md", "Blood ${PT_OLD_VERSION}\n")
+    pt_write(root.clone(), "package.lock", "ref: \"refs/tags/v${PT_OLD_VERSION}\"\n")
+    let sums_rel: str = "SHA256SUMS.new.txt"
+    pt_write(root.clone(), sums_rel.clone(), "${PT_NEW_AMD64}  blood-${PT_NEW_VERSION}-linux-x86_64.tar.gz\n${PT_NEW_ARM64}  blood-${PT_NEW_VERSION}-linux-aarch64.tar.gz\n")
+    pt_join(root, sums_rel)
+}
+
+priv fn pt_make_license_fixture(root: str, lock_hash: str) needs { std.sys.Fs, std.test.Asserts } {
+    let recorded_hash: str = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+    let mismatch_hash: str = if lock_hash.len > 0u64 { lock_hash.clone() } else { recorded_hash.clone() }
+    pt_write(
+        root.clone(),
+        "package.lock",
+        "Lock {\n  deps: [\n    LockedDep {\n      name: \"html\"\n      url: \"https://github.com/anomalyco/blood.git\"\n      version: \"0.1.0\"\n      commit: \"${PT_NEW_COMMIT}\"\n      hash: \"${mismatch_hash}\"\n      path: \"pkg/html\"\n    }\n    LockedDep {\n      name: \"http\"\n      url: \"https://github.com/anomalyco/blood.git\"\n      version: \"0.1.0\"\n      commit: \"${PT_NEW_COMMIT}\"\n      hash: \"${recorded_hash}\"\n      path: \"pkg/http\"\n    }\n    LockedDep {\n      name: \"other\"\n      url: \"https://example.invalid/other.git\"\n      version: \"1.0.0\"\n      commit: \"${PT_OLD_COMMIT}\"\n      hash: \"${recorded_hash}\"\n      path: \"pkg/other\"\n    }\n  ]\n}\n".clone(),
+    )
+    let licenses: str = "{\n  \"schema\": 1,\n  \"license_source\": \"Upstream package metadata from the pinned Blood repository (https://github.com/anomalyco/blood.git, MIT) at commit ${PT_OLD_COMMIT}; sidecar records reviewed licenses.\",\n  \"packages\": {\n    \"html\": {\n      \"version\": \"0.1.0\",\n      \"url\": \"https://github.com/anomalyco/blood.git\",\n      \"commit\": \"${PT_OLD_COMMIT}\",\n      \"hash\": \"${recorded_hash}\",\n      \"path\": \"pkg/html\",\n      \"license\": \"MIT\"\n    },\n    \"http\": {\n      \"version\": \"0.1.0\",\n      \"url\": \"https://github.com/anomalyco/blood.git\",\n      \"commit\": \"${PT_OLD_COMMIT}\",\n      \"hash\": \"${recorded_hash}\",\n      \"path\": \"pkg/http\",\n      \"license\": \"MIT\"\n    },\n    \"other\": {\n      \"version\": \"1.0.0\",\n      \"url\": \"https://example.invalid/other.git\",\n      \"commit\": \"${PT_OLD_COMMIT}\",\n      \"hash\": \"${recorded_hash}\",\n      \"path\": \"pkg/other\",\n      \"license\": \"MIT\"\n    }\n  }\n}\n"
+    pt_write(root, "package-licenses.json", licenses)
+}
+
+priv fn pt_cli(root: str, sub: str, extra: [str]) -> PinCommandResult
+    needs {
+        std.sys.Fs,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        gateway_fetch.HostResolver,
+        gateway_fetch.FetchTls,
+    }
+{
+    let argv: Vec<str> = []
+    argv.push(sub.clone())
+    for arg in extra {
+        argv.push(arg.clone())
+    }
+    argv.push("--repo-root")
+    argv.push(root.clone())
+    pin_command(argv.view_of(), ".")
+}
+
+priv fn pt_stdout(r: PinCommandResult) -> str {
+    std.text.join(r.stdout, "\n")
+}
+
+priv fn pt_stderr(r: PinCommandResult) -> str {
+    std.text.join(r.stderr, "\n")
+}
+
+priv fn pt_combined(r: PinCommandResult) -> str {
+    "${std.text.join(r.stdout.clone(), "\n")}${std.text.join(r.stderr, "\n")}"
+}
+
+// --- Parsing tests ---
+
+test "pin: valid pin parses and validates" {
+    let (values, errors) = parse_pin_text(pt_pin_text(PT_OLD_VERSION.clone(), PT_OLD_AMD64.clone(), PT_OLD_ARM64.clone(), PT_OLD_COMMIT.clone()))
+    assert errors.len() == 0u64
+    assert validate_pin_values(values.clone()).len() == 0u64
+    match values.version {
+        .Some(v) => assert v == PT_OLD_VERSION,
+        .None => std.test.fail_msg("missing parsed version"),
+    }
+}
+
+test "pin: missing unknown duplicate and malformed keys fail" {
+    let (_values, errors) = parse_pin_text(
+        "# comment\nBLOOD_VERSION=${PT_OLD_VERSION}\nBLOOD_VERSION=${PT_OLD_VERSION}\nBLOOD_SHA256_AMD64=${PT_OLD_AMD64}\nBLOOD_UNKNOWN=value\nnot an assignment\n".clone(),
+    )
+    let joined: str = std.text.join(errors, "\n")
+    assert joined.contains("missing pin key BLOOD_SHA256_ARM64")
+    assert joined.contains("missing pin key BLOOD_COMMIT")
+    assert joined.contains("duplicate pin key BLOOD_VERSION")
+    assert joined.contains("unknown pin key 'BLOOD_UNKNOWN'")
+    assert joined.contains("expected KEY=VALUE")
+}
+
+test "pin: invalid values fail" {
+    for bad_version in ["0.0", "00.0.25", "0.0.25.1", "v0.0.25", "0.0.25-01"] {
+        let values = PinValues {
+            version: .Some(bad_version.clone()),
+            sha256_amd64: .Some(PT_OLD_AMD64.clone()),
+            sha256_arm64: .Some(PT_OLD_ARM64.clone()),
+            commit: .Some(PT_OLD_COMMIT.clone()),
+        }
+        let errors = validate_pin_values(values)
+        let mut_found: bool = false
+        for error in errors {
+            if error.contains("BLOOD_VERSION") {
+                mut_found = true
+            }
+        }
+        assert mut_found
+    }
+    let values = PinValues {
+        version: .Some(PT_OLD_VERSION.clone()),
+        sha256_amd64: .Some("short"),
+        sha256_arm64: .Some("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"),
+        commit: .Some("1234"),
+    }
+    let joined: str = std.text.join(validate_pin_values(values), "\n")
+    assert joined.contains("BLOOD_SHA256_AMD64")
+    assert joined.contains("BLOOD_SHA256_ARM64")
+    assert joined.contains("BLOOD_COMMIT")
+}
+
+test "pin: semver ordering matches strict SemVer" {
+    assert pin_semver_cmp("0.0.26", "0.0.25") is .Some(.Greater)
+    assert pin_semver_cmp("0.1.0", "0.0.99") is .Some(.Greater)
+    assert pin_semver_cmp("0.0.26-rc.1", "0.0.26") is .Some(.Less)
+    assert pin_semver_cmp("0.0.26+build.1", "0.0.26+build.2") is .Some(.Equal)
+    assert pin_semver_cmp("0.0", "0.0.26") is .None
+}
+
+// --- Show tests ---
+
+test "pin: show fields" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-show")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        let all = pt_stdout(pt_cli(root.clone(), "show", []))
+        assert all.contains("version=${PT_OLD_VERSION}")
+        assert all.contains("image=zerodeck-blood-dev:${PT_OLD_VERSION}")
+        assert pt_stdout(pt_cli(root.clone(), "show", ["version"])).trim() == PT_OLD_VERSION
+        assert pt_stdout(pt_cli(root.clone(), "show", ["image"])).trim() == "zerodeck-blood-dev:${PT_OLD_VERSION}"
+        assert pt_stdout(pt_cli(root, "show", ["commit"])).trim() == PT_OLD_COMMIT
+    }
+}
+
+// --- Check tests ---
+
+test "pin check: valid fixture passes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-check-ok")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        let result = pt_cli(root, "check", [])
+        assert result.exit_code == 0u8
+        assert ("${std.text.join(result.stdout, "\n")}${std.text.join(result.stderr, "\n")}").contains("ok (Blood 0.0.25)")
+    }
+}
+
+priv fn pt_check_fails(root: str, needles: [str]) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    gateway_fetch.HostResolver,
+    gateway_fetch.FetchTls,
+    std.test.Asserts,
+} {
+    let result = pt_cli(root, "check", [])
+    assert result.exit_code != 0u8
+    let combined: str = pt_combined(result)
+    assert combined.contains("error:")
+    for needle in needles {
+        assert combined.contains(needle)
+    }
+}
+
+test "pin check: workspace mismatch fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-ws")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        pt_write(root.clone(), "workspace.blood", "Workspace {\n    toolchain: \"0.0.24\"\n    members: []\n}\n")
+        pt_check_fails(root, ["workspace.blood toolchain"])
+    }
+}
+
+test "pin check: reintroduced ARG fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-arg")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        let original: str = pt_read(root.clone(), "Dockerfile")
+        pt_write(root.clone(), "Dockerfile", "${original}ARG BLOOD_VERSION=${PT_OLD_VERSION}\n")
+        pt_check_fails(root, ["ARG BLOOD_VERSION"])
+    }
+}
+
+test "pin check: reintroduced SHA ARG in Blood Dockerfile fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-sha-arg")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        let original: str = pt_read(root.clone(), "tools/blood/Dockerfile")
+        pt_write(root.clone(), "tools/blood/Dockerfile", "${original}ARG BLOOD_SHA256_AMD64=${PT_OLD_AMD64}\n")
+        pt_check_fails(root, ["tools/blood/Dockerfile", "ARG BLOOD_SHA256_AMD64"])
+    }
+}
+
+test "pin check: literal image tags fail in each consumer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-tags")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        for rel in ["justfile", "scripts/dev.sh", ".github/actions/blood-image/action.yml"] {
+            for version in [PT_OLD_VERSION.clone(), "1.0.0"] {
+                let original: str = pt_read(root, rel)
+                pt_write(root, rel, "${original}# zerodeck-blood-dev:${version}\n")
+                pt_check_fails(root, [rel.clone(), "hardcoded"])
+                pt_write(root, rel, original)
+            }
+        }
+    }
+}
+
+test "pin check: dev script without pin reference fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-devref")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        pt_write(root.clone(), "scripts/dev.sh", "#!/usr/bin/env bash\necho dev\n")
+        pt_check_fails(root, ["scripts/dev.sh", "tools/blood/toolchain.env"])
+    }
+}
+
+test "pin check: Dockerfile without pin reference fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-dockerref")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        pt_write(root.clone(), "Dockerfile", "FROM ubuntu:26.04 AS blood\nRUN true\n")
+        pt_check_fails(root, ["Dockerfile", "COPY tools/blood/toolchain.env", "must source"])
+    }
+}
+
+test "pin check: Blood Dockerfile without pin reference fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-blooddockerref")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        pt_write(root.clone(), "tools/blood/Dockerfile", "FROM ubuntu:26.04\nRUN true\n")
+        pt_check_fails(root, ["tools/blood/Dockerfile", "COPY toolchain.env", "must source"])
+    }
+}
+
+test "pin check: Dockerfile comment-only pin reference fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-commentref")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        pt_write(
+            root.clone(),
+            "Dockerfile",
+            "FROM ubuntu:26.04 AS blood\n# COPY tools/blood/toolchain.env /tmp/blood-toolchain.env\n# RUN . /tmp/blood-toolchain.env\nRUN true\n",
+        )
+        pt_check_fails(root, ["Dockerfile", "COPY tools/blood/toolchain.env", "must source"])
+    }
+}
+
+test "pin check: Dockerfile copy without source line fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-copyonly")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        pt_write(root.clone(), "tools/blood/Dockerfile", "FROM ubuntu:26.04\nCOPY toolchain.env /tmp/blood-toolchain.env\nRUN true\n")
+        pt_check_fails(root, ["tools/blood/Dockerfile", "must source"])
+    }
+}
+
+test "pin check: Dockerfile source without copy line fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-sourceonly")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        pt_write(root.clone(), "Dockerfile", "FROM ubuntu:26.04 AS blood\nRUN set -eu; . /tmp/blood-toolchain.env; true\n")
+        pt_check_fails(root, ["Dockerfile", "COPY tools/blood/toolchain.env"])
+    }
+}
+
+test "pin check: justfile without pin reference fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-justref")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        pt_write(root.clone(), "justfile", "blood_image := \"zerodeck-blood-dev:local\"\n")
+        pt_check_fails(root, ["justfile", "tools/blood/toolchain.env"])
+    }
+}
+
+test "pin check: justfile comment pin reference fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-justcomment")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        pt_write(root.clone(), "justfile", "# tools/blood/toolchain.env\nblood_image := \"zerodeck-blood-dev:local\"\n")
+        pt_check_fails(root, ["justfile", "tools/blood/toolchain.env"])
+    }
+}
+
+test "pin check: action without pin output fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-action")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        let text: str = pt_read(root.clone(), ".github/actions/blood-image/action.yml")
+        let (updated, _count) = pin_replace_all(text, "steps.pin.outputs.version", "steps.other.outputs.version")
+        pt_write(root.clone(), ".github/actions/blood-image/action.yml", updated)
+        pt_check_fails(root, ["steps.pin.outputs.version"])
+    }
+}
+
+test "pin check: Dockerfile pnpm version drift fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-pnpmdrift")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        let text: str = pt_read(root.clone(), "Dockerfile")
+        let (updated, _count) = pin_replace_all(text, "ARG PNPM_VERSION=12.29.0", "ARG PNPM_VERSION=12.28.0")
+        pt_write(root.clone(), "Dockerfile", updated)
+        pt_check_fails(root, ["Dockerfile PNPM_VERSION", "does not match package.json"])
+    }
+}
+
+test "pin check: Dockerfile pnpm SHA drift fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-pnpm-sha-drift")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        let text: str = pt_read(root.clone(), "Dockerfile")
+        let wrong_sha: str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        let (updated, _count) = pin_replace_all(text, "ARG PNPM_SHA256=${PT_PNPM_SHA256}".clone(), "ARG PNPM_SHA256=${wrong_sha}".clone())
+        pt_write(root.clone(), "Dockerfile", updated)
+        pt_check_fails(root, ["Dockerfile PNPM_SHA256", "does not match tools/node-toolchain.env"])
+    }
+}
+
+test "pin check: Dockerfile missing pnpm SHA ARG fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-pnpm-missing-sha")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        let text: str = pt_read(root.clone(), "Dockerfile")
+        let (updated, _count) = pin_replace_all(text, "ARG PNPM_SHA256=${PT_PNPM_SHA256}\n".clone(), "")
+        pt_write(root.clone(), "Dockerfile", updated)
+        pt_check_fails(root, ["Dockerfile must declare ARG PNPM_SHA256"])
+    }
+}
+
+test "pin check: Dockerfile missing pnpm tarball download fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-pnpm-tarball")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        let text: str = pt_read(root.clone(), "Dockerfile")
+        let (updated, _count) = pin_replace_all(text, "pnpm-$${PNPM_VERSION}.tgz", "pnpm.tgz")
+        pt_write(root.clone(), "Dockerfile", updated)
+        pt_check_fails(root, ["Dockerfile must download the pinned pnpm-$${PNPM_VERSION}.tgz tarball"])
+    }
+}
+
+test "pin check: Dockerfile missing pnpm checksum fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-pnpm-checksum")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        let text: str = pt_read(root.clone(), "Dockerfile")
+        let (updated, _count) = pin_replace_all(text, "sha256sum -c -", "true")
+        pt_write(root.clone(), "Dockerfile", updated)
+        pt_check_fails(root, ["Dockerfile must verify the pnpm tarball"])
+    }
+}
+
+test "pin check: Dockerfile npm registry pnpm install fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-pnpm-npm")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        let text: str = pt_read(root.clone(), "Dockerfile")
+        pt_write(root.clone(), "Dockerfile", "${text}RUN npm install --global \"pnpm@$${PNPM_VERSION}\"\n")
+        pt_check_fails(root, ["Dockerfile must install pnpm from the verified tarball"])
+    }
+}
+
+test "pin check: dev script pnpm version drift fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-dev-pnpmdrift")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        let text: str = pt_read(root.clone(), "scripts/dev.sh")
+        let (updated, _count) = pin_replace_all(text, "PNPM_VERSION=\"12.29.0\"", "PNPM_VERSION=\"12.28.0\"")
+        pt_write(root.clone(), "scripts/dev.sh", updated)
+        pt_check_fails(root, ["scripts/dev.sh PNPM_VERSION", "does not match package.json"])
+    }
+}
+
+test "pin check: dev script reading package json passes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-dev-read")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        pt_write(
+            root.clone(),
+            "scripts/dev.sh",
+            "#!/usr/bin/env bash\nPNPM_VERSION=\"\"\nPNPM_VERSION=\"$$(sed -n 's/.*\"packageManager\".*\"pnpm@\\([^\"]*\\)\".*/\\1/p' package.json)\"\nPNPM_SHA256=\"${PT_PNPM_SHA256}\"\npnpm_tarball=\"pnpm-$${PNPM_VERSION}.tgz\"\nTOOLCHAIN_ENV=\"$${ROOT}/tools/blood/toolchain.env\"\nBLOOD_VERSION=\"$$(sed -n 's/^BLOOD_VERSION=//p' \"$${TOOLCHAIN_ENV}\" | head -n 1)\"\n".clone(),
+        )
+        let result = pt_cli(root, "check", [])
+        assert result.exit_code == 0u8
+    }
+}
+
+test "pin check: dev script without pnpm pin check fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-dev-nosha")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        pt_write(
+            root.clone(),
+            "scripts/dev.sh",
+            "#!/usr/bin/env bash\nPNPM_VERSION=\"12.29.0\"\nTOOLCHAIN_ENV=\"$${ROOT}/tools/blood/toolchain.env\"\nBLOOD_VERSION=\"$$(sed -n 's/^BLOOD_VERSION=//p' \"$${TOOLCHAIN_ENV}\" | head -n 1)\"\n",
+        )
+        pt_check_fails(root, ["scripts/dev.sh must verify the pnpm tarball against PNPM_SHA256"])
+    }
+}
+
+test "pin check: dev script without pnpm tarball download fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-dev-notarball")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        pt_write(
+            root.clone(),
+            "scripts/dev.sh",
+            "#!/usr/bin/env bash\nPNPM_VERSION=\"12.29.0\"\nPNPM_SHA256=\"${PT_PNPM_SHA256}\"\nTOOLCHAIN_ENV=\"$${ROOT}/tools/blood/toolchain.env\"\nBLOOD_VERSION=\"$$(sed -n 's/^BLOOD_VERSION=//p' \"$${TOOLCHAIN_ENV}\" | head -n 1)\"\n".clone(),
+        )
+        pt_check_fails(root, ["scripts/dev.sh must download the pinned pnpm-<version>.tgz tarball"])
+    }
+}
+
+test "pin check: dev script lib module pnpm drift fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-devlipdrift")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        pt_write(root.clone(), "scripts/lib/dev-bootstrap.sh", "#!/usr/bin/env bash\nPNPM_VERSION=\"12.28.0\"\n")
+        pt_check_fails(root, ["scripts/dev.sh PNPM_VERSION", "12.28.0"])
+    }
+}
+
+test "pin check: dev script lib module split pnpm tarball passes and fails closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-devlip")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        pt_write(
+            root.clone(),
+            "scripts/dev.sh",
+            "#!/usr/bin/env bash\nPNPM_VERSION=\"\"\nPNPM_VERSION=\"$$(sed -n 's/.*\"packageManager\".*\"pnpm@\\([^\"]*\\)\".*/\\1/p' package.json)\"\nTOOLCHAIN_ENV=\"$${ROOT}/tools/blood/toolchain.env\"\nBLOOD_VERSION=\"$$(sed -n 's/^BLOOD_VERSION=//p' \"$${TOOLCHAIN_ENV}\" | head -n 1)\"\n",
+        )
+        pt_write(
+            root.clone(),
+            "scripts/lib/dev-bootstrap.sh",
+            "#!/usr/bin/env bash\nPNPM_SHA256=\"${PT_PNPM_SHA256}\"\npnpm_tarball=\"$${CACHE_HOST}/downloads/pnpm-$${PNPM_VERSION}.tgz\"\n".clone(),
+        )
+        let result = pt_cli(root.clone(), "check", [])
+        assert result.exit_code == 0u8
+        pt_write(root.clone(), "scripts/lib/dev-bootstrap.sh", "#!/usr/bin/env bash\n# removed\n")
+        pt_check_fails(root.clone(), ["scripts/dev.sh must verify the pnpm tarball against PNPM_SHA256"])
+        pt_write(
+            root.clone(),
+            "scripts/lib/dev-bootstrap.sh",
+            "#!/usr/bin/env bash\nPNPM_SHA256=\"${PT_PNPM_SHA256}\"\n".clone(),
+        )
+        pt_check_fails(root, ["scripts/dev.sh must download the pinned pnpm-<version>.tgz tarball"])
+    }
+}
+
+test "pin check: dev script lib module literal tag fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-devlip-tag")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        pt_write(root.clone(), "scripts/lib/dev-runtime.sh", "#!/usr/bin/env bash\n# zerodeck-blood-dev:0.0.25\n")
+        pt_check_fails(root, ["scripts/lib/dev-runtime.sh", "hardcoded"])
+    }
+}
+
+test "pin check: node toolchain invalid or missing pnpm pin fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-node")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        pt_write(root.clone(), "tools/node-toolchain.env", pt_node_toolchain_text(PT_PNPM_VERSION.clone(), "not-a-digest"))
+        pt_check_fails(root.clone(), ["PNPM_SHA256", "64 hex"])
+        pt_write(
+            root.clone(),
+            "tools/node-toolchain.env",
+            "NODE_VERSION=26.15.1\nNODE_SHA256_AMD64=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\nNODE_SHA256_ARM64=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\n",
+        )
+        pt_check_fails(root, ["missing pin key PNPM_VERSION", "missing pin key PNPM_SHA256"])
+    }
+}
+
+test "pin check: node toolchain pnpm version drift fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-node-drift")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        pt_write(root.clone(), "tools/node-toolchain.env", pt_node_toolchain_text("12.28.0", PT_PNPM_SHA256.clone()))
+        pt_check_fails(root, ["tools/node-toolchain.env PNPM_VERSION", "does not match package.json pnpm@12.29.0"])
+    }
+}
+
+test "pin check: missing node toolchain env fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-node-missing")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        pt_remove(root.clone(), "tools/node-toolchain.env")
+        pt_check_fails(root, ["missing pin file tools/node-toolchain.env"])
+    }
+}
+
+test "pin check: missing pnpm declarations fail" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-pnpm-missing")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        pt_write(root.clone(), "package.json", "{\"name\": \"zerodeck\"}\n")
+        pt_check_fails(root, ["package.json", "packageManager pnpm@"])
+    }
+}
+
+test "pin check: invalid pin values fail" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-badvalues")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        pt_write(root.clone(), "tools/blood/toolchain.env", pt_pin_text(PT_OLD_VERSION.clone(), "abc", PT_OLD_ARM64.clone(), PT_OLD_COMMIT.clone()))
+        pt_check_fails(root, ["BLOOD_SHA256_AMD64", "64 hex"])
+    }
+}
+
+test "pin check: missing pin file fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-missing")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_check_fixture(root.clone())
+        pt_remove(root.clone(), "tools/blood/toolchain.env")
+        pt_check_fails(root, ["missing pin file"])
+    }
+}
+
+// --- Upgrade tests ---
+
+priv fn pt_snapshot(root: str, rels: [str]) -> Vec<str> needs { std.sys.Fs, std.test.Asserts } {
+    let out: Vec<str> = []
+    for rel in rels {
+        out.push(pt_read(root, rel.clone()))
+    }
+    out
+}
+
+test "pin upgrade: rewrites pin workspace and allowlist only" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-upgrade")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        let sums: str = pt_make_upgrade_fixture(root.clone())
+        let deny_rels: [str; 5] = [
+            "apps/policy/graph_tests.blood",
+            "apps/policy/policy_tests.blood",
+            "bench/report_tests.blood",
+            "packages/runtime/replay/dedup_key.blood",
+            "notes/audit.md",
+        ]
+        let before_deny: Vec<str> = pt_snapshot(root.clone(), deny_rels.clone())
+        let before_lock: str = pt_read(root.clone(), "package.lock")
+        let before_performance: str = pt_read(root.clone(), "docs/architecture/performance-budget.md")
+        let result = pt_cli(
+            root.clone(),
+            "upgrade",
+            [PT_NEW_VERSION.clone(), "--sums-file", sums.clone(), "--commit", PT_NEW_COMMIT.clone()],
+        )
+        assert result.exit_code == 0u8
+        let output: str = pt_combined(result)
+        let pin: str = pt_read(root.clone(), "tools/blood/toolchain.env")
+        assert pin.contains("# pin comment preserved by upgrades")
+        assert pin.contains("BLOOD_VERSION=${PT_NEW_VERSION}")
+        assert pin.contains("BLOOD_SHA256_AMD64=${PT_NEW_AMD64}")
+        assert pin.contains("BLOOD_SHA256_ARM64=${PT_NEW_ARM64}")
+        assert pin.contains("BLOOD_COMMIT=${PT_NEW_COMMIT}")
+        assert !pin.contains(PT_OLD_VERSION)
+        assert pt_read(root.clone(), "workspace.blood").contains("toolchain: \"${PT_NEW_VERSION}\"")
+        let readme: str = pt_read(root.clone(), "README.md")
+        assert readme.contains("Blood ${PT_NEW_VERSION}")
+        assert readme.contains("v${PT_NEW_VERSION}")
+        assert readme.contains("10.0.25")
+        assert readme.contains("0.0.250")
+        assert output.contains("README.md (3 replacements)")
+        for rel in [
+            "AGENTS.md",
+            "CONTRIBUTING.md",
+            "bench/README.md",
+            "docs/guides/dev.md",
+            "tools/blood/README.md",
+            "frontend/src/protocol/README.md",
+            "website/src/pages/index.astro",
+            "website/src/lib/note.ts",
+            "website/src/lib/image.ts",
+            ".github/actions/blood-image/action.yml",
+            ".github/workflows/ci.yml",
+            ".github/ISSUE_TEMPLATE/bug.yml",
+        ] {
+            let text: str = pt_read(root, rel.clone())
+            assert text.contains(PT_NEW_VERSION)
+            assert !text.contains(PT_OLD_VERSION)
+        }
+        for rel in ["docs/guides/checksums.md", "tools/blood/README.md"] {
+            let text: str = pt_read(root, rel)
+            assert text.contains(PT_NEW_AMD64)
+            assert text.contains(PT_NEW_ARM64)
+            assert !text.contains(PT_OLD_AMD64)
+            assert !text.contains(PT_OLD_ARM64)
+        }
+        assert output.contains("tools/blood/README.md (3 replacements)")
+        assert output.contains("docs/guides/checksums.md (2 replacements)")
+        assert pt_read(root.clone(), "docs/architecture/performance-budget.md") == before_performance
+        assert output.contains("docs/architecture/performance-budget.md")
+        let dockerfile: str = pt_read(root.clone(), "Dockerfile")
+        assert dockerfile.contains("# Blood ${PT_NEW_VERSION} comment")
+        assert dockerfile.contains("RUN echo ${PT_OLD_VERSION}")
+        let after_deny: Vec<str> = pt_snapshot(root.clone(), deny_rels.clone())
+        let i: u64 = 0u64
+        while i < deny_rels.len() {
+            assert after_deny[i] == before_deny[i]
+            i += 1u64
+        }
+        assert pt_read(root.clone(), "package.lock") == before_lock
+        assert output.contains("review these leftovers")
+        assert output.contains("package.lock")
+        assert output.contains("Dockerfile")
+        for step in [
+            "just setup",
+            "blood pkg update",
+            "sync-licenses",
+            "just check-blood",
+            "just check-policy",
+            "just lint-infra",
+            "zerodeck-release website badge",
+        ] {
+            assert output.contains(step)
+        }
+    }
+}
+
+test "pin upgrade: performance budget is left untouched and reported" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-perf")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        let sums: str = pt_make_upgrade_fixture(root.clone())
+        let path: str = "docs/architecture/performance-budget.md"
+        let before: str = pt_read(root.clone(), path.clone())
+        let result = pt_cli(
+            root.clone(),
+            "upgrade",
+            [PT_NEW_VERSION.clone(), "--sums-file", sums, "--commit", PT_NEW_COMMIT.clone()],
+        )
+        assert result.exit_code == 0u8
+        assert pt_read(root.clone(), path.clone()) == before
+        assert pt_combined(result).contains(path.clone())
+    }
+}
+
+test "pin upgrade: dry run changes nothing and prints plan" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-dry")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        let sums: str = pt_make_upgrade_fixture(root.clone())
+        let before_pin: str = pt_read(root.clone(), "tools/blood/toolchain.env")
+        let before_readme: str = pt_read(root.clone(), "README.md")
+        let before_workspace: str = pt_read(root.clone(), "workspace.blood")
+        let result = pt_cli(
+            root.clone(),
+            "upgrade",
+            [PT_NEW_VERSION.clone(), "--sums-file", sums, "--commit", PT_NEW_COMMIT.clone(), "--dry-run"],
+        )
+        assert result.exit_code == 0u8
+        assert pt_read(root.clone(), "tools/blood/toolchain.env") == before_pin
+        assert pt_read(root.clone(), "README.md") == before_readme
+        assert pt_read(root.clone(), "workspace.blood") == before_workspace
+        let output: str = pt_combined(result)
+        assert output.contains("dry-run")
+        assert output.contains("README.md (3 replacements)")
+        assert output.contains("package.lock")
+        assert !output.contains("next steps:")
+    }
+}
+
+test "pin upgrade: offline keeps commit when unknown" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-offline")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        let sums: str = pt_make_upgrade_fixture(root.clone())
+        let result = pt_cli(root.clone(), "upgrade", [PT_NEW_VERSION.clone(), "--sums-file", sums])
+        assert result.exit_code == 0u8
+        let pin: str = pt_read(root.clone(), "tools/blood/toolchain.env")
+        assert pin.contains("BLOOD_COMMIT=${PT_OLD_COMMIT}")
+        assert pin.contains("BLOOD_VERSION=${PT_NEW_VERSION}")
+        let combined: str = pt_combined(result)
+        assert combined.contains("keeping BLOOD_COMMIT")
+    }
+}
+
+test "pin upgrade: explicit hashes work without network or sums file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-hashes")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        let _sums: str = pt_make_upgrade_fixture(root.clone())
+        let result = pt_cli(
+            root.clone(),
+            "upgrade",
+            [
+                PT_NEW_VERSION.clone(),
+                "--sha256-amd64",
+                PT_NEW_AMD64.clone(),
+                "--sha256-arm64",
+                PT_NEW_ARM64.clone(),
+                "--commit",
+                PT_NEW_COMMIT.clone(),
+            ],
+        )
+        assert result.exit_code == 0u8
+        let pin: str = pt_read(root.clone(), "tools/blood/toolchain.env")
+        assert pin.contains("BLOOD_SHA256_AMD64=${PT_NEW_AMD64}")
+        assert pin.contains("BLOOD_SHA256_ARM64=${PT_NEW_ARM64}")
+    }
+}
+
+test "pin upgrade: semver ordering and invalid versions rejected" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-semver")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        let _sums: str = pt_make_upgrade_fixture(root.clone())
+        let before_pin: str = pt_read(root.clone(), "tools/blood/toolchain.env")
+        let before_workspace: str = pt_read(root.clone(), "workspace.blood")
+        for version in ["0.0.25", "0.0.24", "0.0", "0.0.26.1", "v0.0.26", "00.0.26"] {
+            let result = pt_cli(
+                root,
+                "upgrade",
+                [
+                    version.clone(),
+                    "--sha256-amd64",
+                    PT_NEW_AMD64.clone(),
+                    "--sha256-arm64",
+                    PT_NEW_ARM64.clone(),
+                    "--commit",
+                    PT_NEW_COMMIT.clone(),
+                ],
+            )
+            assert result.exit_code != 0u8
+            assert pt_stderr(result).contains("error:")
+            assert pt_read(root, "tools/blood/toolchain.env") == before_pin
+            assert pt_read(root, "workspace.blood") == before_workspace
+        }
+    }
+}
+
+test "pin upgrade: invalid sums file and digests fail" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-badsums")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        let _sums: str = pt_make_upgrade_fixture(root.clone())
+        let incomplete: str = pt_join(root.clone(), "SHA256SUMS.incomplete.txt")
+        pt_write(root.clone(), "SHA256SUMS.incomplete.txt", "${PT_NEW_AMD64}  blood-${PT_NEW_VERSION}-linux-x86_64.tar.gz\n")
+        let result = pt_cli(
+            root.clone(),
+            "upgrade",
+            [PT_NEW_VERSION.clone(), "--sums-file", incomplete, "--commit", PT_NEW_COMMIT.clone()],
+        )
+        assert result.exit_code != 0u8
+        assert pt_stderr(result).contains("no digest")
+        let bad = pt_cli(
+            root,
+            "upgrade",
+            [
+                PT_NEW_VERSION.clone(),
+                "--sha256-amd64",
+                "xyz",
+                "--sha256-arm64",
+                PT_NEW_ARM64.clone(),
+                "--commit",
+                PT_NEW_COMMIT.clone(),
+            ],
+        )
+        assert bad.exit_code != 0u8
+        assert pt_stderr(bad).contains("--sha256-amd64")
+    }
+}
+
+// --- Sync licenses tests ---
+
+test "pin sync-licenses: mirrors commits and license source" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-sync")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        pt_make_license_fixture(root.clone(), "")
+        let result = pt_cli(root.clone(), "sync-licenses", [])
+        assert result.exit_code == 0u8
+        let licenses_text: str = pt_read(root.clone(), "package-licenses.json")
+        let parsed: Result<std.json.Value, std.json.Bad> = try {
+            .Ok(std.json.Value.parse_bytes(licenses_text.clone())?)
+        } catch {
+            e => .Err(e)
+        }
+        let doc = match parsed {
+            .Ok(v) => v,
+            .Err(_) => {
+                std.test.fail_msg("updated package-licenses.json is not valid JSON")
+                std.json.Value.Null
+            }
+        }
+        let packages = match doc.get_view("packages") {
+            .Some(v) => v.to_owned(),
+            .None => {
+                std.test.fail_msg("missing packages")
+                std.json.Value.Null
+            }
+        }
+        match packages.get_view("html") {
+            .Some(entry) => assert pin_json_str_field(entry.to_owned(), "commit") == .Some(PT_NEW_COMMIT.clone()),
+            .None => std.test.fail_msg("missing html package"),
+        }
+        match packages.get_view("http") {
+            .Some(entry) => assert pin_json_str_field(entry.to_owned(), "commit") == .Some(PT_NEW_COMMIT.clone()),
+            .None => std.test.fail_msg("missing http package"),
+        }
+        match packages.get_view("other") {
+            .Some(entry) => assert pin_json_str_field(entry.to_owned(), "commit") == .Some(PT_OLD_COMMIT.clone()),
+            .None => std.test.fail_msg("missing other package"),
+        }
+        let source: str = match pin_json_str_field(doc, "license_source") {
+            .Some(v) => v,
+            .None => "",
+        }
+        assert source.contains("at commit ${PT_NEW_COMMIT}")
+        assert !source.contains(PT_OLD_COMMIT)
+        assert licenses_text.ends_with("\n")
+    }
+}
+
+test "pin sync-licenses: hash mismatch fails closed unless forced" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-sync-hash")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        let new_hash: str = "blake3:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        pt_make_license_fixture(root.clone(), new_hash.clone())
+        let before: str = pt_read(root.clone(), "package-licenses.json")
+        let result = pt_cli(root.clone(), "sync-licenses", [])
+        assert result.exit_code != 0u8
+        let err: str = pt_stderr(result)
+        assert err.contains("html")
+        assert err.contains("blake3")
+        assert pt_read(root.clone(), "package-licenses.json") == before
+        let forced = pt_cli(root.clone(), "sync-licenses", ["--force-hashes"])
+        assert forced.exit_code == 0u8
+        let licenses_text: str = pt_read(root.clone(), "package-licenses.json")
+        let parsed: Result<std.json.Value, std.json.Bad> = try {
+            .Ok(std.json.Value.parse_bytes(licenses_text.clone())?)
+        } catch {
+            e => .Err(e)
+        }
+        let doc = match parsed {
+            .Ok(v) => v,
+            .Err(_) => {
+                std.test.fail_msg("updated package-licenses.json is not valid JSON")
+                std.json.Value.Null
+            }
+        }
+        let packages = match doc.get_view("packages") {
+            .Some(v) => v.to_owned(),
+            .None => std.json.Value.Null,
+        }
+        match packages.get_view("html") {
+            .Some(entry) => {
+                assert pin_json_str_field(entry.to_owned(), "hash") == .Some(new_hash.clone())
+                assert pin_json_str_field(entry.to_owned(), "commit") == .Some(PT_NEW_COMMIT.clone())
+            }
+            .None => std.test.fail_msg("missing html package"),
+        }
+        let source: str = match pin_json_str_field(doc, "license_source") {
+            .Some(v) => v,
+            .None => "",
+        }
+        assert source.contains("at commit ${PT_NEW_COMMIT}")
+    }
+}
+
+test "pin sync-licenses: rejects non-blake3 hash prefix" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-sync-bad-prefix")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        let bad_hash: str = "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        pt_make_license_fixture(root.clone(), bad_hash)
+        let before: str = pt_read(root.clone(), "package-licenses.json")
+        let result = pt_cli(root.clone(), "sync-licenses", ["--force-hashes"])
+        assert result.exit_code != 0u8
+        let err: str = pt_stderr(result)
+        assert err.contains("html")
+        assert err.contains("blake3:")
+        assert pt_read(root.clone(), "package-licenses.json") == before
+    }
+}

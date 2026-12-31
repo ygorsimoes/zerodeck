@@ -66,7 +66,7 @@ fn make_report(att: InjectionAttempt, outcome: BootstrapOutcome, reason: Option<
     }
 }
 
-fn make_qam(surface: QamSurface, phase: QamPhase, registered: bool, mounted: bool, visible: bool) -> QamStatus {
+priv fn make_qam(surface: QamSurface, phase: QamPhase, registered: bool, mounted: bool, visible: bool) -> QamStatus {
     QamStatus { surface, phase, registered, mounted, visible, reason: .None }
 }
 

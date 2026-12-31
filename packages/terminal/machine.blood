@@ -6,9 +6,9 @@
 namespace terminal
 
 /// Log lines moved by one PageUp/PageDown keypress.
-pub const LOG_PAGE: u64 = 10u64
+priv const LOG_PAGE: u64 = 10u64
 /// Upper bound for loaded log text (4 MiB) that hosts must honor when requesting logs.
-pub const MAX_LOGS_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const MAX_LOGS_BYTES: u64 = 4u64 * 1024u64 * 1024u64
 
 /// Interactive dashboard state; all fields are pure data.
 pub struct Machine {
@@ -74,11 +74,11 @@ pub fn Machine.tab(m: Machine) -> Tab { m.tab }
 /// Loaded status view, or its loading/authorization/failure state.
 pub fn Machine.status(m: Machine) -> Load<StatusView> { m.status.clone() }
 /// Loaded doctor report, or its loading/failure state.
-pub fn Machine.doctor(m: Machine) -> Load<DoctorView> { m.doctor.clone() }
+priv fn Machine.doctor(m: Machine) -> Load<DoctorView> { m.doctor.clone() }
 /// Loaded QAM mode state, or its authorization/loading/failure state.
 pub fn Machine.qam(m: Machine) -> Load<QamView> { m.qam.clone() }
 /// Loaded log text, or its loading/authorization/failure state.
-pub fn Machine.logs(m: Machine) -> Load<str> { m.logs.clone() }
+priv fn Machine.logs(m: Machine) -> Load<str> { m.logs.clone() }
 /// Top visual line index of the logs viewport (first visible line).
 pub fn Machine.logs_scroll(m: Machine) -> u64 { m.logs_scroll }
 /// Index into `Action.all` currently highlighted on the Actions tab.
@@ -94,7 +94,7 @@ pub fn Machine.error(m: Machine) -> Option<str> { m.error.clone() }
 /// Set once the user requested quit (`q` or Ctrl-C).
 pub fn Machine.should_quit(m: Machine) -> bool { m.should_quit }
 /// Resolved color/monochrome theme used for rendering.
-pub fn Machine.theme(m: Machine) -> Theme { m.theme }
+priv fn Machine.theme(m: Machine) -> Theme { m.theme }
 /// Current terminal width in cells (always >= 1).
 pub fn Machine.width(m: Machine) -> u64 { m.width }
 /// Current terminal height in rows (always >= 1).
@@ -108,7 +108,7 @@ pub fn Machine.logs_generation(m: Machine) -> u64 { m.logs_generation }
 /// Number of tick events applied (drives animations/clock redraws).
 pub fn Machine.ticks(m: Machine) -> u64 { m.ticks }
 /// Latest plugin health rows injected by the backend.
-pub fn Machine.plugins(m: Machine) -> Vec<PluginHealthView> { m.plugins.clone() }
+priv fn Machine.plugins(m: Machine) -> Vec<PluginHealthView> { m.plugins.clone() }
 
 /// Replaces the status load state (used by hosts applying fetched snapshots).
 pub fn Machine.set_status(mut m: Machine, load: Load<StatusView>) {
@@ -149,13 +149,13 @@ pub fn Machine.set_error(mut m: Machine, error: str) {
 }
 
 /// Clears both the status notice and the error notice.
-pub fn Machine.clear_notice(mut m: Machine) {
+priv fn Machine.clear_notice(mut m: Machine) {
     m.message = .None
     m.error = .None
 }
 
 /// Action at `action_selected`, or `None` when the index is out of range.
-pub fn Machine.selected_action(m: Machine) -> Option<Action> {
+priv fn Machine.selected_action(m: Machine) -> Option<Action> {
     let all = Action.all()
     if m.action_selected < 9u64 {
         .Some(all[m.action_selected])
@@ -164,7 +164,7 @@ pub fn Machine.selected_action(m: Machine) -> Option<Action> {
     }
 }
 
-fn sub_floor(a: u64, b: u64) -> u64 {
+priv fn sub_floor(a: u64, b: u64) -> u64 {
     if a > b { a - b } else { 0u64 }
 }
 
@@ -176,7 +176,7 @@ pub fn Machine.logs_viewport_height(m: Machine) -> u64 {
 }
 
 /// Number of log lines in a ready log load; 0 while loading or failed.
-pub fn Machine.logs_line_count(m: Machine) -> u64 {
+priv fn Machine.logs_line_count(m: Machine) -> u64 {
     let logs = m.logs.clone()
     match logs {
         .Ready(value) => std.text.lines(value).len(),
@@ -257,11 +257,11 @@ pub fn Machine.apply_update(mut m: Machine, update: Update) -> bool {
 }
 
 /// Clears only the error notice, leaving any status message intact.
-pub fn Machine.clear_error(mut m: Machine) {
+priv fn Machine.clear_error(mut m: Machine) {
     m.error = .None
 }
 
-fn ensure_logs_tab_loaded(mut m: Machine, mut fx: Effect) {
+priv fn ensure_logs_tab_loaded(mut m: Machine, mut fx: Effect) {
     if m.tab == .Logs && !m.logs_requested {
         m.logs_requested = true
         m.logs_generation = m.logs_generation + 1u64
@@ -304,7 +304,7 @@ pub fn Machine.handle_event(mut m: Machine, event: Event) -> Effect {
 }
 
 /// Global key handling (quit, help, confirmation, refresh, tab switching) then the active tab.
-pub fn Machine.handle_key(mut m: Machine, key: Key) -> Effect {
+priv fn Machine.handle_key(mut m: Machine, key: Key) -> Effect {
     let fx = Effect.none()
     fx.redraw = true
     if key == .CtrlC {
@@ -384,7 +384,7 @@ pub fn Machine.handle_key(mut m: Machine, key: Key) -> Effect {
     }
 }
 
-fn handle_actions_key(mut m: Machine, key: Key, mut fx: Effect) -> Effect {
+priv fn handle_actions_key(mut m: Machine, key: Key, mut fx: Effect) -> Effect {
     match key {
         .Up | .Char(107u8) => {
             if m.action_selected > 0u64 { m.action_selected = m.action_selected - 1u64 }
@@ -413,7 +413,7 @@ fn handle_actions_key(mut m: Machine, key: Key, mut fx: Effect) -> Effect {
     fx
 }
 
-fn handle_qam_key(mut m: Machine, key: Key, mut fx: Effect) -> Effect {
+priv fn handle_qam_key(mut m: Machine, key: Key, mut fx: Effect) -> Effect {
     if key == .Enter && !m.qam.is_loading() {
         m.clear_notice()
         m.qam = .Loading
@@ -422,7 +422,7 @@ fn handle_qam_key(mut m: Machine, key: Key, mut fx: Effect) -> Effect {
     fx
 }
 
-fn handle_logs_key(mut m: Machine, key: Key, fx: Effect) -> Effect {
+priv fn handle_logs_key(mut m: Machine, key: Key, fx: Effect) -> Effect {
     let max = m.max_logs_scroll()
     if m.logs_scroll > max { m.logs_scroll = max }
     match key {
@@ -437,7 +437,7 @@ fn handle_logs_key(mut m: Machine, key: Key, fx: Effect) -> Effect {
     fx
 }
 
-fn Machine.scroll_logs_up(mut m: Machine, amount: u64) {
+priv fn Machine.scroll_logs_up(mut m: Machine, amount: u64) {
     if m.logs_scroll > amount {
         m.logs_scroll = m.logs_scroll - amount
     } else {
@@ -445,7 +445,7 @@ fn Machine.scroll_logs_up(mut m: Machine, amount: u64) {
     }
 }
 
-fn Machine.scroll_logs_down(mut m: Machine, amount: u64, max: u64) {
+priv fn Machine.scroll_logs_down(mut m: Machine, amount: u64, max: u64) {
     let next = m.logs_scroll + amount
     m.logs_scroll = if next > max { max } else { next }
 }

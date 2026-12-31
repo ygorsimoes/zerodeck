@@ -6,15 +6,15 @@
 namespace release
 
 /// Maximum accepted private-key file size in bytes.
-pub const MAX_KEY_BYTES: u64 = 4096u64
+priv const MAX_KEY_BYTES: u64 = 4096u64
 /// Maximum accepted detached-signature file size in bytes.
-pub const MAX_SIGNATURE_BYTES: u64 = 1024u64
+priv const MAX_SIGNATURE_BYTES: u64 = 1024u64
 /// Maximum accepted trusted-root JSON size in bytes.
-pub const MAX_TRUSTED_ROOT_BYTES: u64 = 65_536u64
+priv const MAX_TRUSTED_ROOT_BYTES: u64 = 65_536u64
 
 /// Reads a private key file and rejects regular-file violations, wide permissions and invalid
 /// encodings.
-pub fn read_private_key_secure(path: str) -> Result<[u8; 32], str> needs { std.sys.Fs } {
+priv fn read_private_key_secure(path: str) -> Result<[u8; 32], str> needs { std.sys.Fs } {
     let fd: std.os.Fd = try {
         std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
     } catch {
@@ -24,28 +24,28 @@ pub fn read_private_key_secure(path: str) -> Result<[u8; 32], str> needs { std.s
         std.sys.Fs.stat_fd(fd)?
     } catch {
         err => {
-            let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+            std.sys.Fs.close_quiet(move fd)
             return .Err("cannot stat private key ${path}: ${err.kind}")
         },
     }
     if !(st.kind is .File) {
-        let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+        std.sys.Fs.close_quiet(move fd)
         return .Err("private key ${path} is not a regular file")
     }
     let mode: u32 = st.mode.to_u32() & 0o7777u32
     if (mode & 0o077u32) != 0u32 || (mode & 0o400u32) == 0u32 {
-        let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+        std.sys.Fs.close_quiet(move fd)
         return .Err("private key ${path} has insecure mode ${mode}; require 0600 or stricter")
     }
     if st.len > MAX_KEY_BYTES {
-        let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+        std.sys.Fs.close_quiet(move fd)
         return .Err("private key ${path} is too large")
     }
     let bytes: std.bytes.Bytes = try {
         std.sys.Fs.read_regular_bounded_fd(fd, MAX_KEY_BYTES)?
     } catch {
         err => {
-            let _ = try { std.sys.Fs.close(move fd)?; () } catch { _ => () }
+            std.sys.Fs.close_quiet(move fd)
             return .Err("cannot read private key ${path}: ${err.kind}")
         },
     }
@@ -61,7 +61,7 @@ pub fn read_private_key_secure(path: str) -> Result<[u8; 32], str> needs { std.s
 }
 
 /// Signs exact bytes with a 32-byte seed and returns lowercase hex.
-pub fn sign_bytes_hex(seed: [u8; 32], document_bytes: [u8]) -> Result<str, str> needs { trust_crypto.SodiumHost } {
+priv fn sign_bytes_hex(seed: [u8; 32], document_bytes: [u8]) -> Result<str, str> needs { trust_crypto.SodiumHost } {
     let sig: [u8; 64] = match trust_crypto.sign(seed, document_bytes) {
         .Some(s) => s,
         .None => return .Err("Ed25519 signing rejected the seed"),
@@ -71,7 +71,7 @@ pub fn sign_bytes_hex(seed: [u8; 32], document_bytes: [u8]) -> Result<str, str> 
 
 /// Signs the exact bytes of `document` with `key_path` and writes `<output or document.sig>`
 /// containing the lowercase hex signature and a trailing newline. Returns the signature path.
-pub fn sign_document_file(
+priv fn sign_document_file(
     document: str,
     key_path: str,
     output: Option<str>,
@@ -107,7 +107,7 @@ pub fn sign_document_file(
 }
 
 /// Parses a detached signature file or hex string into exactly 64 bytes.
-pub fn parse_signature_hex(raw: str) -> Result<Vec<u8>, str> {
+priv fn parse_signature_hex(raw: str) -> Result<Vec<u8>, str> {
     let trimmed: str = raw.trim().clone()
     let decoded: Vec<u8> = try {
         std.enc.hex_decode_vec(trimmed)?
@@ -121,7 +121,7 @@ pub fn parse_signature_hex(raw: str) -> Result<Vec<u8>, str> {
 }
 
 /// Loads a `{keys: [hex...]}` trusted-root document, rejecting empty/malformed keys.
-pub fn load_trusted_root(path: str) -> Result<Vec<[u8; 32]>, str> needs { std.sys.Fs } {
+priv fn load_trusted_root(path: str) -> Result<Vec<[u8; 32]>, str> needs { std.sys.Fs } {
     let bytes: std.bytes.Bytes = try {
         std.sys.Fs.read_regular_bounded_nofollow(path, MAX_TRUSTED_ROOT_BYTES)?
     } catch {
@@ -179,7 +179,7 @@ pub fn load_trusted_root(path: str) -> Result<Vec<[u8; 32]>, str> needs { std.sy
 ///
 /// Returns `.Ok(())` only when at least one pinned key verifies the exact bytes; malformed
 /// signature lengths and unverifiable signatures fail closed.
-pub fn verify_detached_bytes(
+priv fn verify_detached_bytes(
     document_bytes: [u8],
     signature_hex: str,
     trusted: Vec<[u8; 32]>,
@@ -197,7 +197,7 @@ pub fn verify_detached_bytes(
 }
 
 /// Reads a signature file and verifies it against exact document bytes and trusted-root keys.
-pub fn verify_document_file(
+priv fn verify_document_file(
     document: str,
     signature: str,
     trusted_root: str,
@@ -222,7 +222,7 @@ pub fn verify_document_file(
 }
 
 /// Reads and verifies a detached signature file against an explicit key list.
-pub fn verify_document_with_keys(
+priv fn verify_document_with_keys(
     document: str,
     signature: str,
     keys: Vec<[u8; 32]>,

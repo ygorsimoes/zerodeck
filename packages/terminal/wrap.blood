@@ -6,7 +6,7 @@
 namespace terminal
 
 /// Display cells occupied by one Unicode scalar (wide CJK/emoji = 2, combining/zero-width = 0).
-pub fn scalar_display_width(cp: u32) -> u64 {
+priv fn scalar_display_width(cp: u32) -> u64 {
     if cp == 0u32 || cp < 32u32 || (cp >= 0x7Fu32 && cp < 0xA0u32) {
         return 0u64
     }
@@ -54,14 +54,14 @@ pub fn display_width(text: str) -> u64 {
             }
             continue
         }
-        let (cp, next) = utf8_next(text.clone(), i)
+        let (cp, next) = utf8_next(text, i)
         width = width + scalar_display_width(cp)
         i = next
     }
     width
 }
 
-fn wrap_find_double_space(text: str) -> Option<u64> {
+priv fn wrap_find_double_space(text: str) -> Option<u64> {
     if text.len < 3u64 {
         return .None
     }
@@ -76,7 +76,7 @@ fn wrap_find_double_space(text: str) -> Option<u64> {
     .None
 }
 
-fn token_core(tok: str) -> str {
+priv fn token_core(tok: str) -> str {
     let start = 0u64
     while start < tok.len {
         let b = tok.byte(start)
@@ -106,22 +106,7 @@ fn token_core(tok: str) -> str {
     tok[start..end].clone()
 }
 
-fn ascii_lower(text: str) -> str {
-    let out = ""
-    let i = 0u64
-    while i < text.len {
-        let b = text.byte(i)
-        if b >= 65u8 && b <= 90u8 {
-            out.push_byte(b + 32u8)
-        } else {
-            out.push_byte(b)
-        }
-        i = i + 1u64
-    }
-    out
-}
-
-fn is_env_assignment(tok: str) -> bool {
+priv fn is_env_assignment(tok: str) -> bool {
     if tok.len < 2u64 {
         return false
     }
@@ -152,11 +137,11 @@ fn is_env_assignment(tok: str) -> bool {
     false
 }
 
-fn is_prose_stop(tok: str) -> bool {
+priv fn is_prose_stop(tok: str) -> bool {
     if tok.len > 0u64 && tok.byte(0u64) == 40u8 {
         return true
     }
-    let core = ascii_lower(token_core(tok.clone()).clone())
+    let core = std.text.ascii_lower_str(token_core(tok.clone()))
     core == "and"
         || core == "or"
         || core == "to"
@@ -195,7 +180,7 @@ fn is_prose_stop(tok: str) -> bool {
         || core == "using"
 }
 
-fn token_starts_command(tok: str, next_tok: str, has_next: bool) -> bool {
+priv fn token_starts_command(tok: str, next_tok: str, has_next: bool) -> bool {
     if tok.len > 0u64 && tok.byte(tok.len - 1u64) == 58u8 {
         return false
     }
@@ -274,13 +259,13 @@ fn token_starts_command(tok: str, next_tok: str, has_next: bool) -> bool {
     false
 }
 
-fn merge_command_units(tokens: Vec<str>) -> Vec<str> {
+priv fn merge_command_units(tokens: Vec<str>) -> Vec<str> {
     let units = Vec.new<str>()
     let i = 0u64
     while i < tokens.len() {
         let tok = tokens[i].clone()
         let has_next = i + 1u64 < tokens.len()
-        let next_tok = if has_next { tokens[i + 1u64].clone() } else { "".clone() }
+        let next_tok = if has_next { tokens[i + 1u64].clone() } else { "" }
         if token_starts_command(tok.clone(), next_tok.clone(), has_next) {
             let unit = tok.clone()
             i = i + 1u64
@@ -302,37 +287,35 @@ fn merge_command_units(tokens: Vec<str>) -> Vec<str> {
     units
 }
 
-fn split_tokens(text: str) -> Vec<str> {
+priv fn split_tokens(text: str) -> Vec<str> {
     let tokens = Vec.new<str>()
-    let current = ""
     let in_code = false
+    let start = 0u64
     let i = 0u64
     while i < text.len {
         let b = text.byte(i)
         if b == 96u8 {
             in_code = !in_code
-            current.push_byte(b)
             i = i + 1u64
             continue
         }
         if b == 32u8 && !in_code {
-            if current.len > 0u64 {
-                tokens.push(current.clone())
-                current.clear()
+            if i > start {
+                tokens.push(text[start..i].clone())
             }
+            start = i + 1u64
             i = i + 1u64
             continue
         }
-        current.push_byte(b)
         i = i + 1u64
     }
-    if current.len > 0u64 {
-        tokens.push(current.clone())
+    if text.len > start {
+        tokens.push(text[start..text.len].clone())
     }
     merge_command_units(tokens)
 }
 
-fn wrap_tokens(tokens: Vec<str>, width: u64, first_prefix: str, cont_indent: str) -> str {
+priv fn wrap_tokens(tokens: Vec<str>, width: u64, first_prefix: str, cont_indent: str) -> str {
     let out = ""
     let line = first_prefix.clone()
     let has_token = false
@@ -349,7 +332,7 @@ fn wrap_tokens(tokens: Vec<str>, width: u64, first_prefix: str, cont_indent: str
                     out.push(line.trim_end().clone())
                     line = ""
                 }
-                let indent_width = display_width(cont_indent.clone())
+                let indent_width = display_width(cont_indent)
                 if indent_width + token_width > width && token_width <= width {
                     line = token.clone()
                 } else {
@@ -369,7 +352,7 @@ fn wrap_tokens(tokens: Vec<str>, width: u64, first_prefix: str, cont_indent: str
                 out.push("\n")
             }
             out.push(line.clone())
-            let indent_width = display_width(cont_indent.clone())
+            let indent_width = display_width(cont_indent)
             if indent_width + token_width > width && token_width <= width {
                 line = token.clone()
             } else {
@@ -385,7 +368,7 @@ fn wrap_tokens(tokens: Vec<str>, width: u64, first_prefix: str, cont_indent: str
     out
 }
 
-fn wrap_line(line: str, width: u64) -> str {
+priv fn wrap_line(line: str, width: u64) -> str {
     if display_width(line.clone()) <= width {
         return line.clone()
     }

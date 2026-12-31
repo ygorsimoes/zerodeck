@@ -88,7 +88,7 @@ priv fn NeverResolveState.release(move s: NeverResolveState) {
 priv layer NeverResolve(st: NeverResolveState): HostResolver {
     fn resolve(host: str) -> Vec<network_policy.IpAddr> fails { ResolveError } {
         st.inc_starts()
-        fail ResolveError { host: host.clone(), detail: "hanging resolver".clone() }
+        fail ResolveError { host: host.clone(), detail: "hanging resolver" }
     }
 
     fn resolve_start(host: str) -> ResolveStart {
@@ -120,7 +120,7 @@ test "P1-09 UpstreamOpen.step must enforce a deadline while waiting in Resolve p
         let params = PendingOpenParams {
             cfg,
             method: .Get,
-            raw_url: "http://hanging-dns.test/resource".clone(),
+            raw_url: "http://hanging-dns.test/resource",
             headers: Vec.new<network_policy.HeaderPair>(),
             body: Vec.new<u8>(),
         }

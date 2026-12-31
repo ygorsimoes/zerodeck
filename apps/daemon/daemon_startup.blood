@@ -1,0 +1,368 @@
+/// Daemon probe identity, config checks, coordinator setup, settings helpers, and initial worker startup.
+namespace daemon
+
+priv struct ProbeIdentity {
+    uid: Option<u32>,
+    gid: Option<u32>,
+    groups: Vec<u32>,
+}
+
+priv fn filepicker_roots_for(cfg: DaemonConfig) -> Vec<str> {
+    let roots = Vec.new<str>()
+    let candidates: [str; 3] = [cfg.user_home.clone(), "/run/media".clone(), cfg.unprivileged_path.clone()]
+    for candidate in candidates {
+        if candidate.len() == 0u64 {
+            continue
+        }
+        let exists = false
+        for existing in roots.clone() {
+            if existing == candidate {
+                exists = true
+            }
+        }
+        if !exists {
+            roots.push(candidate.clone())
+        }
+    }
+    roots
+}
+
+priv fn load_settings_json(settings_dir: str) -> str needs { std.sys.Fs } {
+    let path = "${settings_dir}/loader.json"
+    let text: str = try {
+        std.sys.Fs.read_text(path)?.clone()
+    } catch {
+        _ => return "{}"
+    }
+    match (try std.json.Value.parse(text)) {
+        .Ok(v) => if v is .Object { .. } { std.json.encode(v) } else { "{}" },
+        .Err(_) => "{}",
+    }
+}
+
+priv fn persist_settings_if_dirty(
+    mut coord: CallCoordinator,
+    settings_dir: str,
+    mut retry: SettingsPersistRetry,
+    now_ns: u64,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    if !coord.settings_dirty {
+        retry.attempts = 0u64
+        retry.next_attempt_at_ns = 0u64
+        retry.backoff_ns = SETTINGS_PERSIST_BACKOFF_BASE_NS
+        retry.abandoned_logged = false
+        return
+    }
+    if retry.attempts >= SETTINGS_PERSIST_MAX_ATTEMPTS {
+        if !retry.abandoned_logged {
+            retry.abandoned_logged = true
+            std.sys.Stdio.eprintln("zerodeckd event=${EVENT_SETTINGS_PERSIST_ABANDONED} code=${CODE_SETTINGS_PERSIST_FAILED} attempts=${retry.attempts}")
+        }
+        return
+    }
+    if retry.next_attempt_at_ns != 0u64 && now_ns < retry.next_attempt_at_ns {
+        return
+    }
+    retry.attempts = retry.attempts + 1u64
+    match write_loader_settings_json(settings_dir, coord.settings_json.clone()) {
+        .Ok(()) => {
+            coord.settings_dirty = false
+            retry.attempts = 0u64
+            retry.next_attempt_at_ns = 0u64
+            retry.backoff_ns = SETTINGS_PERSIST_BACKOFF_BASE_NS
+            retry.abandoned_logged = false
+        }
+        .Err(err) => {
+            coord.counters.record_settings_persist_failure(err.1.clone())
+            if retry.attempts >= SETTINGS_PERSIST_MAX_ATTEMPTS {
+                retry.abandoned_logged = true
+                retry.next_attempt_at_ns = 0u64
+                std.sys.Stdio.eprintln("zerodeckd event=${EVENT_SETTINGS_PERSIST_ABANDONED} code=${CODE_SETTINGS_PERSIST_FAILED} attempts=${retry.attempts} error=${err.1}")
+            } else {
+                let backoff = retry.backoff_ns
+                let next = if now_ns > u64.MAX - backoff { u64.MAX } else { now_ns + backoff }
+                retry.next_attempt_at_ns = next
+                let doubled = if backoff > SETTINGS_PERSIST_BACKOFF_MAX_NS / 2u64 {
+                    SETTINGS_PERSIST_BACKOFF_MAX_NS
+                } else {
+                    backoff * 2u64
+                }
+                retry.backoff_ns = if doubled > SETTINGS_PERSIST_BACKOFF_MAX_NS { SETTINGS_PERSIST_BACKOFF_MAX_NS } else { doubled }
+                std.sys.Stdio.eprintln("zerodeckd event=${EVENT_SETTINGS_PERSIST_RETRY} code=${CODE_SETTINGS_PERSIST_FAILED} attempt=${retry.attempts} next_retry_ms=${backoff / 1_000_000u64} error=${err.1}")
+            }
+        }
+    }
+}
+
+/// Formats the daemon startup log line including resolved frontend/python/update paths.
+pub fn startup_log_line(
+    version: str,
+    plugins_dir: str,
+    discovered: u64,
+    python_host_ready: bool,
+    frontend_dir: Option<str>,
+    frontend_ready: bool,
+    python_host_dir: str,
+    update_root: str,
+) -> str {
+    let frontend_label = match frontend_dir {
+        .Some(d) => d,
+        .None => "none".clone(),
+    }
+    "zerodeckd starting version=${version} plugins_dir=${plugins_dir} discovered=${discovered} python_host_ready=${python_host_ready} frontend_dir=${frontend_label} frontend_ready=${frontend_ready} python_host_dir=${python_host_dir} update_root=${update_root}"
+}
+
+priv fn elapsed_ms_since(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns <= start_ns { 0u64 } else { (end_ns - start_ns) / 1_000_000u64 }
+}
+
+priv fn count_worker_states(workers: Vec<PluginWorker>) -> (u64, u64) {
+    let starting: u64 = 0u64
+    let ready: u64 = 0u64
+    let n = workers.len_linear()
+    for i in 0u64..n {
+        if workers.items[i].dead {
+            continue
+        }
+        if workers.items[i].state == plugins.PluginState.Starting {
+            starting = starting + 1u64
+        } else if workers.items[i].state == plugins.PluginState.Running {
+            ready = ready + 1u64
+        }
+    }
+    (starting, ready)
+}
+
+priv fn build_live_readiness(
+    coord: CallCoordinator,
+    workers: Vec<PluginWorker>,
+    frontend_ready: bool,
+    phases: gateway_http.StartupPhases,
+) -> gateway_http.LiveReadiness {
+    let (starting, ready) = count_worker_states(workers)
+    let failed = coord.plugin_failures.len()
+    let next_phases = phases.clone()
+    next_phases.workers_starting = starting
+    next_phases.workers_ready = ready
+    next_phases.workers_failed = failed
+    gateway_http.LiveReadiness {
+        python_host_ready: coord.python_host_ready,
+        frontend_ready,
+        safe_mode: coord.safe_mode,
+        plugins_ready: ready,
+        plugins_starting: starting,
+        plugins_failed: failed,
+        startup_phases: next_phases,
+    }
+}
+
+priv fn spawn_initial_workers(
+    mut coord: CallCoordinator,
+    mut workers: Vec<PluginWorker>,
+    eff_cfg: DaemonConfig,
+    now_ns: u64,
+    only_native: bool,
+) needs {
+    processes.SpawnHost,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    storage.SafeFs,
+} {
+    if eff_cfg.safe_mode {
+        return
+    }
+    let gen_seq = if coord.plugin_generation == 0u64 { 1u64 } else { coord.plugin_generation }
+    for idx in 0u64..coord.plugins.len() {
+        let p = coord.plugins[idx].clone()
+        if only_native && !p.has_native_backend {
+            continue
+        }
+        if !only_native && p.has_native_backend {
+            continue
+        }
+        let pname = p.name.clone()
+        let disabled = false
+        for i in 0u64..coord.disabled_plugins.len() {
+            if coord.disabled_plugins[i] == pname {
+                disabled = true
+            }
+        }
+        if p.passive || disabled {
+            continue
+        }
+        if !coord.python_host_ready && !p.has_native_backend {
+            continue
+        }
+        match start_plugin_worker(eff_cfg, p, gen_seq, now_ns) {
+            .Ok(w) => {
+                workers.push_linear(move w)
+            }
+            .Err(err) => {
+                record_plugin_crash(mut coord, pname.clone(), err.clone(), now_ns, true)
+                std.sys.Stdio.eprintln("zerodeckd worker failed plugin=${pname} error=${err}")
+            }
+        }
+        gen_seq = gen_seq + 1u64
+    }
+    coord.plugin_generation = gen_seq
+}
+
+priv fn resolve_probe_identity(cfg: DaemonConfig) -> ProbeIdentity needs { std.sys.Fs, std.sys.Process, storage.SafeFs } {
+    let probe_uid: Option<u32> = .None
+    let probe_gid: Option<u32> = .None
+    let probe_groups: Vec<u32> = Vec.new<u32>()
+    if match std.os.current_euid() { .Some(0u32) => true, _ => false } {
+        // When the python host tree is owner-only for a non-root uid X (e.g. a CI checkout or
+        // Steam Deck repo owned by `deck`), drop the probe to X instead of failing or requiring
+        // root ownership; root plugins remain rejected by `validate_root_plugin_trust`.
+        match classify_python_host_dir(cfg.python_host_dir.clone()) {
+            .OwnerOnly { uid, gid } => {
+                let (resolved_gid, resolved_groups) = resolve_drop_identity_for_uid(uid, gid)
+                probe_uid = .Some(uid)
+                probe_gid = .Some(resolved_gid)
+                probe_groups = resolved_groups
+            }
+            .RootSafe => {
+                match (cfg.host_uid, cfg.host_gid) {
+                    (.Some(u), .Some(g)) => {
+                        if u != 0u32 {
+                            probe_uid = .Some(u)
+                            probe_gid = .Some(g)
+                            probe_groups = cfg.host_groups.clone()
+                        }
+                    }
+                    _ => {}
+                }
+                if probe_uid is .None {
+                    match storage.resolve_host_user(cfg.user_home.clone(), cfg.host_user) {
+                        .Ok(identity) => {
+                            if identity.uid != 0u32 {
+                                probe_uid = .Some(identity.uid)
+                                probe_gid = .Some(identity.gid)
+                                probe_groups = identity.supplemental_gids
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                }
+            }
+            .Unsafe { .. } => {}
+        }
+    }
+    ProbeIdentity { uid: probe_uid, gid: probe_gid, groups: probe_groups }
+}
+
+priv fn check_frontend_readiness(frontend_dir: Option<str>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let frontend_dir_label = match frontend_dir.clone() {
+        .Some(d) => d,
+        .None => "none".clone(),
+    }
+    let frontend_ready = match frontend_dir.clone() {
+        .Some(dir) => (try std.sys.Fs.exists("${dir}/index.js")) is .Ok(true),
+        .None => false,
+    }
+    if frontend_dir is .None {
+        std.sys.Stdio.eprintln("zerodeckd warning: no frontend directory configured (set ZERODECK_FRONTEND_DIR or build frontend/dist); /frontend/* will return 404")
+    } else if !frontend_ready {
+        std.sys.Stdio.eprintln("zerodeckd warning: frontend directory ${frontend_dir_label} has no index.js; /frontend/* will return 404")
+    }
+    frontend_ready
+}
+
+priv fn run_check_config(cfg: DaemonConfig, probe_id: ProbeIdentity) -> i32 needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Clock,
+    processes.SpawnHost,
+    storage.SafeFs,
+} {
+    let python_probe = probe_python_host_detail_for_user(
+        cfg.python_bin.clone(),
+        cfg.python_host_dir.clone(),
+        probe_id.uid,
+        probe_id.gid,
+        probe_id.groups,
+    )
+    let python_host_ready = python_probe.is_ready()
+    if !python_host_ready {
+        std.sys.Stdio.eprintln("zerodeckd python host unavailable at ${cfg.python_host_dir}: ${python_probe.describe()}")
+        std.sys.Stdio.eprintln("check-config failed: python host unusable at ${cfg.python_host_dir}: ${python_probe.describe()}")
+        std.sys.Stdio.eprintln("  next: set ZERODECK_PYTHON_HOST to <checkout>/hosts/python (or pass --python-host <DIR>), and verify python3 >= 3.10 with --python-bin <PATH> or PATH")
+        return 1i32
+    }
+    let discovered = discover_plugins(cfg.plugins_dir.clone())
+    let frontend_ready = check_frontend_readiness(cfg.frontend_dir.clone())
+    std.sys.Stdio.eprintln(startup_log_line(
+        cfg.version.clone(),
+        cfg.plugins_dir.clone(),
+        discovered.len(),
+        python_host_ready,
+        cfg.frontend_dir,
+        frontend_ready,
+        cfg.python_host_dir.clone(),
+        cfg.update_root.clone(),
+    ))
+    0i32
+}
+
+priv fn build_daemon_coordinator(cfg: DaemonConfig, move discovered: Vec<DiscoveredPlugin>) -> CallCoordinator needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+} {
+    let coord = CallCoordinator.new()
+    coord.version = cfg.version.clone()
+    coord.build_id = cfg.build_id.clone()
+    coord.safe_mode = cfg.safe_mode
+    // Updated truthfully once the background Python-host probe completes.
+    coord.python_host_ready = false
+    coord.invocation_id = cfg.invocation_id.clone()
+    coord.settings_json = load_settings_json(cfg.settings_dir.clone())
+    init_update_status(mut coord, cfg.update_status_path, std.sys.Clock.now())
+    coord.filepicker_home = cfg.user_home.clone()
+    coord.filepicker_roots = filepicker_roots_for(cfg)
+    coord.plugins = discovered
+    coord.plugin_manager_ready = true
+    coord.plugins_dir = cfg.plugins_dir.clone()
+    coord.settings_dir = cfg.settings_dir.clone()
+    coord.data_dir = cfg.runtime_dir.clone()
+    coord.log_dir = cfg.log_dir.clone()
+    coord.python_bin = cfg.python_bin.clone()
+    coord.python_host_dir = cfg.python_host_dir.clone()
+    coord.user_home = cfg.user_home.clone()
+    coord.update_root = cfg.update_root.clone()
+    coord.controller_path = cfg.controller_path.clone()
+    match std.sys.Env.var("ZERODECK_SYSTEMCTL") {
+        .Some(v) => if v.len() > 0u64 {
+            coord.systemctl_path = v
+        }
+        .None => {}
+    }
+    apply_loader_settings(mut coord)
+    init_admin(mut coord)
+    coord
+}
+
+priv fn resolve_effective_config(cfg: DaemonConfig, is_root: bool) -> DaemonConfig needs { std.sys.Fs, std.sys.Stdio, storage.SafeFs } {
+    let eff_cfg = cfg.clone()
+    if is_root && (eff_cfg.host_uid is .None || eff_cfg.host_gid is .None) {
+        match storage.resolve_host_user(eff_cfg.user_home, eff_cfg.host_user) {
+            .Ok(identity) => {
+                eff_cfg.host_uid = .Some(identity.uid)
+                eff_cfg.host_gid = .Some(identity.gid)
+                eff_cfg.host_groups = identity.supplemental_gids
+                std.sys.Stdio.eprintln("zerodeckd non-root worker identity resolved user=${identity.username} uid=${identity.uid} gid=${identity.gid}")
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("zerodeckd cannot resolve non-root host user (non-root plugins will be refused): ${err}")
+            }
+        }
+    }
+    eff_cfg
+}

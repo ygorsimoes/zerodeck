@@ -1,0 +1,428 @@
+/// Non-blocking Python probe polling, reactor tick processing, wait planning, and readiness emission.
+namespace daemon
+
+priv struct LoopOutcome {
+    exit_reason: ExitReason,
+    notified_stopping: bool,
+    shutdown_deadline_ns: u64,
+    ready_raw: i32,
+}
+
+priv fn poll_python_probe_step(
+    mut initial_probe_outcome: Option<PythonProbeOutcome>,
+    mut pending_probe: Vec<PendingPythonProbe>,
+    now_ns: u64,
+) -> Option<PythonProbeOutcome> needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, processes.SpawnHost } {
+    match std.mem.replace<Option<PythonProbeOutcome>>(mut initial_probe_outcome, .None) {
+        .Some(o) => .Some(o),
+        .None => {
+            let taken_probe = std.mem.replace<Vec<PendingPythonProbe>>(
+                mut pending_probe,
+                Vec.new_linear<PendingPythonProbe>(),
+            )
+            let found: Option<PythonProbeOutcome> = .None
+            for p in move taken_probe {
+                match poll_python_host_probe(move p, now_ns) {
+                    .Pending { probe } => pending_probe.push_linear(move probe),
+                    .Done { outcome } => found = .Some(outcome),
+                }
+            }
+            found
+        }
+    }
+}
+
+priv fn handle_python_probe_settled(
+    outcome: PythonProbeOutcome,
+    cfg: DaemonConfig,
+    eff_cfg: DaemonConfig,
+    mut rt_state: DaemonRuntimeState,
+    mut phases: gateway_http.StartupPhases,
+    boot_start_ns: u64,
+    now_ns: u64,
+    frontend_ready: bool,
+    mut last_readiness: gateway_http.LiveReadiness,
+    server: gateway_http.GatewayServer,
+) -> (bool, u64) needs {
+    processes.SpawnHost,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Clock,
+    storage.SafeFs,
+} {
+    let python_host_ready = outcome.ready
+    rt_state.coord.python_host_ready = python_host_ready
+    phases.python_probe_done = true
+    phases.python_probe_ms = outcome.elapsed_ms
+    if !python_host_ready {
+        std.sys.Stdio.eprintln("zerodeckd python host unavailable at ${cfg.python_host_dir}: ${outcome.description}")
+    }
+    let boot_deadline: u64 = if !eff_cfg.safe_mode {
+        let spawn_start = std.sys.Clock.now()
+        spawn_initial_workers(mut rt_state.coord, mut rt_state.workers, eff_cfg, spawn_start, false)
+        phases.workers_spawn_ms = elapsed_ms_since(boot_start_ns, std.sys.Clock.now())
+        if spawn_start > u64.MAX - 12_000_000_000u64 {
+            u64.MAX
+        } else {
+            spawn_start + 12_000_000_000u64
+        }
+    } else {
+        now_ns
+    }
+    let cur = build_live_readiness(rt_state.coord, rt_state.workers, frontend_ready, phases)
+    if cur != last_readiness {
+        last_readiness = cur
+        server.update_readiness(last_readiness.clone())
+    }
+    (python_host_ready, boot_deadline)
+}
+
+priv fn emit_startup_ready_if_settled(
+    cfg: DaemonConfig,
+    eff_cfg: DaemonConfig,
+    rt_state: DaemonRuntimeState,
+    mut phases: gateway_http.StartupPhases,
+    discovered_count: u64,
+    python_host_ready: bool,
+    frontend_ready: bool,
+    boot_start_ns: u64,
+    boot_deadline: u64,
+    now_ns: u64,
+    mut ready_raw: i32,
+) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, notify.NotifyHost } {
+    let settled = eff_cfg.safe_mode || !has_starting_workers(rt_state.workers) || now_ns >= boot_deadline
+    if !settled {
+        return false
+    }
+    phases.workers_ready_ms = elapsed_ms_since(boot_start_ns, now_ns)
+    for i in 0u64..rt_state.workers.len_linear() {
+        match rt_state.workers.items[i].state {
+            plugins.PluginState.Running => {
+                std.sys.Stdio.eprintln("zerodeckd worker ready plugin=${rt_state.workers.items[i].info.name} pid=${rt_state.workers.items[i].pid}")
+            }
+            _ => {}
+        }
+    }
+    std.sys.Stdio.eprintln(startup_log_line(
+        cfg.version,
+        cfg.plugins_dir,
+        discovered_count,
+        python_host_ready,
+        cfg.frontend_dir,
+        frontend_ready,
+        cfg.python_host_dir,
+        cfg.update_root,
+    ))
+    let _ = notify.ready()
+    if ready_raw >= 0i32 {
+        let fd = std.os.from_raw(ready_raw)
+        ready_raw = -1i32
+        let ready_msg: [u8] = "READY\n"
+        let _ = try {
+            std.sys.Fs.write_all(fd, ready_msg)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+    true
+}
+
+priv fn compute_daemon_wait_plan(
+    rt_state: DaemonRuntimeState,
+    plugin_jobs: Vec<PluginInstallJob>,
+    ws_loop: gateway_http.WsLoop,
+    server: gateway_http.GatewayServer,
+    async_settings: AsyncSettingsState,
+    eff_cfg: DaemonConfig,
+    python_probe_done: bool,
+    notified_stopping: bool,
+    now_ns: u64,
+) -> ReactorWaitPlan {
+    let has_active_cef_io = rt_state.coord.cef_pending_discover is .Some(_)
+        || rt_state.coord.cef_pending_inject is .Some(_)
+    let wait_inputs = ReactorWaitInputs {
+        now_ns,
+        ws_active_count: ws_loop.active_count(),
+        ws_deadline_ns: ws_loop.next_deadline_ns(),
+        pending_count: rt_state.coord.pending.len(),
+        pending_deadline_ns: pending_calls_next_deadline_ns(rt_state.coord.pending),
+        settings_deadline_ns: settings_retry_next_deadline_ns(
+            rt_state.coord.settings_dirty,
+            async_settings.retry,
+            async_settings.in_flight,
+            now_ns,
+        ),
+        watch_deadline_ns: watch_next_deadline_ns(rt_state.watch, rt_state.coord, eff_cfg.safe_mode, now_ns),
+        update_status_deadline_ns: update_status_next_deadline_ns(rt_state.coord),
+        reconcile_deadline_ns: reconcile_next_deadline_ns(rt_state.coord, rt_state.workers, now_ns),
+        has_in_flight_worker_calls: has_in_flight_worker_calls(rt_state.workers),
+        has_active_install_jobs: plugin_jobs.len_linear() > 0u64,
+        has_active_admin_jobs: rt_state.coord.admin_jobs.len() > 0u64,
+        startup_probe_pending: !python_probe_done,
+        cef_enabled: rt_state.coord.cef_available && rt_state.coord.cef_machine is .Some(_),
+        has_active_cef_io,
+        has_active_fetch: server.has_active_fetch(),
+        has_pending_http_rpcs: server.has_pending_rpcs(),
+        draining: notified_stopping,
+    }
+    compute_reactor_wait_plan(wait_inputs)
+}
+
+priv fn run_reactor_loop(
+    cfg: DaemonConfig,
+    eff_cfg: DaemonConfig,
+    runtime: DaemonRuntime,
+    plugin_cache: PluginDirCache,
+    mut server: gateway_http.GatewayServer,
+    mut ws_loop: gateway_http.WsLoop,
+    queue: gateway_http.WsDetachQueue,
+    mut phases: gateway_http.StartupPhases,
+    mut last_readiness: gateway_http.LiveReadiness,
+    frontend_ready: bool,
+    discovered_count: u64,
+    boot_start_ns: u64,
+    mut initial_probe_outcome: Option<PythonProbeOutcome>,
+    move pending_probe: Vec<PendingPythonProbe>,
+    mut ready_raw: i32,
+) -> LoopOutcome needs {
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Unix,
+    std.tasks.Tasks,
+    processes.SpawnHost,
+    notify.NotifyHost,
+    storage.SafeFs,
+    gateway_fetch.HostResolver,
+    tls_native.TlsClient,
+    tls.Tls,
+} {
+    let notified_ready = false
+    let notified_stopping = false
+    let ws_closing = false
+    let shutdown_deadline_ns: u64 = 0u64
+    let python_probe_done = false
+    let python_host_ready = false
+    let boot_deadline: u64 = 0u64
+
+    let sw_cmd_ch = std.sync.Channel.unbounded<SettingsWriteCmd>()
+    let sw_cmd_sink = std.sync.Channel.sink<SettingsWriteCmd>(sw_cmd_ch)
+    let sw_res_ch = std.sync.Channel.unbounded<SettingsWriteResult>()
+    let sw_res_sink = std.sync.Channel.sink<SettingsWriteResult>(sw_res_ch)
+    let async_settings = AsyncSettingsState.new()
+
+    let exit_reason = ExitReason.Requested
+    provide { FsGatewayAssetsCached(plugin_cache, cfg.frontend_dir, cfg.runtime_dir), DaemonGatewayBackend(runtime) } {
+        scope {
+            let sw_task = fork {
+                run_settings_writer_loop(sw_cmd_ch, sw_res_sink)
+            }
+
+            let next_http_wait_ms: u64 = if initial_probe_outcome is .Some(_) { 0u64 } else { 2u64 }
+            let next_ws_wait_ns: u64 = 0u64
+            loop {
+                let keep_http = match (try server.step_with_cap(next_http_wait_ms)) {
+                    .Ok(k) => k,
+                    .Err(err) => {
+                        exit_reason = .HttpReactorFatal { detail: storage.io_error_detail(err) }
+                        break
+                    }
+                }
+                let (taken_state, plugin_jobs) = runtime.take_pair()
+                let .Some(rt_state) = taken_state else {
+                    dispose_plugin_install_jobs(move plugin_jobs)
+                    break
+                }
+                let now_ns = std.sys.Clock.now()
+
+                // Poll the non-blocking Python-host import probe without blocking the loop.
+                if !python_probe_done {
+                    let settled_outcome = poll_python_probe_step(mut initial_probe_outcome, mut pending_probe, now_ns)
+                    if settled_outcome is .Some(outcome) {
+                        python_probe_done = true
+                        let (ready_out, deadline_out) = handle_python_probe_settled(
+                            outcome,
+                            cfg,
+                            eff_cfg,
+                            mut rt_state,
+                            mut phases,
+                            boot_start_ns,
+                            now_ns,
+                            frontend_ready,
+                            mut last_readiness,
+                            server,
+                        )
+                        python_host_ready = ready_out
+                        boot_deadline = deadline_out
+                    }
+                }
+
+                step_cef(mut rt_state.coord, now_ns)
+
+                if server.is_draining() && !notified_stopping {
+                    notified_stopping = true
+                    rt_state.coord.shutting_down = true
+                    let budget_ns: u64 = SHUTDOWN_BUDGET_MS * 1_000_000u64
+                    shutdown_deadline_ns = if now_ns > u64.MAX - budget_ns { u64.MAX } else { now_ns + budget_ns }
+                    let _ = try notify.notify("STOPPING=1")
+                    std.sys.Stdio.eprintln("zerodeckd shutting down (draining up to 12s)")
+                }
+
+                // Adopt any newly upgraded WebSocket sockets from the HTTP reactor (respecting the
+                // global retained-byte budget across active sessions and queued detached buffers).
+                let retained_ws_bytes = ws_loop.total_retained_bytes() + queue.queued_bytes()
+                if retained_ws_bytes < DEFAULT_GLOBAL_WS_RETAINED_BYTES {
+                    let _ = queue.drain_into(mut ws_loop, now_ns)
+                }
+
+                // Drive WebSocket I/O using the deadline-driven wait cap. `step` samples the
+                // clock after the blocking poll and we refresh `now_ns` for the whole tick so
+                // deadlines and the next wait plan use post-wait time.
+                match (try ws_loop.step(.Some(next_ws_wait_ns))) {
+                    .Ok(report) => {
+                        now_ns = std.sys.Clock.now()
+                        for closed in report.closed {
+                            rt_state.coord.on_disconnect(closed.token.raw)
+                        }
+                        for ev in report.events {
+                            if ev.event is .Message { text } {
+                                if async_settings.in_flight && ws_message_may_mutate_settings_tx(text) {
+                                    wait_settings_in_flight(mut rt_state.coord, mut async_settings, sw_res_ch, now_ns)
+                                }
+                                process_ws_message_with_jobs(mut ws_loop, mut rt_state.workers, mut rt_state.coord, mut plugin_jobs, now_ns, ev.token, text)
+                            }
+                        }
+                    }
+                    .Err(err) => {
+                        runtime.put_pair(rt_state, move plugin_jobs)
+                        exit_reason = .WsLoopFatal { detail: storage.io_error_detail(err) }
+                        break
+                    }
+                }
+
+                // Poll Python workers, reconcile plugins, flush async settings, refresh update
+                // status (TTL-gated) and advance the debug hot-reload watcher.
+                poll_workers_with_jobs(mut rt_state.workers, mut rt_state.coord, mut plugin_jobs, mut ws_loop, now_ns)
+                reconcile_plugin_workers_at(mut rt_state.coord, mut rt_state.workers, eff_cfg, now_ns)
+                flush_deferred_ws_outputs(mut rt_state.coord, mut ws_loop)
+                dispatch_promoted(mut rt_state.workers, mut rt_state.coord, mut ws_loop, now_ns)
+                step_async_settings_persist(mut rt_state.coord, cfg.settings_dir, mut async_settings, sw_cmd_sink, sw_res_ch, now_ns)
+                flush_deferred_ws_outputs(mut rt_state.coord, mut ws_loop)
+                refresh_update_status_at(mut rt_state.coord, now_ns, false)
+                let watch_events = watch_tick_locked(mut rt_state, eff_cfg, now_ns)
+                if watch_events.len() > 0u64 {
+                    flush_deferred_ws_outputs(mut rt_state.coord, mut ws_loop)
+                    dispatch_promoted(mut rt_state.workers, mut rt_state.coord, mut ws_loop, now_ns)
+                    for wev in watch_events {
+                        let args_json = "[{\"plugin\":${std.json.encode(wev.plugin)},\"directory\":${std.json.encode(wev.directory)}}]"
+                        let event_text = encode_ws_event(wev.event, args_json)
+                        let _ = ws_loop.broadcast_plugin_event(event_text, MAX_WS_PLUGIN_EVENT_BACKLOG_BYTES)
+                    }
+                }
+
+                // Emit READY once the Python probe and initial worker startup probes have settled.
+                if !notified_ready && python_probe_done {
+                    notified_ready = emit_startup_ready_if_settled(
+                        cfg,
+                        eff_cfg,
+                        rt_state,
+                        mut phases,
+                        discovered_count,
+                        python_host_ready,
+                        frontend_ready,
+                        boot_start_ns,
+                        boot_deadline,
+                        now_ns,
+                        mut ready_raw,
+                    )
+                }
+                // Refresh live readiness on every turn so starting workers update `/readyz`
+                // before the overall startup settles.
+                let cur = build_live_readiness(rt_state.coord, rt_state.workers, frontend_ready, phases)
+                if cur != last_readiness {
+                    last_readiness = cur
+                    server.update_readiness(last_readiness.clone())
+                }
+
+                // Compute exact deadline-driven waits for the next turn.
+                let plan = compute_daemon_wait_plan(
+                    rt_state,
+                    plugin_jobs,
+                    ws_loop,
+                    server,
+                    async_settings,
+                    eff_cfg,
+                    python_probe_done,
+                    notified_stopping,
+                    now_ns,
+                )
+                next_http_wait_ms = plan.http_wait_ms
+                next_ws_wait_ns = plan.ws_wait_ns
+
+                // Drain until HTTP is done, no WS/IPC replies remain pending, and Close frames
+                // have flushed; the 12 s budget bounds the whole shutdown.
+                let stop_loop = if notified_stopping {
+                    if now_ns >= shutdown_deadline_ns {
+                        true
+                    } else {
+                        let done_now = server.is_drained() && rt_state.coord.pending.len() == 0u64
+                        if done_now {
+                            if !ws_closing {
+                                let _ = ws_loop.begin_shutdown(now_ns, 1001u16, "server shutting down")
+                                ws_closing = true
+                            }
+                            ws_loop.active_count() == 0u64
+                        } else {
+                            false
+                        }
+                    }
+                } else {
+                    !keep_http
+                }
+                runtime.put_pair(rt_state, move plugin_jobs)
+                if stop_loop {
+                    break
+                }
+            }
+
+            // Flush any pending settings snapshot durably before the writer exits.
+            let (flush_state, flush_jobs) = runtime.take_pair()
+            if move flush_state is .Some(st) {
+                flush_and_stop_settings_writer(
+                    mut st.coord,
+                    cfg.settings_dir,
+                    mut async_settings,
+                    sw_cmd_sink,
+                    sw_res_ch,
+                    std.sys.Clock.now(),
+                )
+                flush_deferred_ws_outputs(mut st.coord, mut ws_loop)
+                runtime.put_pair(move st, move flush_jobs)
+            } else {
+                dispose_plugin_install_jobs(move flush_jobs)
+                let _ = std.sync.Sink.send<SettingsWriteCmd>(sw_cmd_sink, SettingsWriteCmd.Shutdown)
+                std.sync.Sink.close<SettingsWriteCmd>(sw_cmd_sink)
+            }
+            std.tasks.Task.join_ok<()>(move sw_task)
+        }
+    }
+    for p in move pending_probe {
+        abort_python_host_probe(move p)
+    }
+    std.sync.Sink.release<SettingsWriteCmd>(move sw_cmd_sink)
+    std.sync.Sink.release<SettingsWriteResult>(move sw_res_sink)
+    std.sync.Channel.release<SettingsWriteResult>(move sw_res_ch)
+    std.sync.Channel.release<SettingsWriteCmd>(move sw_cmd_ch)
+    LoopOutcome { exit_reason, notified_stopping, shutdown_deadline_ns, ready_raw }
+}

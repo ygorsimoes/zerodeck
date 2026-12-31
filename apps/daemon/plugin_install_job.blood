@@ -32,6 +32,8 @@ pub const INSTALL_JOB_CONFIRM: u8 = 10u8;
 
 priv const INSTALL_COPY_CHUNK_BYTES: u64 = 262_144u64;
 priv const INSTALL_DOWNLOAD_BUDGET_BYTES: u64 = 262_144u64;
+priv const INSTALL_EXTRACT_CHUNK_BYTES: u64 = 65_536u64;
+priv const INSTALL_EXTRACT_BUDGET_BYTES: u64 = 262_144u64;
 
 /// One in-flight transactional plugin install driven by `step_plugin_install_jobs` on the reactor
 /// loop. All network/disk stages advance in bounded non-blocking turns.
@@ -62,6 +64,12 @@ pub linear struct PluginInstallJob {
     pub extract_kind: u8 = 0u8,
     pub extract_index: u64 = 0u64,
     pub extract_total: u64 = 0u64,
+    pub extract_active: bool = false,
+    pub extract_mode: u32 = 0u32,
+    pub extract_entry_bytes: u64 = 0u64,
+    pub extract_fd: Option<std.os.Fd> = .None,
+    pub extract_src_fd: Option<std.os.Fd> = .None,
+    pub extract_zip_stream: Option<PluginInstallZipStream> = .None,
     pub staged_plugin: Option<DiscoveredPlugin> = .None,
     pub staged_dir: str = "",
     pub wrapper_dir: Option<str> = .None,
@@ -215,6 +223,57 @@ priv fn clear_job_tar_reader(mut job: PluginInstallJob) needs { std.sys.Fs } {
     }
 }
 
+priv fn put_job_extract_fd(mut job: PluginInstallJob, move fd: std.os.Fd) needs { std.sys.Fs } {
+    let old = std.mem.replace<Option<std.os.Fd>>(mut job.extract_fd, .Some(move fd))
+    match old {
+        .Some(prev) => std.sys.Fs.close_quiet(move prev),
+        .None => {}
+    }
+}
+
+priv fn clear_job_extract_fd(mut job: PluginInstallJob) needs { std.sys.Fs } {
+    let old = std.mem.replace<Option<std.os.Fd>>(mut job.extract_fd, .None)
+    match old {
+        .Some(prev) => std.sys.Fs.close_quiet(move prev),
+        .None => {}
+    }
+}
+
+priv fn put_job_extract_src_fd(mut job: PluginInstallJob, move fd: std.os.Fd) needs { std.sys.Fs } {
+    let old = std.mem.replace<Option<std.os.Fd>>(mut job.extract_src_fd, .Some(move fd))
+    match old {
+        .Some(prev) => std.sys.Fs.close_quiet(move prev),
+        .None => {}
+    }
+}
+
+priv fn clear_job_extract_src_fd(mut job: PluginInstallJob) needs { std.sys.Fs } {
+    let old = std.mem.replace<Option<std.os.Fd>>(mut job.extract_src_fd, .None)
+    match old {
+        .Some(prev) => std.sys.Fs.close_quiet(move prev),
+        .None => {}
+    }
+}
+
+priv fn put_job_extract_zip_stream(mut job: PluginInstallJob, move s: PluginInstallZipStream) {
+    let old = std.mem.replace<Option<PluginInstallZipStream>>(
+        mut job.extract_zip_stream,
+        .Some(move s),
+    )
+    match old {
+        .Some(_) => {}
+        .None => {}
+    }
+}
+
+priv fn clear_job_extract_zip_stream(mut job: PluginInstallJob) {
+    let old = std.mem.replace<Option<PluginInstallZipStream>>(mut job.extract_zip_stream, .None)
+    match old {
+        .Some(_) => {}
+        .None => {}
+    }
+}
+
 priv fn put_job_candidate_worker(mut job: PluginInstallJob, move w: PluginWorker) needs {
     processes.SpawnHost,
     std.sys.Net,
@@ -250,6 +309,8 @@ priv fn close_install_job_resources(move job: PluginInstallJob) -> str needs {
         upstream,
         zip_reader,
         tar_reader,
+        extract_fd,
+        extract_src_fd,
         candidate_worker,
         ..
     } = move job
@@ -275,6 +336,14 @@ priv fn close_install_job_resources(move job: PluginInstallJob) -> str needs {
     }
     match move tar_reader {
         .Some(r) => archives.TarReader.close(move r),
+        .None => {}
+    }
+    match move extract_fd {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => {}
+    }
+    match move extract_src_fd {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
         .None => {}
     }
     match move candidate_worker {

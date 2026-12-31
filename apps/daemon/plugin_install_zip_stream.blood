@@ -1,0 +1,261 @@
+/// Resumable per-entry ZIP extraction stream owned by `PluginInstallJob`.
+///
+/// `archives.ZipEntryStream` borrows the reader descriptor and cannot outlive a reactor turn, so
+/// the install job keeps this equivalent decoder state (including the pending deflate decoder)
+/// between turns and reads the private archive copy through its own descriptor.
+namespace daemon
+
+priv const ZIP_STREAM_READ_CHUNK: u64 = 65_536u64
+priv const ZIP_STREAM_GZIP_HEADER: [u8; 10] = [
+    0x1fu8, 0x8bu8, 0x08u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x03u8,
+]
+
+/// Failure of one resumable ZIP stream step; callers map it to the archive error class.
+pub enum ZipStreamFailure {
+    Corrupt,
+}
+
+/// Incremental CRC/size-checked extraction state for one ZIP entry.
+pub struct PluginInstallZipStream {
+    priv deflated: bool,
+    priv expected_crc: u32,
+    priv expected_size: u64,
+    priv compressed_pos: u64,
+    priv compressed_left: u64,
+    priv total_out: u64,
+    priv crc: u32,
+    priv decoder: std.compress.gzip.Decoder,
+    priv header_sent: bool,
+    priv trailer_sent: bool,
+    priv done: bool,
+}
+
+/// Creates the resumable stream state for `entry` from validated central-directory metadata.
+pub fn PluginInstallZipStream.new(entry: archives.ZipEntry) -> PluginInstallZipStream {
+    let deflated = entry.method is .Deflated
+    PluginInstallZipStream {
+        deflated,
+        expected_crc: entry.crc32,
+        expected_size: entry.uncompressed_size,
+        compressed_pos: entry.data_offset,
+        compressed_left: entry.compressed_size,
+        total_out: 0u64,
+        crc: 0u32,
+        decoder: std.compress.gzip.Decoder.with_options(
+            std.compress.gzip.Options { max_out: std.u64.MAX },
+        ),
+        header_sent: false,
+        trailer_sent: false,
+        done: false,
+    }
+}
+
+priv fn observe(mut s: PluginInstallZipStream, out: Vec<u8>, start: u64)
+    -> u64 fails { ZipStreamFailure } {
+    let end: u64 = out.len()
+    let produced: u64 = end - start
+    if produced > 0u64 {
+        let chunk: [u8] = out[start..end]
+        s.crc = std.hash.crc32_from(s.crc, chunk)
+        s.total_out += produced
+        if s.total_out > s.expected_size {
+            fail .Corrupt
+        }
+    }
+    produced
+}
+
+priv fn verify_end(mut s: PluginInstallZipStream) -> () fails { ZipStreamFailure } {
+    if s.total_out != s.expected_size || s.crc != s.expected_crc {
+        fail .Corrupt
+    }
+    s.done = true
+}
+
+priv fn next_stored(
+    mut s: PluginInstallZipStream,
+    fd: std.os.Fd,
+    mut out: Vec<u8>,
+    budget: u64,
+) -> Option<u64> needs { std.sys.Fs } fails { ZipStreamFailure } {
+    let remaining: u64 = s.expected_size - s.total_out
+    if remaining == 0u64 {
+        verify_end(mut s)?
+        return .None
+    }
+    let want: u64 = if remaining < budget { remaining } else { budget }
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(want)
+    let read_res: Result<u64, ZipStreamFailure> = try {
+        .Ok(std.sys.Fs.read_at(fd, s.compressed_pos, want, mut chunk)?)
+    } catch {
+        _ => .Err(.Corrupt),
+    }
+    let n: u64 = match read_res {
+        .Ok(n) => n,
+        .Err(_) => fail .Corrupt,
+    }
+    if n == 0u64 || n > want {
+        fail .Corrupt
+    }
+    let start: u64 = out.len()
+    out.push_bytes(chunk.view_of())
+    s.compressed_pos += n
+    if s.compressed_left < n {
+        fail .Corrupt
+    }
+    s.compressed_left -= n
+    let produced: u64 = observe(mut s, out, start)?
+    if s.total_out == s.expected_size {
+        verify_end(mut s)?
+    }
+    .Some(produced)
+}
+
+priv fn next_deflated(
+    mut s: PluginInstallZipStream,
+    fd: std.os.Fd,
+    mut out: Vec<u8>,
+    budget: u64,
+) -> Option<u64> needs { std.sys.Fs } fails { ZipStreamFailure } {
+    loop {
+        // Drain decoded bytes already staged in the decoder before feeding more input.
+        let start: u64 = out.len()
+        let drain_res: Result<(u64, u64), ZipStreamFailure> = try {
+            .Ok(s.decoder.push_bounded(b"", budget, mut out)?)
+        } catch {
+            _ => .Err(.Corrupt),
+        }
+        match drain_res {
+            .Err(_) => fail .Corrupt,
+            .Ok(_) => {}
+        }
+        let produced: u64 = observe(mut s, out, start)?
+        if produced > 0u64 {
+            return .Some(produced)
+        }
+
+        if !s.header_sent {
+            s.header_sent = true
+            let feed_start: u64 = out.len()
+            let header: [u8] = ZIP_STREAM_GZIP_HEADER
+            let res: Result<(u64, u64), ZipStreamFailure> = try {
+                .Ok(s.decoder.push_bounded(header, budget, mut out)?)
+            } catch {
+                _ => .Err(.Corrupt),
+            }
+            match res {
+                .Err(_) => fail .Corrupt,
+                .Ok(_) => {}
+            }
+            let made: u64 = observe(mut s, out, feed_start)?
+            if made > 0u64 {
+                return .Some(made)
+            }
+            continue
+        }
+
+        if s.compressed_left > 0u64 {
+            let want: u64 = if s.compressed_left < ZIP_STREAM_READ_CHUNK {
+                s.compressed_left
+            } else {
+                ZIP_STREAM_READ_CHUNK
+            }
+            let input: std.bytes.Bytes = std.bytes.Bytes.with_capacity(want)
+            let read_res: Result<u64, ZipStreamFailure> = try {
+                .Ok(std.sys.Fs.read_at(fd, s.compressed_pos, want, mut input)?)
+            } catch {
+                _ => .Err(.Corrupt),
+            }
+            let got: u64 = match read_res {
+                .Ok(n) => n,
+                .Err(_) => fail .Corrupt,
+            }
+            if got == 0u64 || got > want {
+                fail .Corrupt
+            }
+            s.compressed_pos += got
+            s.compressed_left -= got
+            let feed_start: u64 = out.len()
+            let res: Result<(u64, u64), ZipStreamFailure> = try {
+                .Ok(s.decoder.push_bounded(input.view_of(), budget, mut out)?)
+            } catch {
+                _ => .Err(.Corrupt),
+            }
+            match res {
+                .Err(_) => fail .Corrupt,
+                .Ok(_) => {}
+            }
+            let made: u64 = observe(mut s, out, feed_start)?
+            if made > 0u64 {
+                return .Some(made)
+            }
+            continue
+        }
+
+        if !s.trailer_sent {
+            s.trailer_sent = true
+            let trailer: [u8; 8] = [0u8; 8]
+            std.bytes.store_u32_le_slice(mut trailer, 0u64, s.expected_crc)
+            std.bytes.store_u32_le_slice(
+                mut trailer,
+                4u64,
+                (s.expected_size & 0xffff_ffffu64).to_u32(),
+            )
+            let feed_start: u64 = out.len()
+            let res: Result<(u64, u64), ZipStreamFailure> = try {
+                .Ok(s.decoder.push_bounded(trailer, budget, mut out)?)
+            } catch {
+                _ => .Err(.Corrupt),
+            }
+            match res {
+                .Err(_) => fail .Corrupt,
+                .Ok(_) => {}
+            }
+            let made: u64 = observe(mut s, out, feed_start)?
+            if made > 0u64 {
+                return .Some(made)
+            }
+            continue
+        }
+
+        let finish_start: u64 = out.len()
+        let finish_res: Result<u64, ZipStreamFailure> = try {
+            .Ok(s.decoder.finish_bounded(budget, mut out)?)
+        } catch {
+            _ => .Err(.Corrupt),
+        }
+        match finish_res {
+            .Err(_) => fail .Corrupt,
+            .Ok(_) => {}
+        }
+        let made: u64 = observe(mut s, out, finish_start)?
+        if made > 0u64 {
+            return .Some(made)
+        }
+        if s.decoder.is_finished() {
+            verify_end(mut s)?
+            return .None
+        }
+        fail .Corrupt
+    }
+    .None
+}
+
+/// Appends up to `max_step` decoded bytes to `out`, returning the number produced or `None` once
+/// the entry finished and its CRC-32 and declared size were verified.
+pub fn PluginInstallZipStream.next(
+    mut s: PluginInstallZipStream,
+    fd: std.os.Fd,
+    mut out: Vec<u8>,
+    max_step: u64,
+) -> Option<u64> needs { std.sys.Fs } fails { ZipStreamFailure } {
+    if s.done {
+        return .None
+    }
+    let budget: u64 = if max_step == 0u64 { ZIP_STREAM_READ_CHUNK } else { max_step }
+    if s.deflated {
+        next_deflated(mut s, fd, mut out, budget)?
+    } else {
+        next_stored(mut s, fd, mut out, budget)?
+    }
+}

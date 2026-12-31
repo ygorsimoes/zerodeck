@@ -84,6 +84,38 @@ priv fn g_extra_test_deps(rel: str) -> Vec<str> {
     }
 }
 
+priv fn g_rel_matches_pattern(pattern: str, rel: str) -> bool {
+    if pattern.ends_with("*") {
+        let prefix: str = pattern[0u64..pattern.len - 1u64].clone()
+        rel.starts_with(prefix)
+    } else {
+        rel == pattern
+    }
+}
+
+priv fn g_rel_matches_patterns(patterns: [str], rel: str) -> bool {
+    for pattern in patterns {
+        if g_rel_matches_pattern(pattern.clone(), rel.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn g_path_exception_matches(
+    exceptions: [GraphDepException],
+    rel: str,
+    dep: str,
+) -> bool {
+    for exception in exceptions {
+        if g_rel_matches_pattern(exception.rel.clone(), rel.clone())
+            && exception.dep == dep {
+            return true
+        }
+    }
+    false
+}
+
 priv fn g_check_dep(
     display: str,
     rel: str,
@@ -96,6 +128,8 @@ priv fn g_check_dep(
     known_caps: [str],
     crypto_packages: [str],
     tls_capability_packages: [str],
+    http_allowed_packages: [str],
+    allow_ffi_exceptions: [GraphDepException],
     mut errors: Vec<str>,
 ) {
     if dep.name.len == 0u64 {
@@ -126,7 +160,8 @@ priv fn g_check_dep(
         errors.push("${display} depends on unknown package '${dep.name}'")
         return
     }
-    if dep.name == "http" && !(rel.starts_with("packages/runtime/gateway") || rel == "bench") {
+    if dep.name == "http"
+        && !g_rel_matches_patterns(http_allowed_packages, rel.clone()) {
         errors.push("${display} depends on http: pkg/http is only allowed in packages/runtime/gateway* and non-shipped bench")
     }
     if dep.name == "http" && dep.allow_ffi {
@@ -180,15 +215,15 @@ priv fn g_check_dep(
         return
     }
     if dep.allow_ffi {
-        let gateway_tls_exception: bool = rel == "packages/runtime/gateway_fetch"
-            && (dep.name == "tls_native" || dep.name == "dns_native")
-        let host_fs_storage_exception: bool = rel == "packages/lifecycle/host_fs"
-            && dep.name == "storage"
+        let path_exception: bool = g_path_exception_matches(
+            allow_ffi_exceptions,
+            rel.clone(),
+            dep.name.clone(),
+        )
         if !(
             rel.starts_with("apps/")
             || rel.starts_with("packages/platform/")
-            || gateway_tls_exception
-            || host_fs_storage_exception
+            || path_exception
         ) {
             errors.push("${display} uses allow_ffi on '${dep.name}' outside apps/platform")
         }
@@ -316,6 +351,8 @@ priv fn g_check_packages(
                 rules.known_caps.view_of(),
                 rules.crypto_packages.view_of(),
                 rules.tls_capability_packages.view_of(),
+                rules.http_allowed_packages.view_of(),
+                rules.allow_ffi_exceptions.view_of(),
                 mut errors,
             )
         }
@@ -334,9 +371,147 @@ priv fn g_check_packages(
                 rules.known_caps.view_of(),
                 rules.crypto_packages.view_of(),
                 rules.tls_capability_packages.view_of(),
+                rules.http_allowed_packages.view_of(),
+                rules.allow_ffi_exceptions.view_of(),
                 mut errors,
             )
         }
     }
+}
+
+priv fn g_find_package_by_dir(packages: [GraphPackage], dir: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < packages.len() {
+        if packages[i].dir == dir {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn g_dep_list_contains(deps: [GraphDep], name: str) -> bool {
+    for dep in deps {
+        if dep.name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Reports stale entries in the static policy matrix relative to the manifests under `root`:
+/// `allowed_deps` edges unused by any manifest `deps`/`test_deps`, `cap_ceiling` and
+/// `test_cap_ceiling` caps unused by their package, and rows without a matching manifest.
+pub fn check_matrix_hygiene(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    let rules: GraphRuleSet = g_rules()
+    let root_abs: str = try {
+        std.sys.Fs.resolve(root.clone())?
+    } catch {
+        _ => root.clone(),
+    }
+    let manifest_rels: Vec<str> = []
+    match g_collect_files(
+        root_abs.clone(),
+        "apps".clone(),
+        "package.blood".clone(),
+        true,
+        mut manifest_rels,
+    ) {
+        .Err(e) => errors.push(e),
+        .Ok(_) => {}
+    }
+    match g_collect_files(
+        root_abs.clone(),
+        "packages".clone(),
+        "package.blood".clone(),
+        true,
+        mut manifest_rels,
+    ) {
+        .Err(e) => errors.push(e),
+        .Ok(_) => {}
+    }
+    let tools_manifest: str = g_join(root_abs.clone(), "tools/dto-gen/package.blood".clone())
+    match g_is_regular_file(tools_manifest) {
+        .Ok(v) => {
+            if v {
+                manifest_rels.push("tools/dto-gen/package.blood".clone())
+            }
+        }
+        .Err(e) => errors.push(e),
+    }
+    let bench_manifest: str = g_join(root_abs.clone(), "bench/package.blood".clone())
+    match g_is_regular_file(bench_manifest) {
+        .Ok(v) => {
+            if v {
+                manifest_rels.push("bench/package.blood".clone())
+            }
+        }
+        .Err(e) => errors.push(e),
+    }
+    let packages: Vec<GraphPackage> = []
+    for rel in g_sort_paths(manifest_rels) {
+        match g_read_text(g_join(root_abs.clone(), rel.clone())) {
+            .Err(e) => errors.push("${rel}: ${e}"),
+            .Ok(text) => {
+                match gp_parse_manifest(rel.clone(), text, mut errors) {
+                    .None => {}
+                    .Some(pkg) => packages.push(pkg),
+                }
+            }
+        }
+    }
+    for entry in rules.allowed_deps.view_of() {
+        match g_find_package_by_dir(packages.view_of(), entry.key.clone()) {
+            .None => {
+                errors.push("allowed_deps row '${entry.key}' has no matching package.blood")
+            }
+            .Some(idx) => {
+                for dep_name in entry.names.clone() {
+                    let used: bool = g_dep_list_contains(
+                        packages[idx].deps.view_of(),
+                        dep_name.clone(),
+                    ) || g_dep_list_contains(
+                        packages[idx].test_deps.view_of(),
+                        dep_name.clone(),
+                    )
+                    if !used {
+                        errors.push("${entry.key} allowed_deps entry '${dep_name}' is unused by any package.blood dep/test_dep")
+                    }
+                }
+            }
+        }
+    }
+    for entry in rules.cap_ceiling.view_of() {
+        match g_find_package_by_dir(packages.view_of(), entry.key.clone()) {
+            .None => {
+                errors.push("cap_ceiling row '${entry.key}' has no matching package.blood")
+            }
+            .Some(idx) => {
+                let caps: Vec<str> = packages[idx].caps.clone()
+                for cap in entry.names.clone() {
+                    if !gp_contains(caps.view_of(), cap.clone()) {
+                        errors.push("${entry.key} cap_ceiling entry '${cap}' is unused by its package.blood caps")
+                    }
+                }
+            }
+        }
+    }
+    for entry in rules.test_cap_ceiling.view_of() {
+        match g_find_package_by_dir(packages.view_of(), entry.key.clone()) {
+            .None => {
+                errors.push("test_cap_ceiling row '${entry.key}' has no matching package.blood")
+            }
+            .Some(idx) => {
+                let test_caps: Vec<str> = packages[idx].test_caps.clone()
+                for cap in entry.names.clone() {
+                    if !gp_contains(test_caps.view_of(), cap.clone()) {
+                        errors.push("${entry.key} test_cap_ceiling entry '${cap}' is unused by its package.blood test_caps")
+                    }
+                }
+            }
+        }
+    }
+    errors
 }
 

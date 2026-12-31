@@ -98,6 +98,7 @@ priv fn g_reachable_crypto(
     adjacency: [GraphAdjacency],
     external: [GraphExternal],
     crypto_packages: [str],
+    http_allowed_packages: [str],
 ) -> (bool, bool) {
     let bad: bool = false
     let via_http: bool = false
@@ -132,7 +133,10 @@ priv fn g_reachable_crypto(
                             if dep == "http" {
                                 match g_package_dir_by_name(packages, node_name) {
                                     .Some(dir) => {
-                                        if dir.starts_with("packages/runtime/gateway") || dir == "bench" {
+                                        if g_rel_matches_patterns(
+                                            http_allowed_packages,
+                                            dir,
+                                        ) {
                                             next_exception = true
                                         }
                                     }
@@ -324,6 +328,7 @@ priv fn g_check_root(root: str) -> GraphReport needs { std.sys.Fs } {
             adjacency.view_of(),
             external.view_of(),
             rules.crypto_packages.view_of(),
+            rules.http_allowed_packages.view_of(),
         )
         if bad_crypto {
             errors.push("${packages[pkg_idx].dir} (${adj.name}) reaches unaudited crypto transitively (outside the gateway->http exception)")

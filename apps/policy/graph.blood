@@ -25,6 +25,12 @@ pub struct GraphViaGrant {
     priv caps: Vec<str>,
 }
 
+/// Package/dependency pair granted a narrow exception to the default FFI policy.
+pub struct GraphDepException {
+    priv rel: str,
+    priv dep: str,
+}
+
 /// Complete static policy matrix: allowed dependency edges, cap ceilings, workspace grants,
 /// known caps, crypto packages, permitted C shims and expected apps/workspace members.
 pub struct GraphRuleSet {
@@ -36,6 +42,10 @@ pub struct GraphRuleSet {
     priv crypto_packages: Vec<str>,
     /// Packages permitted to declare the plaintext-safe `tls.Tls` capability dependency.
     priv tls_capability_packages: Vec<str>,
+    /// Package directory patterns (exact paths or `prefix*`) permitted to depend on `http`.
+    priv http_allowed_packages: Vec<str>,
+    /// Package/dependency pairs permitted `allow_ffi: true` outside apps/ and platform/.
+    priv allow_ffi_exceptions: Vec<GraphDepException>,
     priv allowed_c_shims: Vec<str>,
     priv c_shims_display: Vec<str>,
     priv expected_apps: Vec<str>,
@@ -152,13 +162,13 @@ priv fn g_rules() -> GraphRuleSet {
         g_set("apps/controller", gp_str_list([
             "contracts", "dns_native", "tls_native", "terminal", "selection", "trust",
             "trust_crypto", "state", "staging", "gateway_fetch", "network_policy",
-            "activation", "admin", "host", "host_fs", "backup", "journal", "journal_fs",
+            "activation", "admin", "host", "host_fs", "backup", "journal",
             "boot_fs", "storage", "storage_pure", "archives", "hash", "plugins", "replay", "steam",
             "steam_bundle", "processes",
         ])),
         g_set("apps/installer", gp_str_list([
             "contracts", "archives", "dns_native", "host", "host_fs", "journal",
-            "journal_fs", "boot_fs", "storage", "hash", "gateway_fetch",
+            "storage", "hash", "gateway_fetch",
             "network_policy", "selection", "terminal", "tls_native", "trust", "trust_crypto",
         ])),
         g_set("apps/policy", gp_str_list(["binfmt", "contracts"])),
@@ -171,25 +181,23 @@ priv fn g_rules() -> GraphRuleSet {
         g_set("tools/dto-gen", []),
         g_set("bench", gp_str_list(["contracts", "http"])),
         g_set("packages/contracts", []),
-        g_set("packages/lifecycle/activation", gp_str_list([
-            "state", "contracts", "journal", "selection", "trust",
-        ])),
-        g_set("packages/lifecycle/admin", gp_str_list(["contracts"])),
-        g_set("packages/lifecycle/backup", gp_str_list(["contracts", "journal"])),
+        g_set("packages/lifecycle/activation", gp_str_list(["state"])),
+        g_set("packages/lifecycle/admin", []),
+        g_set("packages/lifecycle/backup", []),
         g_set("packages/lifecycle/boot_fs", gp_str_list(["host"])),
         g_set("packages/lifecycle/host", gp_str_list([
-            "contracts", "journal", "backup", "admin",
+            "journal", "backup",
         ])),
         g_set("packages/lifecycle/host_fs", gp_str_list([
-            "host", "journal", "storage", "storage_pure", "boot_fs",
+            "host", "journal", "storage", "storage_pure",
         ])),
         g_set("packages/lifecycle/journal", []),
         g_set("packages/lifecycle/journal_fs", gp_str_list(["journal"])),
         g_set("packages/lifecycle/recover_reader", []),
-        g_set("packages/lifecycle/selection", gp_str_list(["contracts", "trust"])),
+        g_set("packages/lifecycle/selection", gp_str_list(["trust"])),
         g_set("packages/lifecycle/staging", gp_str_list(["contracts"])),
-        g_set("packages/lifecycle/state", gp_str_list(["contracts"])),
-        g_set("packages/lifecycle/trust", gp_str_list(["contracts", "trust_crypto"])),
+        g_set("packages/lifecycle/state", []),
+        g_set("packages/lifecycle/trust", []),
         g_set("packages/lifecycle/trust_crypto", []),
         g_set("packages/platform/archives", gp_str_list(["hash", "storage_pure", "tar"])),
         g_set("packages/platform/dns_native", gp_str_list(["network_policy"])),
@@ -201,31 +209,30 @@ priv fn g_rules() -> GraphRuleSet {
         g_set("packages/platform/storage/pure", []),
         g_set("packages/platform/tls_native", []),
         g_set("packages/runtime/cef_cdp", gp_str_list([
-            "steam", "steam_bundle", "ws_session", "hash", "contracts",
+            "steam", "steam_bundle", "ws_session", "hash",
         ])),
         g_set("packages/runtime/gateway_fetch", gp_str_list([
-            "http", "network_policy", "http_policy", "ws_session", "contracts",
-            "replay", "dns_native", "tls_native",
+            "http", "network_policy", "http_policy", "dns_native", "tls_native",
         ])),
         g_set("packages/runtime/gateway_http", gp_str_list([
             "http", "gateway_fetch", "network_policy", "http_policy", "ws_session",
             "contracts", "replay", "tls",
         ])),
         g_set("packages/runtime/http_policy", []),
-        g_set("packages/runtime/inventory", gp_str_list(["contracts"])),
-        g_set("packages/runtime/plugins", gp_str_list(["contracts"])),
-        g_set("packages/runtime/replay", gp_str_list(["contracts"])),
-        g_set("packages/runtime/steam", gp_str_list(["contracts"])),
+        g_set("packages/runtime/inventory", []),
+        g_set("packages/runtime/plugins", []),
+        g_set("packages/runtime/replay", []),
+        g_set("packages/runtime/steam", []),
         g_set("packages/terminal", []),
-        g_set("packages/runtime/steam_bundle", gp_str_list(["contracts", "steam"])),
-        g_set("packages/runtime/ws_session", gp_str_list(["contracts"])),
+        g_set("packages/runtime/steam_bundle", gp_str_list(["steam"])),
+        g_set("packages/runtime/ws_session", []),
     ]
 
     let cap_ceiling: Vec<GraphSet> = [
         g_set("apps/daemon", gp_str_list([
-            "Clock", "Env", "Fs", "Net", "Process", "Random", "Scheduler", "Stdio", "Tty",
+            "Clock", "Env", "Fs", "Net", "Process", "Random", "Scheduler", "Stdio",
         ])),
-        g_set("apps/cli", gp_str_list(["Stdio", "Env", "Fs", "Process", "Clock", "Tty"])),
+        g_set("apps/cli", gp_str_list(["Stdio", "Env", "Fs", "Process", "Tty"])),
         g_set("apps/controller", gp_str_list([
             "Stdio", "Env", "Fs", "Net", "Process", "Clock", "Random", "Scheduler", "Tty",
         ])),
@@ -233,7 +240,7 @@ priv fn g_rules() -> GraphRuleSet {
             "Stdio", "Env", "Fs", "Process", "Clock", "Random", "Net", "Scheduler", "Tty",
         ])),
         g_set("apps/policy", gp_str_list(["Fs", "Stdio", "Env", "Process"])),
-        g_set("apps/recover", gp_str_list(["Fs", "Stdio", "Env", "Process", "Clock"])),
+        g_set("apps/recover", gp_str_list(["Fs", "Stdio", "Env", "Process"])),
         g_set("apps/release", gp_str_list([
             "Stdio", "Env", "Fs", "Process", "Net", "Clock", "Random", "Scheduler",
         ])),
@@ -280,6 +287,24 @@ priv fn g_rules() -> GraphRuleSet {
         },
     ]
 
+    let http_allowed_packages: Vec<str> = gp_str_list([
+        "bench", "packages/runtime/gateway*",
+    ])
+    let allow_ffi_exceptions: Vec<GraphDepException> = [
+        GraphDepException {
+            rel: "packages/runtime/gateway_fetch",
+            dep: "tls_native",
+        },
+        GraphDepException {
+            rel: "packages/runtime/gateway_fetch",
+            dep: "dns_native",
+        },
+        GraphDepException {
+            rel: "packages/lifecycle/host_fs",
+            dep: "storage",
+        },
+    ]
+
     let allowed_c_shims: Vec<str> = gp_sorted_unique(gp_str_list([
         "spawn.c", "safe_open.c", "tls_native.c", "dns_native.c", "sodium_ed25519.c",
     ]))
@@ -298,6 +323,8 @@ priv fn g_rules() -> GraphRuleSet {
         tls_capability_packages: gp_str_list([
             "packages/runtime/gateway_http", "apps/daemon",
         ]),
+        http_allowed_packages,
+        allow_ffi_exceptions,
         allowed_c_shims,
         c_shims_display,
         expected_apps: gp_str_list([

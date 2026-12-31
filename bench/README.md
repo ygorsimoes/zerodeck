@@ -102,13 +102,13 @@ just bench-baseline             # quick, zerodeck, all scenarios under bench/res
 The public recipes forward to private helpers:
 
 - `_bench-build` builds `bench.main` to `.blood/bin/zerodeck-bench` and the measured daemon
-  `daemon.main` to `.blood/bin/zerodeckd` in `zerodeck-blood-dev:0.0.28` through the shared
+  `daemon.main` to `.blood/bin/zerodeckd` in `zerodeck-blood-dev:0.0.29` through the shared
   `blood` wrapper: `--user "${DEV_UID}:${DEV_GID}"` (the invoking caller, from `id -u`/`id -g`),
   `HOME=/home/dev`, `BLOOD_CACHE_DIR=/home/dev/.cache/blood`, and the cache directory
   (`ZERODECK_BLOOD_CACHE` or `~/.cache/blood`) is created as the caller before being
   bind-mounted at `/home/dev/.cache/blood`. Build artifacts and the mounted cache are therefore
   owned by the invoking user, never root, and the cache-ownership guard accepts the cache in both
-  local and CI runs. With `ZERODECK_NATIVE=1` it uses the local Blood 0.0.28 toolchain.
+  local and CI runs. With `ZERODECK_NATIVE=1` it uses the local Blood 0.0.29 toolchain.
 - `_bench` creates `bench/results` as the invoking user with the caller's umask (no
   world-writable `chmod`) and runs the binary in the pinned container as the same
   `DEV_UID:DEV_GID` caller with the same `HOME=/home/dev`/cache mount conventions. The image
@@ -340,7 +340,7 @@ executes third-party binaries automatically and refuses unqualified targets at p
 
 ## Testing and building
 
-Run inside the pinned Blood 0.0.28 dev image (or a native 0.0.28 checkout):
+Run inside the pinned Blood 0.0.29 dev image (or a native 0.0.29 checkout):
 
 ```sh
 blood pkg fetch
@@ -364,7 +364,7 @@ Policy checks from the repository root (Blood tools in `apps/policy` and `apps/r
 
 ```sh
 just check-policy
-# or, against binaries built with Blood 0.0.28:
+# or, against binaries built with Blood 0.0.29:
 blood build policy.main -o .blood/bin/zerodeck-policy
 blood build release.main -o .blood/bin/zerodeck-release
 ./.blood/bin/zerodeck-policy graph

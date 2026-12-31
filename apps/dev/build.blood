@@ -668,11 +668,14 @@ pub fn run_preflight(
         ))
     }
     match dir_writable_problem(paths.cache_host.clone()) {
-        .Some((_, detail)) => {
-            return .Err((
-                "cannot use Blood cache: ${detail}",
-                "set ZERODECK_BLOOD_CACHE=<writable-dir>",
-            ))
+        .Some((bad_path, detail)) => {
+            let home_env: str = std.sys.Env.var("HOME") ?? ""
+            let next: str = if bad_path.len > 0u64 && path_is_under(bad_path.clone(), home_env) {
+                "chown -R \"${get_uid_gid()}\" \"${bad_path}\" or set ZERODECK_BLOOD_CACHE=<writable-dir>"
+            } else {
+                "set ZERODECK_BLOOD_CACHE=<writable-dir>"
+            }
+            return .Err(("cannot use Blood cache: ${detail}", next))
         }
         .None => {}
     }

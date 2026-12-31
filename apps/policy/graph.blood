@@ -159,6 +159,7 @@ priv fn g_rules() -> GraphRuleSet {
             "network_policy", "storage_pure",
         ])),
         g_set("apps/cli", gp_str_list(["contracts", "terminal"])),
+        g_set("apps/dev", gp_str_list(["contracts", "hash"])),
         g_set("apps/controller", gp_str_list([
             "contracts", "dns_native", "tls_native", "terminal", "selection", "trust",
             "trust_crypto", "state", "staging", "gateway_fetch", "network_policy",
@@ -232,6 +233,7 @@ priv fn g_rules() -> GraphRuleSet {
             "Clock", "Env", "Fs", "Net", "Process", "Random", "Scheduler", "Stdio",
         ])),
         g_set("apps/cli", gp_str_list(["Stdio", "Env", "Fs", "Process", "Tty"])),
+        g_set("apps/dev", gp_str_list(["Clock", "Env", "Fs", "Net", "Process", "Stdio", "Tty"])),
         g_set("apps/controller", gp_str_list([
             "Stdio", "Env", "Fs", "Net", "Process", "Clock", "Random", "Scheduler", "Tty",
         ])),
@@ -326,7 +328,7 @@ priv fn g_rules() -> GraphRuleSet {
         allowed_c_shims,
         c_shims_display,
         expected_apps: gp_str_list([
-            "apps/cli", "apps/controller", "apps/daemon", "apps/installer",
+            "apps/cli", "apps/controller", "apps/daemon", "apps/dev", "apps/installer",
             "apps/policy", "apps/recover", "apps/release", "apps/signer",
         ]),
         workspace_members: gp_str_list(["apps/*", "packages/**", "tools/dto-gen", "bench"]),

@@ -1,0 +1,599 @@
+/// Terminal color policy, width detection, token-safe wrapping and UI row formatting.
+namespace dev
+
+/// Resolved terminal styling and wrapping configuration for one invocation.
+pub struct TermStyle {
+    pub color_enabled: bool,
+    pub is_tty: bool,
+    pub width: u64,
+    pub reset: str,
+    pub brand: str,
+    pub ok: str,
+    pub warn: str,
+    pub fail: str,
+    pub info: str,
+    pub dim: str,
+}
+
+/// Mutable counters and elapsed times for the compact build summary line.
+pub struct BuildStats {
+    pub cached_count: u64,
+    pub built_count: u64,
+    pub build_time_ms: u64,
+    pub frontend_state: str,
+    pub frontend_time_ms: u64,
+    pub download_time_ms: u64,
+    pub image_time_ms: u64,
+}
+
+/// Initializes a zeroed `BuildStats` record.
+pub fn BuildStats.new() -> BuildStats {
+    BuildStats {
+        cached_count: 0u64,
+        built_count: 0u64,
+        build_time_ms: 0u64,
+        frontend_state: "skipped",
+        frontend_time_ms: 0u64,
+        download_time_ms: 0u64,
+        image_time_ms: 0u64,
+    }
+}
+
+/// Resolves ANSI styling purely from CLI color flag and environment variables.
+pub fn compute_term_style(
+    flag: ColorFlag,
+    stdout_tty: bool,
+    no_color: bool,
+    ci_set: bool,
+    term_val: str,
+    colorterm: str,
+    width: u64,
+) -> TermStyle {
+    let enabled: bool = match flag {
+        .Never => false,
+        .Force => true,
+        .Auto => stdout_tty && !no_color && !ci_set && term_val != "dumb",
+    }
+    let eff_width: u64 = if stdout_tty {
+        if width > 0u64 { width } else { 80u64 }
+    } else {
+        0u64
+    }
+    if enabled {
+        let brand: str = if colorterm == "truecolor" || colorterm == "24bit" {
+            "\x1b[1;38;2;255;90;31m"
+        } else {
+            "\x1b[1;36m"
+        }
+        TermStyle {
+            color_enabled: true,
+            is_tty: stdout_tty,
+            width: eff_width,
+            reset: "\x1b[0m",
+            brand,
+            ok: "\x1b[32m",
+            warn: "\x1b[33m",
+            fail: "\x1b[31m",
+            info: "\x1b[36m",
+            dim: "\x1b[2m",
+        }
+    } else {
+        TermStyle {
+            color_enabled: false,
+            is_tty: stdout_tty,
+            width: eff_width,
+            reset: "",
+            brand: "",
+            ok: "",
+            warn: "",
+            fail: "",
+            info: "",
+            dim: "",
+        }
+    }
+}
+
+/// Probes stdout TTY state, width and environment to build the active `TermStyle`.
+pub fn detect_term_style(flag: ColorFlag) -> TermStyle needs { std.sys.Env, std.sys.Stdio, std.sys.Tty } {
+    let is_tty: bool = std.sys.Stdio.is_tty(1i32)
+    let no_color: bool = match std.sys.Env.var("NO_COLOR") {
+        .Some(v) => v.len > 0u64,
+        .None => false,
+    }
+    let ci_set: bool = match std.sys.Env.var("CI") {
+        .Some(v) => v.len > 0u64,
+        .None => false,
+    }
+    let term_val: str = match std.sys.Env.var("TERM") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let colorterm: str = match std.sys.Env.var("COLORTERM") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let cols: u64 = 0u64
+    if is_tty {
+        match std.sys.Env.var("COLUMNS") {
+            .Some(raw) => {
+                match parse_u64_ascii(raw) {
+                    .Some(c) => if c > 0u64 { cols = c },
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        if cols == 0u64 {
+            let fd: std.os.Fd = std.os.from_raw(1i32)
+            let size: Option<std.sys.Winsize> = (try std.sys.Tty.winsize(fd)).ok()
+            let _ = std.os.into_raw(move fd)
+            match size {
+                .Some(ws) => if ws.cols > 0u16 { cols = ws.cols.to_u64() },
+                .None => {}
+            }
+        }
+        if cols == 0u64 {
+            cols = 80u64
+        }
+    }
+    compute_term_style(flag, is_tty, no_color, ci_set, term_val, colorterm, cols)
+}
+
+/// Parses a non-empty ASCII decimal string as `u64`.
+pub fn parse_u64_ascii(raw: str) -> Option<u64> {
+    if raw.len == 0u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len {
+        let b: u8 = raw.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        i = i + 1u64
+    }
+    .Some(acc)
+}
+
+/// Strips ANSI CSI sequences (`ESC [ digits/; * letter`) and returns the visible byte length.
+pub fn visible_len(text: str) -> u64 {
+    let count: u64 = 0u64
+    let n: u64 = text.len
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = text.byte(i)
+        if b == 27u8 && i + 2u64 < n && text.byte(i + 1u64) == 91u8 {
+            let j: u64 = i + 2u64
+            while j < n {
+                let c: u8 = text.byte(j)
+                if (c >= 48u8 && c <= 57u8) || c == 59u8 {
+                    j = j + 1u64
+                } else {
+                    break
+                }
+            }
+            if j < n {
+                let c: u8 = text.byte(j)
+                if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) {
+                    i = j + 1u64
+                    continue
+                }
+            }
+        }
+        // Count UTF-8 leading bytes only so multi-byte glyphs like middle-dot count once.
+        if (b & 0xC0u8) != 0x80u8 {
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    count
+}
+
+priv fn rstrip_spaces(s: str) -> str {
+    let end: u64 = s.len
+    while end > 0u64 && s.byte(end - 1u64) == 32u8 {
+        end = end - 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn tokenize_text(text: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_code: bool = false
+    let in_sq: bool = false
+    let in_dq: bool = false
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b == 32u8 || b == 9u8 {
+            if in_code || in_sq || in_dq {
+                cur.push_byte(b)
+            } else if cur.len() > 0u64 {
+                tokens.push(cur.into_str_lossy())
+                cur = std.bytes.Bytes.new()
+            }
+        } else {
+            if b == 96u8 {
+                if !in_sq && !in_dq {
+                    in_code = !in_code
+                }
+            } else if b == 39u8 {
+                if !in_code && !in_dq {
+                    in_sq = !in_sq
+                }
+            } else if b == 34u8 {
+                if !in_code && !in_sq {
+                    in_dq = !in_dq
+                }
+            }
+            cur.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    if cur.len() > 0u64 {
+        tokens.push(cur.into_str_lossy())
+    }
+    tokens
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn token_is_env_assignment(tok: str) -> bool {
+    if tok.len < 2u64 {
+        return false
+    }
+    let first: u8 = tok.byte(0u64)
+    if !is_ascii_alpha(first) && first != 95u8 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < tok.len {
+        let b: u8 = tok.byte(i)
+        if b == 61u8 {
+            if i == 0u64 || i + 1u64 >= tok.len {
+                return false
+            }
+            let next: u8 = tok.byte(i + 1u64)
+            if next == 91u8 || next == 93u8 {
+                return false
+            }
+            return true
+        }
+        if !is_ascii_alnum(b) && b != 95u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn lowercase_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn token_is_prose_stop(tok: str) -> bool {
+    if tok.len > 0u64 && tok.byte(0u64) == 40u8 {
+        return true
+    }
+    let end: u64 = tok.len
+    while end > 0u64 {
+        let b: u8 = tok.byte(end - 1u64)
+        if b == 44u8 || b == 46u8 || b == 59u8 || b == 58u8 || b == 41u8 || b == 93u8 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    let start: u64 = 0u64
+    while start < end && tok.byte(start) == 40u8 {
+        start = start + 1u64
+    }
+    let core: str = lowercase_ascii(tok[start..end].clone())
+    core == "and" || core == "or" || core == "to" || core == "in" || core == "for"
+        || core == "from" || core == "with" || core == "when" || core == "then" || core == "so"
+        || core == "before" || core == "after" || core == "while" || core == "is" || core == "are"
+        || core == "as" || core == "but" || core == "it" || core == "that" || core == "this"
+        || core == "will" || core == "can" || core == "needs" || core == "the" || core == "a"
+        || core == "an" || core == "of" || core == "if" || core == "at" || core == "by"
+        || core == "on" || core == "into" || core == "via" || core == "not" || core == "use"
+        || core == "using"
+}
+
+priv fn token_starts_command(tok: str, next: str, has_next: bool) -> bool {
+    if tok.len > 0u64 && tok.byte(tok.len - 1u64) == 58u8 {
+        return false
+    }
+    if std.text.starts_with(tok.clone(), "./") || std.text.starts_with(tok.clone(), "../") {
+        return true
+    }
+    if token_is_env_assignment(tok.clone()) {
+        return true
+    }
+    if tok == "zerodeck" || tok == "zerodeckctl" || tok == "zerodeckd"
+        || tok == "zerodeck-policy" || tok == "zerodeck-release"
+        || tok == "zerodeck-install" || tok == "zerodeck-recover"
+        || tok == "zerodeck-signer" || tok == "zerodeck-dev"
+    {
+        return true
+    }
+    if !has_next {
+        return false
+    }
+    if tok == "git" {
+        return next == "config" || next == "status" || next == "clone" || next == "rev-parse"
+            || next == "log" || next == "diff" || next == "checkout" || next == "switch"
+            || next == "commit" || next == "init" || next == "fetch"
+    }
+    if tok == "chown" || tok == "chmod" || tok == "source" || tok == "docker" || tok == "pnpm"
+        || tok == "curl" || tok == "wget" || tok == "bash" || tok == "sh" || tok == "env"
+        || tok == "python3" || tok == "make" || tok == "systemctl" || tok == "just"
+    {
+        if next.len > 0u64 {
+            let b: u8 = next.byte(0u64)
+            if b == 45u8 || b == 47u8 || b == 36u8 || b == 34u8 || b == 39u8 {
+                return true
+            }
+        }
+        if std.text.starts_with(next.clone(), "./") || std.text.starts_with(next.clone(), "../")
+            || std.text.starts_with(next.clone(), "~/")
+        {
+            return true
+        }
+        if tok == "docker" {
+            return next == "build" || next == "run" || next == "image"
+                || next == "compose" || next == "info"
+        }
+        if tok == "pnpm" {
+            return next == "install" || next == "build" || next == "exec"
+        }
+        if tok == "just" {
+            return next == "check" || next == "test" || next == "dev"
+                || next == "fmt" || next == "setup"
+        }
+    }
+    false
+}
+
+priv fn merge_command_units(tokens: [str]) -> Vec<str> {
+    let units: Vec<str> = []
+    let i: u64 = 0u64
+    let n: u64 = tokens.len()
+    while i < n {
+        let tok: str = tokens[i].clone()
+        let has_next: bool = i + 1u64 < n
+        let next: str = if has_next { tokens[i + 1u64].clone() } else { "" }
+        if token_starts_command(tok.clone(), next, has_next) {
+            let unit: str = tok
+            i = i + 1u64
+            while i < n {
+                let arg: str = tokens[i].clone()
+                if token_is_prose_stop(arg.clone()) {
+                    break
+                }
+                unit = "${unit} ${arg}"
+                i = i + 1u64
+            }
+            units.push(unit)
+        } else {
+            units.push(tok)
+            i = i + 1u64
+        }
+    }
+    units
+}
+
+/// Wraps one logical line at word boundaries while keeping copyable commands, paths and URLs intact.
+pub fn wrap_lines(text: str, first_prefix: str, cont_prefix: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if width == 0u64 {
+        out.push("${first_prefix}${text}")
+        return out
+    }
+    let tokens: Vec<str> = tokenize_text(text)
+    let units: Vec<str> = merge_command_units(tokens.view_of())
+    if units.len() == 0u64 {
+        out.push(first_prefix.clone())
+        return out
+    }
+    let line: str = first_prefix.clone()
+    let line_len: u64 = visible_len(line.clone())
+    let cont_w: u64 = visible_len(cont_prefix.clone())
+    let has_unit: bool = false
+    for unit in units {
+        let ulen: u64 = visible_len(unit.clone())
+        if !has_unit {
+            if line_len + ulen <= width {
+                line = "${line}${unit}"
+                line_len = line_len + ulen
+                has_unit = true
+            } else {
+                if line_len > 0u64 {
+                    out.push(rstrip_spaces(line))
+                }
+                if cont_w + ulen > width && ulen <= width {
+                    line = unit.clone()
+                    line_len = ulen
+                } else {
+                    line = "${cont_prefix}${unit}"
+                    line_len = cont_w + ulen
+                }
+                has_unit = true
+            }
+        } else if line_len + 1u64 + ulen <= width {
+            line = "${line} ${unit}"
+            line_len = line_len + 1u64 + ulen
+        } else {
+            out.push(line)
+            if cont_w + ulen > width && ulen <= width {
+                line = unit.clone()
+                line_len = ulen
+            } else {
+                line = "${cont_prefix}${unit}"
+                line_len = cont_w + ulen
+            }
+        }
+    }
+    if has_unit {
+        out.push(line)
+    } else {
+        out.push(rstrip_spaces(first_prefix))
+    }
+    out
+}
+
+/// Formats a duration in milliseconds matching `dev_format_duration`.
+pub fn format_duration_ms(ms: u64) -> str {
+    if ms < 60000u64 {
+        let tenths: u64 = (ms + 50u64) / 100u64
+        "${tenths / 10u64}.${tenths % 10u64}s"
+    } else {
+        let secs: u64 = (ms + 50u64) / 1000u64
+        "${secs / 60u64}m ${secs % 60u64}s"
+    }
+}
+
+/// Formats the compact build summary line printed before the ready banner on a TTY.
+pub fn format_build_summary(stats: BuildStats) -> str {
+    let dot: str = "\u{00b7}"
+    let build_txt: str = format_duration_ms(stats.build_time_ms)
+    let line: str = "summary: ${stats.cached_count} cached, ${stats.built_count} built ${dot} build ${build_txt} ${dot} frontend ${stats.frontend_state}"
+    if stats.frontend_state == "built" && stats.frontend_time_ms > 0u64 {
+        line = "${line} (${format_duration_ms(stats.frontend_time_ms)})"
+    }
+    if stats.download_time_ms > 0u64 {
+        line = "${line} ${dot} downloads ${format_duration_ms(stats.download_time_ms)}"
+    }
+    if stats.image_time_ms > 0u64 {
+        line = "${line} ${dot} image ${format_duration_ms(stats.image_time_ms)}"
+    }
+    line
+}
+
+/// Formats the doctor summary counter line.
+pub fn format_doctor_summary(ok: u64, warn: u64, fail: u64) -> str {
+    "doctor: ${ok} ok \u{00b7} ${warn} warn \u{00b7} ${fail} fail"
+}
+
+/// Writes `text` plus trailing newline to stdout (ignoring broken-pipe errors).
+pub fn print_out(text: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    b.push_str("\n")
+    let _ = try std.sys.Stdio.write_out(b.view_of())
+}
+
+/// Writes `text` plus trailing newline to stderr (ignoring broken-pipe errors).
+pub fn print_err(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+/// Prints a wrapped line to stdout using `style.width`.
+pub fn print_wrapped_out(style: TermStyle, text: str, first_prefix: str, cont_prefix: str) needs { std.sys.Stdio } {
+    for line in wrap_lines(text, first_prefix, cont_prefix, style.width) {
+        print_out(line)
+    }
+}
+
+/// Prints a wrapped line to stderr using `style.width`.
+pub fn print_wrapped_err(style: TermStyle, text: str, first_prefix: str, cont_prefix: str) needs { std.sys.Stdio } {
+    for line in wrap_lines(text, first_prefix, cont_prefix, style.width) {
+        print_err(line)
+    }
+}
+
+/// Prints a styled section heading.
+pub fn ui_heading(style: TermStyle, text: str) needs { std.sys.Stdio } {
+    for line in wrap_lines(text, "", "  ", style.width) {
+        print_out("${style.brand}${line}${style.reset}")
+    }
+}
+
+/// Prints a styled `==> ` stage marker.
+pub fn ui_stage(style: TermStyle, text: str) needs { std.sys.Stdio } {
+    for line in wrap_lines("==> ${text}", "", "    ", style.width) {
+        print_out("${style.brand}${line}${style.reset}")
+    }
+}
+
+priv fn pad_right6(s: str) -> str {
+    if s.len == 4u64 {
+        "${s}  "
+    } else if s.len == 5u64 {
+        "${s} "
+    } else {
+        s
+    }
+}
+
+/// Prints one aligned doctor diagnostics row (`[ok]`, `[warn]`, `[fail]`, `[info]`) and optional fix.
+pub fn ui_row(style: TermStyle, level: str, key: str, value: str, fix_text: str) needs { std.sys.Stdio } {
+    let color: str = ""
+    let token: str = level.clone()
+    let fix_color: str = style.dim.clone()
+    if level == "ok" {
+        color = style.ok.clone()
+        token = "[ok]"
+        fix_color = style.warn.clone()
+    } else if level == "warn" {
+        color = style.warn.clone()
+        token = "[warn]"
+        fix_color = style.warn.clone()
+    } else if level == "fail" {
+        color = style.fail.clone()
+        token = "[fail]"
+        fix_color = style.fail.clone()
+    } else if level == "info" {
+        color = style.info.clone()
+        token = "[info]"
+        fix_color = style.info.clone()
+    }
+    let padded: str = pad_right6(token)
+    let prefix: str = "${color}${padded}${style.reset} ${key}: "
+    if style.width > 0u64 {
+        print_wrapped_out(style, value, prefix, "       ")
+        if fix_text.len > 0u64 {
+            print_wrapped_out(style, fix_text, "       ${fix_color}fix:${style.reset} ", "            ")
+        }
+    } else {
+        print_out("${prefix}${value}")
+        if fix_text.len > 0u64 {
+            print_out("       ${fix_color}fix:${style.reset} ${fix_text}")
+        }
+    }
+}
+
+/// Formats and prints a fatal developer error with optional `next:` and `hint:` lines.
+pub fn print_dev_error(style: TermStyle, subcmd: Subcommand, msg: str, next: str) needs { std.sys.Stdio } {
+    print_wrapped_err(style, "dev: error: ${msg}", "", "  ")
+    if next.len > 0u64 {
+        print_wrapped_err(style, "  next: ${next}", "  ", "  ")
+    }
+    if subcmd is .Run || subcmd is .Setup || subcmd is .Bootstrap {
+        print_wrapped_err(
+            style,
+            "  hint: run ./scripts/dev doctor for a full diagnostics report",
+            "  ",
+            "  ",
+        )
+    }
+}

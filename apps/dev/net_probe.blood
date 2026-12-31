@@ -1,0 +1,145 @@
+/// Loopback TCP and HTTP/1.1 GET probes using `std.sys.Net` (no `curl`, `wget` or `python3`).
+namespace dev
+
+/// Parsed loopback HTTP URL (`http://127.0.0.1:<port><path>` or `http://localhost:<port><path>`).
+@derive(Eq)
+pub struct LoopbackUrl {
+    pub host: str,
+    pub port: u16,
+    pub path: str,
+}
+
+/// Parsed HTTP/1.1 response status code and body.
+@derive(Eq)
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: str,
+}
+
+/// Parses an `http://` URL targeting loopback (`127.0.0.1` or `localhost`).
+pub fn parse_loopback_url(url: str) -> Result<LoopbackUrl, str> {
+    let prefix: str = "http://"
+    if !std.text.starts_with(url.clone(), prefix) {
+        return .Err("only http:// loopback URLs are supported: ${url}")
+    }
+    let rest: str = url[prefix.len..url.len].clone()
+    let slash: u64 = match (try std.text.find(rest.clone(), "/")) {
+        .Ok(idx) => idx,
+        .Err(_) => rest.len,
+    }
+    let authority: str = rest[0u64..slash].clone()
+    let path: str = if slash < rest.len { rest[slash..rest.len].clone() } else { "/" }
+    let colon: u64 = match (try std.text.find(authority.clone(), ":")) {
+        .Ok(idx) => idx,
+        .Err(_) => return .Err("loopback URL must specify an explicit port: ${url}"),
+    }
+    let host: str = authority[0u64..colon].clone()
+    let port_str: str = authority[(colon + 1u64)..authority.len].clone()
+    if host != "127.0.0.1" && host != "localhost" {
+        return .Err("refusing non-loopback host '${host}' (expected 127.0.0.1 or localhost)")
+    }
+    let port: u16 = match parse_port_str(port_str.clone()) {
+        .Some(p) => p,
+        .None => return .Err("invalid port '${port_str}' in URL ${url}"),
+    }
+    .Ok(LoopbackUrl { host, port, path })
+}
+
+/// Parses an HTTP/1.1 status code and body from raw response text.
+pub fn parse_http_response(raw: str) -> Result<HttpResponse, str> {
+    let sep_len: u64 = 4u64
+    let sep: u64 = match (try std.text.find(raw.clone(), "\r\n\r\n")) {
+        .Ok(idx) => idx,
+        .Err(_) => {
+            sep_len = 2u64
+            match (try std.text.find(raw.clone(), "\n\n")) {
+                .Ok(idx2) => idx2,
+                .Err(_) => return .Err("malformed HTTP response (missing header terminator)"),
+            }
+        }
+    }
+    let head: str = raw[0u64..sep].clone()
+    let body: str = raw[(sep + sep_len)..raw.len].clone()
+    let line_end: u64 = match (try std.text.find(head.clone(), "\r\n")) {
+        .Ok(i) => i,
+        .Err(_) => match (try std.text.find(head.clone(), "\n")) {
+            .Ok(i2) => i2,
+            .Err(_) => head.len,
+        },
+    }
+    let status_line: str = head[0u64..line_end].clone()
+    let sp1: u64 = match (try std.text.find(status_line.clone(), " ")) {
+        .Ok(i) => i,
+        .Err(_) => return .Err("malformed HTTP status line: ${status_line}"),
+    }
+    let after: str = status_line[(sp1 + 1u64)..status_line.len].clone()
+    let code_end: u64 = 0u64
+    while code_end < after.len && after.byte(code_end) >= 48u8 && after.byte(code_end) <= 57u8 {
+        code_end = code_end + 1u64
+    }
+    if code_end != 3u64 {
+        return .Err("invalid HTTP status code in '${status_line}'")
+    }
+    let code_str: str = after[0u64..code_end].clone()
+    let code: u16 = match parse_port_str(code_str) {
+        .Some(c) => c,
+        .None => return .Err("invalid HTTP status code in '${status_line}'"),
+    }
+    .Ok(HttpResponse { status: code, body })
+}
+
+/// True when a loopback TCP listener accepts a connection on `127.0.0.1:port`.
+pub fn tcp_open_loopback(port: u16) -> bool needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let timeout = std.os.Timespec { sec: 0i64, nsec: 250_000_000i64 }
+    match (try std.sys.Net.connect(addr, .Some(timeout))) {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+/// Performs a bounded loopback HTTP/1.1 GET request with optional extra headers.
+pub fn http_get_loopback(url: str, headers: [str], max_bytes: u64) -> Result<HttpResponse, str> needs {
+    std.sys.Net
+} {
+    let parsed: LoopbackUrl = parse_loopback_url(url)?
+    let addr = std.sys.SocketAddr.localhost(parsed.port)
+    let timeout = std.os.Timespec { sec: 2i64, nsec: 0i64 }
+    let fd: std.os.Fd = match (try std.sys.Net.connect(addr, .Some(timeout))) {
+        .Ok(f) => f,
+        .Err(e) => return .Err("connect 127.0.0.1:${parsed.port}: ${e.kind}"),
+    }
+    defer { std.sys.Net.close_quiet(move fd) }
+    let req = std.bytes.Bytes.new()
+    req.push_str("GET ${parsed.path} HTTP/1.1\r\n")
+    req.push_str("Host: ${parsed.host}:${parsed.port}\r\n")
+    for h in headers {
+        if h.len > 0u64 {
+            req.push_str("${h}\r\n")
+        }
+    }
+    req.push_str("Connection: close\r\n\r\n")
+    match (try std.sys.Net.send_from(fd, req, 0u64)) {
+        .Ok(_) => {}
+        .Err(e) => return .Err("send request: ${e.kind}"),
+    }
+    let rx = std.bytes.Bytes.new()
+    while rx.len() < max_bytes {
+        let before: u64 = rx.len()
+        let remain: u64 = max_bytes - before
+        let chunk_max: u64 = if remain < 16384u64 { remain } else { 16384u64 }
+        match (try std.sys.Net.recv_upto(fd, mut rx, chunk_max)) {
+            .Ok(got) => {
+                if got == 0u64 {
+                    break
+                }
+            }
+            .Err(_) => break,
+        }
+    }
+    let raw: str = std.text.from_utf8_lossy(rx.view_of())
+    parse_http_response(raw)
+}

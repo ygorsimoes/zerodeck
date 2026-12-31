@@ -1,0 +1,755 @@
+/// Grouped developer diagnostics report for `zerodeck-dev doctor`.
+namespace dev
+
+/// Facts collected during `doctor` that feed the pure next-step decision table.
+pub struct DoctorFacts {
+    pub root: str,
+    pub home_dir: str,
+    pub home_set: bool,
+    pub port: u16,
+    pub blood_version: str,
+    pub runtime_selected: str,
+    pub runtime_missing: bool,
+    pub docker_cli: bool,
+    pub docker_ok: bool,
+    pub docker_state: DockerState,
+    pub python_fail: bool,
+    pub git_dubious: bool,
+    pub git_missing: bool,
+    pub cache_fail: bool,
+    pub cache_fail_path: str,
+    pub cache_under_home: bool,
+    pub native_toolchain_missing: bool,
+    pub runtime_libs_missing: bool,
+    pub xz_missing: bool,
+    pub host_frontend_missing: bool,
+    pub devhome_unwritable: bool,
+    pub devhome_exists: bool,
+    pub devhome_setup_needed: bool,
+    pub port_busy: bool,
+    pub images_missing: bool,
+    pub cef_missing: bool,
+}
+
+/// Pure output of the `doctor` next-step decision logic.
+@derive(Eq)
+pub struct NextStep {
+    pub reason: str,
+    pub cmd: str,
+    pub text: str,
+    pub note: str,
+}
+
+/// Selects the single highest-priority actionable next step from collected doctor facts.
+pub fn choose_doctor_next_step(f: DoctorFacts) -> NextStep {
+    let home_arg: str = if f.home_set {
+        if f.home_dir.contains(" ") { " --home \"${f.home_dir}\"" } else { " --home ${f.home_dir}" }
+    } else {
+        ""
+    }
+    let hard_toolchain_missing: bool = f.native_toolchain_missing || f.runtime_libs_missing
+    if f.git_dubious {
+        return NextStep {
+            reason: "fix the git repository ownership check.",
+            cmd: "git config --global --add safe.directory ${f.root}",
+            text: "",
+            note: "",
+        }
+    }
+    if f.python_fail {
+        return NextStep {
+            reason: "",
+            cmd: "",
+            text: "install Python >= 3.10, put it first on PATH, and rerun ./scripts/dev doctor.",
+            note: "",
+        }
+    }
+    if f.cache_fail {
+        if f.cache_fail_path.len > 0u64 && f.cache_under_home {
+            return NextStep {
+                reason: "make the Blood cache writable by your user.",
+                cmd: "chown -R \"$(id -u):$(id -g)\" \"${f.cache_fail_path}\"",
+                text: "",
+                note: "",
+            }
+        }
+        return NextStep {
+            reason: "point the Blood cache at a writable directory.",
+            cmd: "ZERODECK_BLOOD_CACHE=\"$${HOME}/.cache/blood\" ./scripts/dev doctor${home_arg}",
+            text: "",
+            note: "",
+        }
+    }
+    if f.runtime_selected != "docker" && hard_toolchain_missing && f.docker_cli {
+        let note: str = if !f.docker_ok {
+            if f.docker_state is .PermissionDenied {
+                "First fix Docker socket permissions (or use rootless Docker)."
+            } else {
+                "First start the Docker daemon (or use rootless Docker)."
+            }
+        } else {
+            ""
+        }
+        return NextStep {
+            reason: "use the pinned Docker toolchain instead of the missing host prerequisites.",
+            cmd: "./scripts/dev bootstrap --docker${home_arg}",
+            text: "",
+            note,
+        }
+    }
+    if f.runtime_selected != "docker" && hard_toolchain_missing {
+        return NextStep {
+            reason: "",
+            cmd: "",
+            text: "this host needs Docker or a Distrobox container with Clang >= 16, lld, libssl-dev and libsodium-dev; install Docker or run inside Distrobox (see docs/guides/quickstart.md#prerequisites).",
+            note: "",
+        }
+    }
+    if f.runtime_selected == "native" && (f.xz_missing || f.git_missing) && f.docker_cli {
+        let note: str = if !f.docker_ok {
+            if f.docker_state is .PermissionDenied {
+                "First fix Docker socket permissions (or use rootless Docker)."
+            } else {
+                "First start the Docker daemon (or use rootless Docker)."
+            }
+        } else {
+            ""
+        }
+        return NextStep {
+            reason: "use the pinned Docker toolchain instead of the missing native host tools.",
+            cmd: "./scripts/dev bootstrap --docker${home_arg}",
+            text: "",
+            note,
+        }
+    }
+    if f.runtime_selected == "native" && f.xz_missing {
+        return NextStep {
+            reason: "xz is unavailable to extract the pinned Node.js tarball; run backend-only or use a Distrobox container for the frontend.",
+            cmd: "./scripts/dev --no-frontend${home_arg}",
+            text: "",
+            note: "",
+        }
+    }
+    if f.runtime_selected == "native" && f.git_missing {
+        return NextStep {
+            reason: "",
+            cmd: "",
+            text: "install git on PATH (or use a Docker or Distrobox container) and rerun ./scripts/dev doctor.",
+            note: "",
+        }
+    }
+    if f.runtime_missing {
+        return NextStep {
+            reason: "install the pinned user-space Blood runtime (host compiler prerequisites are present).",
+            cmd: "./scripts/dev bootstrap${home_arg}",
+            text: "",
+            note: "",
+        }
+    }
+    if f.runtime_selected == "docker" && f.runtime_libs_missing {
+        return NextStep {
+            reason: "",
+            cmd: "",
+            text: "provide libsodium.so.23 (Debian bookworm ABI) via LD_LIBRARY_PATH or a user-space copy, or run inside a container/Distrobox that ships the runtime libraries.",
+            note: "",
+        }
+    }
+    if f.runtime_selected == "native" && f.host_frontend_missing {
+        return NextStep {
+            reason: "install the pinned SHA-256-verified Node.js and pnpm toolchain in user space.",
+            cmd: "./scripts/dev bootstrap --native --yes${home_arg}",
+            text: "",
+            note: "",
+        }
+    }
+    if f.devhome_unwritable {
+        if f.devhome_exists {
+            return NextStep {
+                reason: "make the dev home writable by your user.",
+                cmd: "chown -R \"$(id -u):$(id -g)\" \"${f.home_dir}\"",
+                text: "",
+                note: "",
+            }
+        }
+        return NextStep {
+            reason: "",
+            cmd: "",
+            text: "pass --home DIR pointing to a writable directory and rerun ./scripts/dev doctor.",
+            note: "",
+        }
+    }
+    if f.devhome_setup_needed {
+        return NextStep {
+            reason: "prepare the dev home, binaries, frontend, demo plugin and dev.env.",
+            cmd: "./scripts/dev setup${home_arg}",
+            text: "",
+            note: "",
+        }
+    }
+    if f.port_busy {
+        if f.port == 1337u16 {
+            return NextStep {
+                reason: "start on port 1338 to coexist with the process already using 1337.",
+                cmd: "./scripts/dev --port 1338${home_arg}",
+                text: "",
+                note: "",
+            }
+        }
+        return NextStep {
+            reason: "",
+            cmd: "",
+            text: "stop the process listening on 127.0.0.1:${f.port} or pass --port <free-port> to ./scripts/dev.",
+            note: "",
+        }
+    }
+    if f.runtime_selected == "docker" && f.images_missing {
+        return NextStep {
+            reason: "build the missing pinned Docker image and prepare the dev home.",
+            cmd: "./scripts/dev setup${home_arg}",
+            text: "",
+            note: "",
+        }
+    }
+    if f.runtime_selected.len > 0u64 {
+        let note: str = if f.cef_missing {
+            "For the Steam QAM panel, enable CEF remote debugging and restart Steam (see docs/guides/quickstart.md#steam-cef-and-qam-note)."
+        } else {
+            ""
+        }
+        return NextStep {
+            reason: "launch ZeroDeck locally.",
+            cmd: "./scripts/dev${home_arg}",
+            text: "",
+            note,
+        }
+    }
+    NextStep {
+        reason: "",
+        cmd: "",
+        text: "install Docker or a Distrobox container with the build prerequisites, or put Blood ${f.blood_version} and the toolchain on PATH (see docs/guides/quickstart.md#prerequisites).",
+        note: "",
+    }
+}
+
+/// Runs the grouped developer diagnostics report and returns `EXIT_OK` or `EXIT_ERROR`.
+pub fn run_doctor(
+    style: TermStyle,
+    opts: DevOptions,
+    paths: DevPaths,
+    pins: ToolchainPins,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let ok_count: u64 = 0u64
+    let warn_count: u64 = 0u64
+    let fail_count: u64 = 0u64
+    let first_blocker: str = ""
+    let first_fix: str = ""
+    let username: str = current_username()
+    let probe: RuntimeProbe = probe_runtime(pins.clone(), paths.clone())
+    let res: RuntimeResolution = decide_runtime(opts.mode, pins.blood_version.clone(), probe.clone(), username.clone())
+    let docker_alt: str = if probe.docker_cli { "--docker or a Distrobox container" } else { "a Docker or Distrobox container" }
+    let native_needed: bool = res.ok && res.runtime == "native"
+
+    let facts = DoctorFacts {
+        root: paths.root.clone(),
+        home_dir: paths.home_dir.clone(),
+        home_set: paths.home_set,
+        port: opts.port,
+        blood_version: pins.blood_version.clone(),
+        runtime_selected: res.runtime.clone(),
+        runtime_missing: !res.ok,
+        docker_cli: probe.docker_cli,
+        docker_ok: probe.docker_state is .Ok,
+        docker_state: probe.docker_state.clone(),
+        python_fail: false,
+        git_dubious: false,
+        git_missing: false,
+        cache_fail: false,
+        cache_fail_path: "",
+        cache_under_home: false,
+        native_toolchain_missing: false,
+        runtime_libs_missing: false,
+        xz_missing: false,
+        host_frontend_missing: false,
+        devhome_unwritable: false,
+        devhome_exists: is_dir(paths.home_dir.clone()),
+        devhome_setup_needed: false,
+        port_busy: false,
+        images_missing: false,
+        cef_missing: false,
+    }
+
+    ui_heading(style, "ZeroDeck developer diagnostics")
+    if style.width > 0u64 {
+        print_wrapped_out(style, "${style.dim}${paths.root}${style.reset}", "Repository: ", "            ")
+        print_wrapped_out(style, "${style.dim}${paths.home_dir}${style.reset}", "Dev home:   ", "            ")
+    } else {
+        print_out("Repository: ${style.dim}${paths.root}${style.reset}")
+        print_out("Dev home:   ${style.dim}${paths.home_dir}${style.reset}")
+    }
+    print_out("")
+
+    // Runtime
+    ui_heading(style, "Runtime")
+    match probe.blood_state {
+        .Ok => {
+            ok_count = ok_count + 1u64
+            ui_row(style, "ok", "blood", "${pins.blood_version} on PATH (${probe.blood_bin})", "")
+        }
+        .Mismatch => {
+            warn_count = warn_count + 1u64
+            let fv: str = if probe.blood_version.len > 0u64 { probe.blood_version } else { "unknown" }
+            ui_row(style, "warn", "blood", "found ${fv} on PATH, need ${pins.blood_version}", "run ./scripts/dev bootstrap or put Blood ${pins.blood_version} on PATH")
+        }
+        .Missing => {
+            if probe.user_blood_ok {
+                ok_count = ok_count + 1u64
+                ui_row(style, "ok", "blood", "${pins.blood_version} (user-space at ${paths.user_blood_bin})", "")
+            } else {
+                warn_count = warn_count + 1u64
+                ui_row(style, "warn", "blood", "Blood ${pins.blood_version} not found on PATH", "run ./scripts/dev bootstrap")
+            }
+        }
+    }
+    if !(opts.mode is .Native) {
+        match probe.docker_state {
+            .Ok => {
+                ok_count = ok_count + 1u64
+                ui_row(style, "ok", "docker", "daemon reachable", "")
+            }
+            .Missing => {
+                warn_count = warn_count + 1u64
+                ui_row(style, "warn", "docker", "CLI not found on PATH", "install Docker and start its daemon, or use a native toolchain")
+            }
+            .DaemonDown => {
+                warn_count = warn_count + 1u64
+                ui_row(style, "warn", "docker", "CLI found but daemon is not reachable (${probe.docker_detail})", "start the Docker daemon (or rootless Docker) and retry")
+            }
+            .PermissionDenied => {
+                warn_count = warn_count + 1u64
+                ui_row(style, "warn", "docker", "permission denied on Docker socket (${probe.docker_detail})", "add ${username} to the docker group and re-login, or use rootless Docker")
+            }
+            .Error => {
+                warn_count = warn_count + 1u64
+                ui_row(style, "warn", "docker", "docker info failed (${probe.docker_detail})", "inspect docker info output")
+            }
+        }
+    }
+    if res.ok {
+        ok_count = ok_count + 1u64
+        if res.runtime == "native" {
+            ui_row(style, "ok", "runtime", "native (Blood ${pins.blood_version})", "")
+        } else {
+            ui_row(style, "ok", "runtime", "docker (${pins.blood_image})", "")
+        }
+    } else {
+        fail_count = fail_count + 1u64
+        if first_blocker.len == 0u64 {
+            first_blocker = "runtime: ${res.reason}"
+            first_fix = res.next.clone()
+        }
+        ui_row(style, "fail", "runtime", res.reason, res.next)
+    }
+    if res.runtime == "docker" {
+        if docker_image_present(pins.blood_image.clone()) {
+            ok_count = ok_count + 1u64
+            ui_row(style, "ok", "blood image", "${pins.blood_image} present", "")
+        } else {
+            facts.images_missing = true
+            warn_count = warn_count + 1u64
+            ui_row(style, "warn", "blood image", "${pins.blood_image} not built yet", "run ./scripts/dev setup or ./scripts/dev bootstrap --docker")
+        }
+    }
+
+    // Build tools
+    print_out("")
+    ui_heading(style, "Build tools")
+    let (py_ok, py_bin, py_ver) = probe_python()
+    if py_ok {
+        ok_count = ok_count + 1u64
+        ui_row(style, "ok", "python3", "${py_ver} (${py_bin})", "")
+    } else {
+        facts.python_fail = true
+        fail_count = fail_count + 1u64
+        let msg: str = if py_bin.len > 0u64 {
+            "${py_ver} at ${py_bin} (need >= 3.10)"
+        } else {
+            "not found on PATH (need >= 3.10 for the Python worker host)"
+        }
+        let fx: str = "put Python >= 3.10 first on PATH"
+        if first_blocker.len == 0u64 { first_blocker = "python3: ${msg}"; first_fix = fx.clone() }
+        ui_row(style, "fail", "python3", msg, fx)
+    }
+    match std.sys.which("git", .BinaryOnly) {
+        .Some(git_bin) => {
+            let git_ver: str = match run_captured(git_bin.clone(), ["--version"], .None) {
+                .Ok((_, out, _)) => {
+                    let ls: Vec<str> = split_lines(out)
+                    if ls.len() > 0u64 { ls[0u64].clone() } else { "git" }
+                }
+                _ => "git",
+            }
+            match run_captured(git_bin.clone(), ["-C", paths.root.clone(), "rev-parse", "--is-inside-work-tree"], .None) {
+                .Ok((0i32, _, _)) => {
+                    match run_captured(git_bin, ["-C", paths.root.clone(), "status", "--porcelain"], .None) {
+                        .Ok((0i32, st_out, _)) => {
+                            if std.text.trim(st_out).len == 0u64 {
+                                ok_count = ok_count + 1u64
+                                ui_row(style, "ok", "git", "${git_ver} (working tree clean)", "")
+                            } else {
+                                warn_count = warn_count + 1u64
+                                ui_row(style, "warn", "git", "${git_ver} (working tree has uncommitted changes)", "commit or stash changes before cutting a release")
+                            }
+                        }
+                        _ => {
+                            ok_count = ok_count + 1u64
+                            ui_row(style, "ok", "git", "${git_ver} (working tree clean)", "")
+                        }
+                    }
+                }
+                .Ok((128i32, out, err)) => {
+                    if out.contains("dubious ownership") || err.contains("dubious ownership") {
+                        facts.git_dubious = true
+                        fail_count = fail_count + 1u64
+                        let fx: str = "git config --global --add safe.directory ${paths.root}"
+                        let msg: str = "dubious ownership for ${paths.root} (exit 128)"
+                        if first_blocker.len == 0u64 { first_blocker = "git: ${msg}"; first_fix = fx.clone() }
+                        ui_row(style, "fail", "git", msg, fx)
+                    } else {
+                        warn_count = warn_count + 1u64
+                        ui_row(style, "warn", "git", "${paths.root} is not a git checkout", "run from a git clone or ignore")
+                    }
+                }
+                _ => {
+                    warn_count = warn_count + 1u64
+                    ui_row(style, "warn", "git", "${paths.root} is not a git checkout", "run from a git clone or ignore")
+                }
+            }
+        }
+        .None => {
+            facts.git_missing = true
+            if native_needed {
+                fail_count = fail_count + 1u64
+                let msg: str = "not found on PATH (Blood pkg fetch needs git)"
+                let fx: str = "install git or use ${docker_alt}"
+                if first_blocker.len == 0u64 { first_blocker = "git: ${msg}"; first_fix = fx.clone() }
+                ui_row(style, "fail", "git", msg, fx)
+            } else {
+                warn_count = warn_count + 1u64
+                ui_row(style, "warn", "git", "not found on PATH", "install git for native Blood builds and git status")
+            }
+        }
+    }
+    let (clang_bin, clang_line, clang_major) = probe_clang()
+    let clang_ok: bool = match clang_major {
+        .Some(v) => v >= 16u64,
+        .None => false,
+    }
+    if clang_bin.len > 0u64 && clang_ok {
+        ok_count = ok_count + 1u64
+        ui_row(style, "ok", "clang", "${clang_line} (${clang_bin})", "")
+    } else {
+        facts.native_toolchain_missing = true
+        let msg: str = if clang_bin.len > 0u64 {
+            "version too old (need >= 16 for native builds)"
+        } else {
+            "not found (needed for native Blood builds)"
+        }
+        let fx: str = "put Clang >= 16 on PATH or use ${docker_alt}"
+        if native_needed {
+            fail_count = fail_count + 1u64
+            if first_blocker.len == 0u64 { first_blocker = "clang: ${msg}"; first_fix = fx.clone() }
+            ui_row(style, "fail", "clang", msg, fx)
+        } else {
+            warn_count = warn_count + 1u64
+            ui_row(style, "warn", "clang", msg, fx)
+        }
+    }
+    let lld_bin: Option<str> = std.sys.which("ld.lld", .BinaryOnly)
+    if lld_bin is .None {
+        lld_bin = std.sys.which("lld", .BinaryOnly)
+    }
+    match lld_bin {
+        .Some(lb) => {
+            ok_count = ok_count + 1u64
+            ui_row(style, "ok", "lld", lb, "")
+        }
+        .None => {
+            facts.native_toolchain_missing = true
+            let fx: str = "put lld on PATH or use ${docker_alt}"
+            if native_needed {
+                fail_count = fail_count + 1u64
+                if first_blocker.len == 0u64 { first_blocker = "lld: not found (needed for native Blood builds)"; first_fix = fx.clone() }
+                ui_row(style, "fail", "lld", "not found (needed for native Blood builds)", fx)
+            } else {
+                warn_count = warn_count + 1u64
+                ui_row(style, "warn", "lld", "not found (needed for native Blood builds)", fx)
+            }
+        }
+    }
+    match std.sys.which("xz", .BinaryOnly) {
+        .Some(xb) => {
+            ok_count = ok_count + 1u64
+            ui_row(style, "ok", "xz", "present (${xb})", "")
+        }
+        .None => {
+            facts.xz_missing = true
+            let msg: str = "not found on PATH (needed to extract the pinned Node.js tarball in native mode)"
+            let fx: str = "use ${docker_alt} (the pinned images include xz-utils), or pass --no-frontend"
+            if native_needed {
+                fail_count = fail_count + 1u64
+                if first_blocker.len == 0u64 { first_blocker = "xz: ${msg}"; first_fix = fx.clone() }
+                ui_row(style, "fail", "xz", msg, fx)
+            } else {
+                warn_count = warn_count + 1u64
+                ui_row(style, "warn", "xz", msg, fx)
+            }
+        }
+    }
+    for (pkg, rel) in [("libssl-dev", "openssl/ssl.h"), ("libsodium-dev", "sodium.h")] {
+        if header_present(rel) {
+            ok_count = ok_count + 1u64
+            ui_row(style, "ok", pkg, "headers present (${rel})", "")
+        } else {
+            facts.native_toolchain_missing = true
+            let msg: str = "headers missing (${rel})"
+            let fx: str = "provide development headers for native builds or use ${docker_alt}"
+            if native_needed {
+                fail_count = fail_count + 1u64
+                if first_blocker.len == 0u64 { first_blocker = "${pkg}: ${msg}"; first_fix = fx.clone() }
+                ui_row(style, "fail", pkg, msg, fx)
+            } else {
+                warn_count = warn_count + 1u64
+                ui_row(style, "warn", pkg, msg, fx)
+            }
+        }
+    }
+    ok_count = ok_count + 1u64
+    ui_row(style, "ok", "build lock", "native std.sys.Fs.lock", "")
+
+    // Runtime libraries
+    print_out("")
+    ui_heading(style, "Runtime libraries")
+    for lib in ["libssl.so.3", "libcrypto.so.3", "libsodium.so.23"] {
+        if library_present(lib) {
+            ok_count = ok_count + 1u64
+            let note: str = if lib == "libsodium.so.23" {
+                "present (needed by zerodeckctl)"
+            } else {
+                "present (needed by zerodeckd and zerodeckctl)"
+            }
+            ui_row(style, "ok", lib, note, "")
+        } else {
+            facts.runtime_libs_missing = true
+            fail_count = fail_count + 1u64
+            let msg: str = if lib == "libsodium.so.23" {
+                "not found (zerodeckctl links against it)"
+            } else {
+                "not found (zerodeckd and zerodeckctl link against it)"
+            }
+            let fx: str = if lib == "libsodium.so.23" {
+                "provide libsodium.so.23 (Debian bookworm ABI) via LD_LIBRARY_PATH or a user-space copy, or run inside the container image / a Distrobox (stock SteamOS may not ship it)"
+            } else {
+                "provide the OpenSSL 3 runtime in the loader path (SteamOS ships libssl3) or use a container that has it"
+            }
+            if first_blocker.len == 0u64 { first_blocker = "${lib}: ${msg}"; first_fix = fx.clone() }
+            ui_row(style, "fail", lib, msg, fx)
+        }
+    }
+
+    // Frontend
+    print_out("")
+    ui_heading(style, "Frontend")
+    let (host_fe_ok, nv, pv) = probe_host_frontend(pins.pnpm_version.clone())
+    if host_fe_ok {
+        ok_count = ok_count + 1u64
+        ui_row(style, "ok", "host toolchain", "node ${nv} / pnpm ${pv}", "")
+    } else if user_frontend_ok(paths.clone(), pins.clone()) {
+        ok_count = ok_count + 1u64
+        ui_row(style, "ok", "user toolchain", "node v${pins.node_version} / pnpm ${pins.pnpm_version} at ${paths.data_root}", "")
+    } else {
+        facts.host_frontend_missing = true
+        warn_count = warn_count + 1u64
+        let pin_hint: str = "pinned Node.js ${pins.node_version} and pnpm@${pins.pnpm_version}"
+        let msg: str = if nv.len > 0u64 || pv.len > 0u64 {
+            let have_n: str = if nv.len > 0u64 { nv } else { "missing" }
+            let have_p: str = if pv.len > 0u64 { pv } else { "missing" }
+            "node ${have_n} / pnpm ${have_p} (need Node >= 26 and pnpm ${pins.pnpm_version})"
+        } else {
+            "node and pnpm not found (need Node >= 26 and pnpm ${pins.pnpm_version})"
+        }
+        ui_row(style, "warn", "host toolchain", msg, "run ./scripts/dev bootstrap --native --yes to install ${pin_hint} in user space, pass --no-frontend, or use ${docker_alt}")
+    }
+    if !(opts.mode is .Native) && probe.docker_state is .Ok {
+        if docker_image_present(pins.frontend_image.clone()) {
+            ok_count = ok_count + 1u64
+            ui_row(style, "ok", "frontend image", "${pins.frontend_image} present", "")
+        } else {
+            facts.images_missing = true
+            warn_count = warn_count + 1u64
+            ui_row(style, "warn", "frontend image", "${pins.frontend_image} not built yet (frontend build will build ~456 MB)", "run ./scripts/dev setup; pass --no-frontend or install host Node/pnpm to avoid the image")
+        }
+    }
+
+    // Ports
+    print_out("")
+    ui_heading(style, "Ports")
+    if tcp_open_loopback(opts.port) {
+        facts.port_busy = true
+        warn_count = warn_count + 1u64
+        if opts.port == 1337u16 {
+            ui_row(style, "warn", "port", "1337 is already in use on 127.0.0.1 (Decky Loader or another zerodeckd)", "pass --port 1338 or stop the other daemon")
+        } else {
+            ui_row(style, "warn", "port", "${opts.port} is already in use on 127.0.0.1", "stop the other process or pass --port <N>")
+        }
+    } else {
+        ok_count = ok_count + 1u64
+        ui_row(style, "ok", "port", "${opts.port} is free on 127.0.0.1", "")
+    }
+
+    // Steam/QAM
+    print_out("")
+    ui_heading(style, "Steam/QAM")
+    let home_env: str = std.sys.Env.var("HOME") ?? "/nonexistent"
+    let cef_marker: str = "${home_env}/.steam/steam/.cef-enable-remote-debugging"
+    if is_file(cef_marker.clone()) {
+        ok_count = ok_count + 1u64
+        ui_row(style, "ok", "steam cef marker", "present (${cef_marker})", "")
+    } else {
+        facts.cef_missing = true
+        ui_row(style, "info", "steam cef marker", "absent (${cef_marker}); optional, needed for QAM", "")
+    }
+    if tcp_open_loopback(8080u16) {
+        ok_count = ok_count + 1u64
+        ui_row(style, "ok", "steam cef debugger", "127.0.0.1:8080 reachable", "")
+    } else {
+        facts.cef_missing = true
+        ui_row(style, "info", "steam cef debugger", "127.0.0.1:8080 not reachable (QAM needs Steam running with remote debugging)", "")
+    }
+
+    // Dev home
+    print_out("")
+    ui_heading(style, "Dev home")
+    match dir_writable_problem(paths.root.clone()) {
+        .None => {
+            ok_count = ok_count + 1u64
+            ui_row(style, "ok", "workspace", "${paths.root} writable", "")
+        }
+        .Some((_, detail)) => {
+            warn_count = warn_count + 1u64
+            ui_row(style, "warn", "workspace", detail, "use a checkout owned by your user or pass --home DIR")
+        }
+    }
+    match dir_writable_problem(paths.home_dir.clone()) {
+        .None => {
+            if facts.devhome_exists {
+                ok_count = ok_count + 1u64
+                ui_row(style, "ok", "dev home", "${paths.home_dir} writable", "")
+            } else {
+                facts.devhome_setup_needed = true
+                warn_count = warn_count + 1u64
+                ui_row(style, "warn", "dev home", "${paths.home_dir} not created yet", "run ./scripts/dev setup --home ${paths.home_dir}")
+            }
+        }
+        .Some((_, detail)) => {
+            facts.devhome_unwritable = true
+            fail_count = fail_count + 1u64
+            let fx: str = "pass --home DIR under a writable directory"
+            if first_blocker.len == 0u64 { first_blocker = "dev home: ${detail}"; first_fix = fx.clone() }
+            ui_row(style, "fail", "dev home", detail, fx)
+        }
+    }
+    if facts.devhome_exists {
+        let missing_bins: Vec<str> = []
+        for b in ["zerodeckd", "zerodeck", "zerodeckctl", "zd"] {
+            if !is_executable_file(std.path.join(paths.home_dir.clone(), "bin/${b}")) {
+                missing_bins.push(b.clone())
+            }
+        }
+        if missing_bins.len() == 0u64 {
+            ok_count = ok_count + 1u64
+            ui_row(style, "ok", "binaries", "zerodeckd, zerodeck, zerodeckctl and zd are executable", "")
+        } else {
+            facts.devhome_setup_needed = true
+            warn_count = warn_count + 1u64
+            ui_row(style, "warn", "binaries", "missing or not executable: ${std.text.join(missing_bins, " ")}", "run ./scripts/dev setup --home ${paths.home_dir}")
+        }
+        let env_file: str = std.path.join(paths.home_dir.clone(), "dev.env")
+        match read_text_opt(env_file) {
+            .Some(text) => {
+                if text.contains("export ZERODECK_READY_URL=") && text.contains("export ZERODECK_PYTHON_BIN=") {
+                    ok_count = ok_count + 1u64
+                    ui_row(style, "ok", "dev.env", "present with ZERODECK_READY_URL and ZERODECK_PYTHON_BIN", "")
+                } else {
+                    facts.devhome_setup_needed = true
+                    warn_count = warn_count + 1u64
+                    ui_row(style, "warn", "dev.env", "present but missing ZERODECK_READY_URL or ZERODECK_PYTHON_BIN", "rerun ./scripts/dev setup --home ${paths.home_dir} to regenerate dev.env")
+                }
+            }
+            .None => {
+                facts.devhome_setup_needed = true
+                warn_count = warn_count + 1u64
+                ui_row(style, "warn", "dev.env", "not generated yet", "run ./scripts/dev setup --home ${paths.home_dir}")
+            }
+        }
+    }
+    match dir_writable_problem(paths.cache_host.clone()) {
+        .None => {
+            ok_count = ok_count + 1u64
+            ui_row(style, "ok", "blood cache", "${paths.cache_host} writable (lock ${paths.lock_path})", "")
+        }
+        .Some((bad_path, detail)) => {
+            facts.cache_fail = true
+            facts.cache_fail_path = bad_path.clone()
+            facts.cache_under_home = path_is_under(bad_path, home_env)
+            fail_count = fail_count + 1u64
+            let fx: str = "set ZERODECK_BLOOD_CACHE=<writable-dir>"
+            if first_blocker.len == 0u64 { first_blocker = "blood cache: ${detail}"; first_fix = fx.clone() }
+            ui_row(style, "fail", "blood cache", detail, fx)
+        }
+    }
+    match free_kb_for_path(paths.home_dir.clone()) {
+        .Some(kb) => {
+            let tenths: u64 = (kb * 10u64) / 1048576u64
+            let gib: str = "${tenths / 10u64}.${tenths % 10u64}"
+            if kb < 6291456u64 {
+                warn_count = warn_count + 1u64
+                ui_row(style, "warn", "disk space", "${gib} GiB free at ${paths.home_dir} (warn below 6 GiB)", "free disk space or pass --no-frontend to skip the large frontend image")
+            } else {
+                ok_count = ok_count + 1u64
+                ui_row(style, "ok", "disk space", "${gib} GiB free at ${paths.home_dir}", "")
+            }
+        }
+        .None => {
+            warn_count = warn_count + 1u64
+            ui_row(style, "warn", "disk space", "could not determine free space at ${paths.home_dir}", "check df -h output")
+        }
+    }
+
+    // Network
+    print_out("")
+    ui_heading(style, "Network")
+    ok_count = ok_count + 1u64
+    ui_row(style, "ok", "http client", "native std.sys.Net loopback probe (no curl/wget needed)", "")
+
+    print_out("")
+    print_out(format_doctor_summary(ok_count, warn_count, fail_count))
+
+    let next: NextStep = choose_doctor_next_step(facts)
+    print_out("")
+    ui_heading(style, "Next step")
+    if next.cmd.len > 0u64 {
+        print_wrapped_out(style, next.reason, "  ", "  ")
+        print_wrapped_out(style, "Run: ${next.cmd}", "  ", "  ")
+    } else {
+        print_wrapped_out(style, next.text, "  ", "  ")
+    }
+    if next.note.len > 0u64 {
+        print_wrapped_out(style, next.note, "  ", "  ")
+    }
+    if style.color_enabled && fail_count > 0u64 && first_blocker.len > 0u64 {
+        print_out("")
+        print_wrapped_out(style, first_blocker, "${style.brand}Start here${style.reset}  ", "  ")
+        print_wrapped_out(style, first_fix, "  ", "  ")
+    }
+    if fail_count > 0u64 { EXIT_ERROR } else { EXIT_OK }
+}

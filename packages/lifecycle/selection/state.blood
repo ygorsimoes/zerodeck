@@ -49,10 +49,6 @@ pub fn can_auto_upgrade(state: SelectionState) -> bool {
     }
 }
 
-priv fn is_valid_sha256(value: str) -> bool {
-    value.len() == 64u64 && std.enc.is_lower_hex(value)
-}
-
 priv fn is_blank(s: str) -> bool {
     for i in 0u64..s.len() {
         let b = s.byte(i)

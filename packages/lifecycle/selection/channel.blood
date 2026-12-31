@@ -44,10 +44,10 @@ priv fn choose_channel(
     if !is_safe_target(rel.target) {
         return .Reason(.UnsafeTarget { target: rel.target.clone() })
     }
-    if !is_valid_sha256(rel.digest) {
+    if !primitives.is_valid_sha256(rel.digest) {
         return .Reason(.InvalidDigest { value: rel.digest.clone() })
     }
-    let .Some(cand_ver) = parse_semver(rel.version) else {
+    let .Some(cand_ver) = primitives.parse_semver(rel.version) else {
         return .Reason(.InvalidVersion { field: "version", value: rel.version.clone() })
     }
 
@@ -66,7 +66,7 @@ priv fn choose_channel(
     let installed_opt: Option<str> = if current_version.is_empty() {
         .None
     } else {
-        let .Some(inst_ver) = parse_semver(current_version) else {
+        let .Some(inst_ver) = primitives.parse_semver(current_version) else {
             return .Reason(.InvalidVersion { field: "current_version", value: current_version.clone() })
         }
         let ord = cmp_semver(cand_ver, inst_ver)
@@ -95,10 +95,10 @@ priv fn choose_channel(
     }
 
     // Clear diagnosis for `min_updater > updater_version`.
-    let .Some(req_up) = parse_semver(rel.min_updater) else {
+    let .Some(req_up) = primitives.parse_semver(rel.min_updater) else {
         return .Reason(.InvalidVersion { field: "min_updater", value: rel.min_updater.clone() })
     }
-    let .Some(cur_up) = parse_semver(backend.updater_version) else {
+    let .Some(cur_up) = primitives.parse_semver(backend.updater_version) else {
         return .Reason(.InvalidVersion { field: "updater_version", value: backend.updater_version.clone() })
     }
     if cmp_semver(req_up, cur_up) > 0i32 {

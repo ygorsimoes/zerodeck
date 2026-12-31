@@ -1,0 +1,158 @@
+/// Shared pure domain primitives used across lifecycle and release packages.
+///
+/// Kept dependency-free (`caps: []`) in `contracts` so pure packages can share the strict
+/// SemVer 2.0.0 parser, SHA-256 digest validation and saturating arithmetic without duplicating
+/// byte-level helper implementations.
+namespace primitives
+
+/// Saturating unsigned addition (`u64::MAX` on overflow).
+pub fn sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+/// Validates a 64-character lowercase hexadecimal SHA-256 digest.
+pub fn is_valid_sha256(value: str) -> bool {
+    value.len() == 64u64 && std.enc.is_lower_hex(value)
+}
+
+/// Parsed strict SemVer 2.0.0 version (`major.minor.patch[-pre][+build]`).
+@derive(Eq)
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub pre: str,
+    pub build: str,
+}
+
+priv fn parse_core_uint(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    if s.len() > 1u64 && s.byte(0u64) == 48u8 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_digit(b) {
+            return .None
+        }
+        let digit = (b - 48u8).to_u64()
+        if acc > (std.u64.MAX - digit) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + digit
+    }
+    .Some(acc)
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    std.text.is_ascii_digit(b)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 45u8
+}
+
+/// Validates a dot-separated SemVer identifier list. Prerelease numeric identifiers must not
+/// have leading zeros; build identifiers allow them (SemVer 2.0.0 §9-10).
+priv fn valid_ident_list(text: str, prerelease: bool) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let start: u64 = 0u64
+    for i in 0u64..=text.len() {
+        if i == text.len() || text.byte(i) == 46u8 {
+            if i == start {
+                return false
+            }
+            let all_digits = true
+            for j in start..i {
+                let b = text.byte(j)
+                if !is_ident_char(b) {
+                    return false
+                }
+                if !std.text.is_ascii_digit(b) {
+                    all_digits = false
+                }
+            }
+            if prerelease && all_digits && i - start > 1u64 && text.byte(start) == 48u8 {
+                return false
+            }
+            start = i + 1u64
+        }
+    }
+    true
+}
+
+/// Parses a strict SemVer 2.0.0 string after stripping an optional `+build` suffix.
+pub fn parse_semver(raw: str) -> Option<SemVer> {
+    if raw.is_empty() {
+        return .None
+    }
+    // Split optional build metadata (`+...`); only the first `+` can delimit it.
+    let end: u64 = raw.len()
+    for i in 0u64..raw.len() {
+        if raw.byte(i) == 43u8 {
+            end = i
+            break
+        }
+    }
+    let core_and_pre = raw[0u64..end].clone()
+    let build: str = if end < raw.len() {
+        let suffix = raw[(end + 1u64)..raw.len()].clone()
+        if !valid_ident_list(suffix.clone(), false) {
+            return .None
+        }
+        suffix
+    } else {
+        ""
+    }
+
+    // Split optional prerelease (`-...`); the first `-` delimits it from the core.
+    let dash: u64 = core_and_pre.len()
+    for i in 0u64..core_and_pre.len() {
+        if core_and_pre.byte(i) == 45u8 {
+            dash = i
+            break
+        }
+    }
+    let core = core_and_pre[0u64..dash].clone()
+    let pre: str = if dash < core_and_pre.len() {
+        let suffix = core_and_pre[(dash + 1u64)..core_and_pre.len()].clone()
+        if !valid_ident_list(suffix.clone(), true) {
+            return .None
+        }
+        suffix
+    } else {
+        ""
+    }
+
+    // Parse major.minor.patch (three strict numeric identifiers, no leading zeros).
+    let dot1: u64 = 0u64
+    let dot2: u64 = 0u64
+    let dots: u64 = 0u64
+    for i in 0u64..core.len() {
+        if core.byte(i) == 46u8 {
+            if dots == 0u64 {
+                dot1 = i
+            } else if dots == 1u64 {
+                dot2 = i
+            } else {
+                return .None
+            }
+            dots = dots + 1u64
+        }
+    }
+    if dots != 2u64 {
+        return .None
+    }
+    let .Some(major) = parse_core_uint(core[0u64..dot1].clone()) else { return .None }
+    let .Some(minor) = parse_core_uint(core[(dot1 + 1u64)..dot2].clone()) else { return .None }
+    let .Some(patch) = parse_core_uint(core[(dot2 + 1u64)..core.len()].clone()) else { return .None }
+    .Some(SemVer { major, minor, patch, pre, build })
+}

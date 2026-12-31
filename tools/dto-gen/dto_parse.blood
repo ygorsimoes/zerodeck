@@ -13,10 +13,6 @@ priv fn ascii_is_digit(b: u8) -> bool {
     b >= 48u8 && b <= 57u8
 }
 
-priv fn ascii_lower_byte(b: u8) -> u8 {
-    if ascii_is_upper(b) { b + 32u8 } else { b }
-}
-
 priv fn ascii_upper_byte(b: u8) -> u8 {
     if ascii_is_lower(b) { b - 32u8 } else { b }
 }
@@ -52,7 +48,7 @@ priv fn ident_words(raw: str) -> Vec<str> {
 priv fn append_word_case(mut out: std.bytes.Bytes, word: str, upper_first: bool) {
     let i: u64 = 0u64
     while i < word.len {
-        let lower: u8 = ascii_lower_byte(word.byte(i))
+        let lower: u8 = std.text.ascii_lower(word.byte(i))
         let c: u8 = if upper_first && i == 0u64 {
             ascii_upper_byte(lower)
         } else {

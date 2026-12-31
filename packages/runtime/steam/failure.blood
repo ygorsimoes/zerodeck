@@ -42,7 +42,7 @@ fn CefMachine.record_failure(mut m: CefMachine, reason: str, code: CefReasonCode
 
     m.phase = .Backoff
     m.has_next_retry = true
-    m.next_retry_at_ns = sat_add(now_ns, m.backoff_delay_ns(m.failures.len()))
+    m.next_retry_at_ns = primitives.sat_add(now_ns, m.backoff_delay_ns(m.failures.len()))
 }
 
 /// Deterministic exponential backoff capped at `retry_max_ns` with 1/8 jitter.
@@ -54,7 +54,7 @@ fn CefMachine.backoff_delay_ns(m: CefMachine, failures: u64) -> u64 {
     let base_ms = scaled / 1_000_000u64
     let span = if base_ms / 8u64 > 1u64 { base_ms / 8u64 } else { 1u64 }
     let offset = (exp * 2_654_435_761u64) % span
-    let millis = sat_add(sat_sub(base_ms, span / 2u64), offset)
+    let millis = primitives.sat_add(sat_sub(base_ms, span / 2u64), offset)
     let clamped_ms = if millis < 1u64 { 1u64 } else { millis }
     min_u64(clamped_ms * 1_000_000u64, m.timing.retry_max_ns)
 }

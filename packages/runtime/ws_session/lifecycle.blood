@@ -75,12 +75,6 @@ pub fn Session.retained_output_bytes(s: Session) -> u64 {
     s.output_bytes
 }
 
-/// Saturating addition for `u64` timestamps.
-priv fn sat_add(a: u64, b: u64) -> u64 {
-    let max = 18446744073709551615u64
-    if b > max - a { max } else { a + b }
-}
-
 priv fn min_deadline(cur: Option<u64>, candidate: u64) -> Option<u64> {
     match cur {
         .None => .Some(candidate),
@@ -100,7 +94,7 @@ priv fn min_opt_deadline(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 fn Session.ensure_clock(mut s: Session, now_ns: u64) {
     if !s.clock_started {
         s.clock_started = true
-        s.next_ping_at_ns = sat_add(now_ns, s.config.ping_interval_ns)
+        s.next_ping_at_ns = primitives.sat_add(now_ns, s.config.ping_interval_ns)
     }
 }
 
@@ -331,7 +325,7 @@ pub fn Session.begin_call(
     {
         return .Reject { reason: .TooManyQueued }
     }
-    let deadline_ns = sat_add(now_ns, s.config.awaiting_timeout_ns)
+    let deadline_ns = primitives.sat_add(now_ns, s.config.awaiting_timeout_ns)
     if s.executing.contains(id) || s.awaiting_index.contains(id) {
         if s.awaiting_len + s.join_len >= s.config.max_awaiting {
             return .Reject { reason: .TooManyPendingCalls }

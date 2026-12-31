@@ -58,9 +58,6 @@ priv fn sat_sub(a: u64, b: u64) -> u64 {
     if a < b { 0u64 } else { a - b }
 }
 
-priv fn sat_add(a: u64, b: u64) -> u64 {
-    if b > U64_MAX - a { U64_MAX } else { a + b }
-}
 
 /// Wire reply frame stored in the replay cache (independent of socket transport).
 @derive(Eq)
@@ -219,12 +216,12 @@ pub fn ReplayCache.retained_bytes(cache: ReplayCache) -> u64 {
 
 /// Maximum per-connection pending calls (`max_executing + max_waiting`).
 pub fn ReplayCache.pending_limit(cache: ReplayCache) -> u64 {
-    sat_add(cache.max_executing, cache.max_waiting)
+    primitives.sat_add(cache.max_executing, cache.max_waiting)
 }
 
 /// Current per-connection pending calls (`conn_executing + conn_waiting`).
 pub fn ReplayCache.pending_count(cache: ReplayCache) -> u64 {
-    sat_add(cache.conn_executing, cache.conn_waiting)
+    primitives.sat_add(cache.conn_executing, cache.conn_waiting)
 }
 
 /// Number of `Completed` entries currently retained (O(1)).
@@ -444,7 +441,7 @@ pub fn ReplayCache.insert_in_flight(mut cache: ReplayCache, key: DedupKey) {
             joined_waiters: 0u64,
         },
     )
-    cache.conn_waiting = sat_add(cache.conn_waiting, 1u64)
+    cache.conn_waiting = primitives.sat_add(cache.conn_waiting, 1u64)
 }
 
 /// Increments the joined-waiter count on an existing `InFlight` entry and reserves one pending
@@ -458,10 +455,10 @@ pub fn ReplayCache.add_waiter(mut cache: ReplayCache, key: DedupKey) -> bool {
         .InFlight {
             has_permit,
             leader_waiting,
-            joined_waiters: sat_add(joined_waiters, 1u64),
+            joined_waiters: primitives.sat_add(joined_waiters, 1u64),
         },
     )
-    cache.conn_waiting = sat_add(cache.conn_waiting, 1u64)
+    cache.conn_waiting = primitives.sat_add(cache.conn_waiting, 1u64)
     true
 }
 
@@ -533,8 +530,8 @@ pub fn ReplayCache.try_acquire_permit(mut cache: ReplayCache, key: DedupKey) -> 
             if leader_waiting {
                 cache.conn_waiting = sat_sub(cache.conn_waiting, 1u64)
             }
-            cache.conn_executing = sat_add(cache.conn_executing, 1u64)
-            cache.global_executing = sat_add(cache.global_executing, 1u64)
+            cache.conn_executing = primitives.sat_add(cache.conn_executing, 1u64)
+            cache.global_executing = primitives.sat_add(cache.global_executing, 1u64)
             true
         }
         .Completed { .. } => false,
@@ -573,7 +570,7 @@ priv fn ReplayCache.store_completed(
         }
     }
     let seq = cache.next_seq
-    cache.next_seq = sat_add(cache.next_seq, 1u64)
+    cache.next_seq = primitives.sat_add(cache.next_seq, 1u64)
     let _ = cache.completed.insert(
         key.clone(),
         .Completed {
@@ -588,7 +585,7 @@ priv fn ReplayCache.store_completed(
         seq,
         bytes: reply_bytes,
     })
-    cache.cache_bytes = sat_add(sat_sub(cache.cache_bytes, old_bytes), reply_bytes)
+    cache.cache_bytes = primitives.sat_add(sat_sub(cache.cache_bytes, old_bytes), reply_bytes)
     cache.enforce_capacity()
 }
 
@@ -613,7 +610,7 @@ pub fn ReplayCache.complete(
 
     match cache.in_flight.remove(key.clone()) {
         .Some(.InFlight { has_permit, leader_waiting, joined_waiters }) => {
-            let waiters_to_notify = sat_add(
+            let waiters_to_notify = primitives.sat_add(
                 if leader_waiting { 1u64 } else { 0u64 },
                 joined_waiters,
             )

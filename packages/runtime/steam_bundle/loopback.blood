@@ -23,9 +23,6 @@ pub struct LoopbackEndpoint {
     pub path: str,
 }
 
-priv fn is_ascii_digit(b: u8) -> bool {
-    b >= 0x30u8 && b <= 0x39u8
-}
 
 priv fn eq_ascii_ci_bytes(a: [u8], b: [u8]) -> bool {
     if a.len() != b.len() {
@@ -49,7 +46,7 @@ priv fn parse_port_u16(raw: [u8]) -> Option<u16> {
     let i: u64 = 0u64
     while i < raw.len() {
         let b = raw[i]
-        if !is_ascii_digit(b) {
+        if !std.text.is_ascii_digit(b) {
             return .None
         }
         val = val * 10u64 + (b - 0x30u8).to_u64()
@@ -73,7 +70,7 @@ priv fn parse_ipv4_loopback(host: [u8]) -> Option<LoopbackHostKind> {
         let val: u64 = 0u64
         while i < host.len() && host[i] != 0x2Eu8 {
             let b = host[i]
-            if !is_ascii_digit(b) || digits >= 3u64 {
+            if !std.text.is_ascii_digit(b) || digits >= 3u64 {
                 return .None
             }
             val = val * 10u64 + (b - 0x30u8).to_u64()

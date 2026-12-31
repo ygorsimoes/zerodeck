@@ -139,8 +139,8 @@ pub fn Session.poll(mut s: Session, now_ns: u64) -> Vec<Action> {
     // Send at most one ping at a time when the interval elapses.
     if !s.awaiting_pong && now_ns >= s.next_ping_at_ns {
         s.awaiting_pong = true
-        s.pong_deadline_ns = sat_add(now_ns, s.config.pong_timeout_ns)
-        s.next_ping_at_ns = sat_add(now_ns, s.config.ping_interval_ns)
+        s.pong_deadline_ns = primitives.sat_add(now_ns, s.config.pong_timeout_ns)
+        s.next_ping_at_ns = primitives.sat_add(now_ns, s.config.ping_interval_ns)
         actions.push(.SendPing {
             frame: write_frame_raw(.Ping, true, false, [0u8, 0u8, 0u8, 0u8], b""),
         })

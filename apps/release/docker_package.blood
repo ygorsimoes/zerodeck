@@ -370,13 +370,12 @@ priv fn pkg_stage_manual(
         }
     }
 
-    let docs_copy: [[str; 2]; 20] = [
+    let docs_copy: [[str; 2]; 19] = [
         ["deploy/update/ARCHIVE-README.md.in", "README.md"],
         ["deploy/update/ARCHIVE-DOCS-README.md.in", "docs/README.md"],
         ["docs/guides/steamdeck.md", "docs/guides/steamdeck.md"],
         ["docs/guides/quickstart.md", "docs/guides/quickstart.md"],
         ["docs/guides/troubleshooting.md", "docs/guides/troubleshooting.md"],
-        ["docs/guides/development.md", "docs/guides/development.md"],
         ["docs/architecture/compatibility-matrix.md", "docs/architecture/compatibility-matrix.md"],
         ["docs/architecture/threat-model.md", "docs/architecture/threat-model.md"],
         ["docs/architecture/wire-protocol.md", "docs/architecture/wire-protocol.md"],
@@ -399,6 +398,25 @@ priv fn pkg_stage_manual(
             0o644u32,
         )?
     }
+    // The performance budgets live at docs/architecture/performance-budget.md in the repository
+    // and at docs/PERFORMANCE.md in the manual archive; rewrite the guide link to match.
+    let dev_guide_src: str = pkg_join_root(opts.root, "docs/guides/development.md")
+    let dev_guide_text: str = try {
+        std.sys.Fs.read_text(dev_guide_src.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot read ${dev_guide_src}: ${kind}"),
+        std.Malformed { .. } => return .Err("${dev_guide_src} is not UTF-8"),
+    }
+    let archive_dev_guide: str = dev_guide_text.replace(
+        "](../architecture/performance-budget.md)",
+        "](../PERFORMANCE.md)",
+    )
+    let archive_dev_guide_bytes: [u8] = archive_dev_guide
+    let _ = pkg_write_file(
+        path_join(stage, "docs/guides/development.md"),
+        archive_dev_guide_bytes,
+        0o644u32,
+    )?
     // The maintainer runbook lives at deploy/update/RELEASE.md in the repository and at
     // docs/RELEASE.md in the archive. Ship both repo-relative and archive-relative copies so the
     // Steam Deck guide's link resolves unchanged, and rewrite the two repo-relative guide links in

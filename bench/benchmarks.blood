@@ -1,0 +1,36 @@
+/// Pure microbenchmarks for the non-gating `blood bench` lane (`just bench-compare`).
+///
+/// These entries measure client-to-daemon `/ws` JSON parsing without touching the network or the
+/// daemon, so they run in any Blood image and support `--save`/`--compare` baselines. End-to-end
+/// startup, idle PSS and live RPC measurements remain in the `zerodeck-bench` suite.
+namespace bench
+
+priv const BENCH_CALL_MESSAGE: str = "{\"type\": 0, \"id\": 1, \"route\": \"loader/get_plugins\", \"args\": []}"
+
+priv const BENCH_FULL_SYNC_MESSAGE: str = "{\"type\": 4, \"messages\": [{\"type\": 0, \"id\": 7, \"route\": \"utilities/ping\", \"args\": []}, {\"type\": 0, \"id\": 8, \"route\": \"loader/get_plugins\", \"args\": []}, {\"type\": 0, \"id\": 9, \"route\": \"loader/call_plugin_method\", \"args\": [\"bench-echo-01\", \"echo\", {\"nonce\": 9, \"pad\": \"0123456789abcdef0123456789abcdef0123456789abcdef\"}]}]}"
+
+/// Microbenchmark: parse and materialize a representative `/ws` `CALL` client frame.
+pub fn bench_wire_call_parse(mut b: std.perf.Bencher) -> u64 {
+    let parsed_ok: u64 = 0u64
+    while b.step() {
+        let parsed = contracts.wire.parse_client_message(BENCH_CALL_MESSAGE)
+        let ok: bool = std.bool.black_box(parsed.is_ok())
+        if ok {
+            parsed_ok = parsed_ok + 1u64
+        }
+    }
+    parsed_ok
+}
+
+/// Microbenchmark: parse a representative `/ws` `FULL_SYNC` client frame with three calls.
+pub fn bench_wire_full_sync_parse(mut b: std.perf.Bencher) -> u64 {
+    let parsed_ok: u64 = 0u64
+    while b.step() {
+        let parsed = contracts.wire.parse_client_message(BENCH_FULL_SYNC_MESSAGE)
+        let ok: bool = std.bool.black_box(parsed.is_ok())
+        if ok {
+            parsed_ok = parsed_ok + 1u64
+        }
+    }
+    parsed_ok
+}

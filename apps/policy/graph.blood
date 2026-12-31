@@ -269,7 +269,7 @@ priv fn g_rules() -> GraphRuleSet {
         g_set("packages/platform/notify", gp_str_list(["Fs"])),
         g_set("packages/platform/processes", gp_str_list(["Fs", "Clock", "Process"])),
         g_set("packages/platform/tls_native", gp_str_list([
-            "Net", "Clock", "Fs", "Process", "Random", "Scheduler",
+            "Net", "Clock", "Fs", "Process", "Scheduler",
         ])),
         g_set("packages/terminal", gp_str_list(["Fs"])),
     ]

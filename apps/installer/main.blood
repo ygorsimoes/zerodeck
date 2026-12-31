@@ -1002,7 +1002,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, s
     let verbose = verbose_requested(args.view_of())
     let theme = process_theme(no_color_requested(args.view_of()))
     let width = process_width()
-    provide { dns_native.DnsHost, dns_native.NativeDns, gateway_fetch.SystemResolver, tls_native.TlsHost, tls_native.NativeTls, trust_crypto.SodiumHost } {
+    provide { gateway_fetch.NativeTransport, trust_crypto.SodiumHost } {
     match parse(args) {
         .Err(err) => {
             match err.kind {

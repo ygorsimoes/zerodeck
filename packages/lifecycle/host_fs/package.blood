@@ -1,7 +1,9 @@
 /// `host_fs`: filesystem, process and clock adapters for the pure `host` transaction machine.
 ///
-/// The capability ceiling is the exact set the host transaction needs: filesystem writes and
-/// metadata (`Fs`), `systemctl` execution (`Process`), and wall-clock timestamps (`Clock`).
+/// The capability ceiling covers filesystem writes and metadata (`Fs`), `systemctl` execution
+/// (`Process`), and wall-clock timestamps (`Clock`). `Env` is mirrored from `storage`'s declared
+/// `caps` because Blood 0.0.28 requires owning caps and Dep edges to cover every capability
+/// declared by a dependency (`host_fs` itself does not call `std.sys.Env` in production).
 /// Ownership policy comes from pure `storage_pure` decisions; no crypto, network, TLS or FFI is
 /// used here.
 Package {

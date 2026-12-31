@@ -111,7 +111,8 @@ RUN ln -s usr/lib /opt/glibc-sysroot/lib \
     && chmod 0755 /opt/glibc-sysroot/bin/clang \
     && chmod -R a+rX /opt/glibc-sysroot
 
-# Download and install Blood with fail-closed SHA-256 verification (including share/migrations for blood rewrite --to).
+# Download and install Blood with fail-closed SHA-256 verification (including share/migrations for
+# blood rewrite --to and share/guide for blood guide).
 RUN set -eu; . /tmp/blood-toolchain.env; \
     arch="$(dpkg --print-architecture)" \
     && case "${arch}" in \
@@ -137,6 +138,10 @@ RUN set -eu; . /tmp/blood-toolchain.env; \
     && if [ -d "${src_root}/share/migrations" ]; then \
         mkdir -p /opt/blood/share/blood \
         && cp -a "${src_root}/share/migrations" /opt/blood/share/blood/migrations; \
+    fi \
+    && if [ -d "${src_root}/share/guide" ]; then \
+        mkdir -p /opt/blood/share/blood \
+        && cp -a "${src_root}/share/guide" /opt/blood/share/blood/guide; \
     fi \
     && if [ -f "${src_root}/LICENSE" ]; then install -m 0644 "${src_root}/LICENSE" /opt/blood/LICENSE; fi \
     && if [ -f "${src_root}/THIRD-PARTY-NOTICES.md" ]; then install -m 0644 "${src_root}/THIRD-PARTY-NOTICES.md" /opt/blood/THIRD-PARTY-NOTICES.md; fi \

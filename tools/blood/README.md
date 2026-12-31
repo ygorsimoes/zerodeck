@@ -66,10 +66,17 @@ if [ -d "$src_root/share/migrations" ]; then
   mkdir -p "$prefix/share/blood"
   cp -a "$src_root/share/migrations" "$prefix/share/blood/migrations"
 fi
+if [ -d "$src_root/share/guide" ]; then
+  mkdir -p "$prefix/share/blood"
+  cp -a "$src_root/share/guide" "$prefix/share/blood/guide"
+fi
 export PATH="$prefix/bin:$PATH"
 export BLOOD_STD_STORE="$prefix/std-store"
 blood --version
 ```
+
+Both `share/migrations` (for `blood rewrite --to`) and `share/guide` (for `blood guide`) are copied
+into `$prefix/share/blood` so the user-space install matches the release archive.
 
 Add `export PATH="$HOME/.local/blood/bin:$PATH"` and
 `export BLOOD_STD_STORE="$HOME/.local/blood/std-store"` to your shell profile so every shell sees

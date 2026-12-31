@@ -539,6 +539,11 @@ bootstrap_install_user_blood() {
     rm -rf "${DATA_ROOT}/share/blood/migrations"
     cp -a "${src_root}/share/migrations" "${DATA_ROOT}/share/blood/migrations" || true
   fi
+  if [[ -d "${src_root}/share/guide" ]]; then
+    mkdir -p "${DATA_ROOT}/share/blood"
+    rm -rf "${DATA_ROOT}/share/blood/guide"
+    cp -a "${src_root}/share/guide" "${DATA_ROOT}/share/blood/guide" || true
+  fi
   if [[ -f "${src_root}/LICENSE" ]]; then install -m 0644 "${src_root}/LICENSE" "${DATA_ROOT}/LICENSE" || true; fi
   if [[ -f "${src_root}/THIRD-PARTY-NOTICES.md" ]]; then install -m 0644 "${src_root}/THIRD-PARTY-NOTICES.md" "${DATA_ROOT}/THIRD-PARTY-NOTICES.md" || true; fi
   rm -rf "${tmp}"

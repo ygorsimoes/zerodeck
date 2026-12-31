@@ -360,8 +360,9 @@ pub fn current_username() -> str needs { std.sys.Env, std.sys.Process } {
     "user"
 }
 
-/// Probes `blood` on `PATH`, user-space Blood, and Docker availability.
-pub fn probe_runtime(pins: ToolchainPins, paths: DevPaths) -> RuntimeProbe needs {
+/// Probes `blood` on `PATH`, user-space Blood, and Docker availability (skipping Docker in
+/// `--native` mode so native invocations never shell out to `docker`).
+pub fn probe_runtime_for_mode(mode: RuntimeMode, pins: ToolchainPins, paths: DevPaths) -> RuntimeProbe needs {
     std.sys.Env, std.sys.Fs, std.sys.Process
 } {
     let blood_state: BloodState = .Missing
@@ -411,30 +412,36 @@ pub fn probe_runtime(pins: ToolchainPins, paths: DevPaths) -> RuntimeProbe needs
     }
     let docker_cli: bool = false
     let docker_state: DockerState = .Missing
-    let docker_detail: str = "docker CLI not found on PATH"
-    match std.sys.which("docker", .BinaryOnly) {
-        .Some(d_bin) => {
-            docker_cli = true
-            match run_captured(d_bin, ["info"], .None) {
-                .Ok((rc, out, err)) => {
-                    let combined: str = if out.len > 0u64 && err.len > 0u64 {
-                        "${out}\n${err}"
-                    } else if out.len > 0u64 {
-                        out
-                    } else {
-                        err
+    let docker_detail: str = if mode is .Native {
+        "skipped in --native mode"
+    } else {
+        "docker CLI not found on PATH"
+    }
+    if !(mode is .Native) {
+        match std.sys.which("docker", .BinaryOnly) {
+            .Some(d_bin) => {
+                docker_cli = true
+                match run_captured(d_bin, ["info"], .None) {
+                    .Ok((rc, out, err)) => {
+                        let combined: str = if out.len > 0u64 && err.len > 0u64 {
+                            "${out}\n${err}"
+                        } else if out.len > 0u64 {
+                            out
+                        } else {
+                            err
+                        }
+                        let (st, det) = classify_docker_output(rc, combined)
+                        docker_state = st
+                        docker_detail = det
                     }
-                    let (st, det) = classify_docker_output(rc, combined)
-                    docker_state = st
-                    docker_detail = det
-                }
-                .Err(e) => {
-                    docker_state = .Error
-                    docker_detail = e
+                    .Err(e) => {
+                        docker_state = .Error
+                        docker_detail = e
+                    }
                 }
             }
+            .None => {}
         }
-        .None => {}
     }
     RuntimeProbe {
         blood_state,
@@ -445,6 +452,13 @@ pub fn probe_runtime(pins: ToolchainPins, paths: DevPaths) -> RuntimeProbe needs
         docker_detail,
         docker_cli,
     }
+}
+
+/// Probes `blood` on `PATH`, user-space Blood, and Docker availability.
+pub fn probe_runtime(pins: ToolchainPins, paths: DevPaths) -> RuntimeProbe needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process
+} {
+    probe_runtime_for_mode(.Auto, pins, paths)
 }
 
 /// True when `path` exists as a directory (following symlinks).
@@ -479,9 +493,8 @@ pub fn docker_image_present(image: str) -> bool needs { std.sys.Process } {
     }
 }
 
-/// Checks whether a development header (`openssl/ssl.h`, `sodium.h`) exists in standard,
-/// multiarch or `pkg-config` include directories.
-pub fn header_present(rel: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+/// Collects C header search directories once (standard, multiarch and `pkg-config` include dirs).
+pub fn header_search_dirs() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let dirs: Vec<str> = ["/usr/include", "/usr/local/include"]
     match (try std.sys.Fs.list("/usr/include")) {
         .Ok(entries) => {
@@ -509,12 +522,24 @@ pub fn header_present(rel: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys
         }
         .None => {}
     }
+    dirs
+}
+
+/// Checks whether a header relative path exists under any directory in `dirs`.
+pub fn header_present_in(dirs: [str], rel: str) -> bool needs { std.sys.Fs } {
     for dir in dirs {
         if is_file("${dir}/${rel}") {
             return true
         }
     }
     false
+}
+
+/// Checks whether a development header (`openssl/ssl.h`, `sodium.h`) exists in standard,
+/// multiarch or `pkg-config` include directories.
+pub fn header_present(rel: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let dirs: Vec<str> = header_search_dirs()
+    header_present_in(dirs.view_of(), rel)
 }
 
 /// Checks whether a runtime shared library (`libssl.so.3`, `libcrypto.so.3`, `libsodium.so.23`)
@@ -701,6 +726,27 @@ pub fn dir_writable_problem(path_in: str) -> Option<(str, str)> needs { std.sys.
         }
     }
     .None
+}
+
+/// Returns the filesystem device id (`stat -c %d`) for `path_in` or its closest existing ancestor.
+pub fn path_device(path_in: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let existing: str = normalize_lexical_path(path_in)
+    while true {
+        match (try std.sys.Fs.stat(existing.clone())) {
+            .Ok(_) => break,
+            .Err(_) => {
+                let p: str = parent_dir(existing.clone())
+                if p == existing {
+                    break
+                }
+                existing = p
+            }
+        }
+    }
+    match run_captured("stat", ["-c", "%d", existing], .None) {
+        .Ok((0i32, out, _)) => std.text.trim(out),
+        _ => "",
+    }
 }
 
 /// Returns free KiB for the filesystem containing `path_in`, or `None` if unavailable.

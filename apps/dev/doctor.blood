@@ -231,6 +231,17 @@ pub fn choose_doctor_next_step(f: DoctorFacts) -> NextStep {
     }
 }
 
+/// Formats KiB as GiB with one decimal place (e.g. `1048576` -> `"1.0"`).
+pub fn format_gib_one_decimal(kb: u64) -> str {
+    let tenths: u64 = (kb * 10u64) / 1048576u64
+    "${tenths / 10u64}.${tenths % 10u64}"
+}
+
+/// True when available KiB is below the 6 GiB developer warning threshold.
+pub fn disk_space_low(kb: u64) -> bool {
+    kb < 6291456u64
+}
+
 /// Runs the grouped developer diagnostics report and returns `EXIT_OK` or `EXIT_ERROR`.
 pub fn run_doctor(
     style: TermStyle,
@@ -244,7 +255,7 @@ pub fn run_doctor(
     let first_blocker: str = ""
     let first_fix: str = ""
     let username: str = current_username()
-    let probe: RuntimeProbe = probe_runtime(pins.clone(), paths.clone())
+    let probe: RuntimeProbe = probe_runtime_for_mode(opts.mode, pins.clone(), paths.clone())
     let res: RuntimeResolution = decide_runtime(opts.mode, pins.blood_version.clone(), probe.clone(), username.clone())
     let docker_alt: str = if probe.docker_cli { "--docker or a Distrobox container" } else { "a Docker or Distrobox container" }
     let native_needed: bool = res.ok && res.runtime == "native"
@@ -505,8 +516,9 @@ pub fn run_doctor(
             }
         }
     }
+    let header_dirs: Vec<str> = header_search_dirs()
     for (pkg, rel) in [("libssl-dev", "openssl/ssl.h"), ("libsodium-dev", "sodium.h")] {
-        if header_present(rel) {
+        if header_present_in(header_dirs.view_of(), rel) {
             ok_count = ok_count + 1u64
             ui_row(style, "ok", pkg, "headers present (${rel})", "")
         } else {
@@ -707,11 +719,11 @@ pub fn run_doctor(
             ui_row(style, "fail", "blood cache", detail, fx)
         }
     }
+    let home_dev: str = path_device(paths.home_dir.clone())
     match free_kb_for_path(paths.home_dir.clone()) {
         .Some(kb) => {
-            let tenths: u64 = (kb * 10u64) / 1048576u64
-            let gib: str = "${tenths / 10u64}.${tenths % 10u64}"
-            if kb < 6291456u64 {
+            let gib: str = format_gib_one_decimal(kb)
+            if disk_space_low(kb) {
                 warn_count = warn_count + 1u64
                 ui_row(style, "warn", "disk space", "${gib} GiB free at ${paths.home_dir} (warn below 6 GiB)", "free disk space or pass --no-frontend to skip the large frontend image")
             } else {
@@ -722,6 +734,32 @@ pub fn run_doctor(
         .None => {
             warn_count = warn_count + 1u64
             ui_row(style, "warn", "disk space", "could not determine free space at ${paths.home_dir}", "check df -h output")
+        }
+    }
+    for (extra_label, extra_path) in [("data", paths.data_root.clone()), ("cache", paths.cache_host.clone())] {
+        if extra_path.len == 0u64 || extra_path == paths.home_dir {
+            continue
+        }
+        let extra_dev: str = path_device(extra_path.clone())
+        if home_dev.len == 0u64 || extra_dev.len == 0u64 || extra_dev == home_dev {
+            continue
+        }
+        let row_label: str = "disk space ${extra_label}"
+        match free_kb_for_path(extra_path.clone()) {
+            .Some(kb) => {
+                let gib: str = format_gib_one_decimal(kb)
+                if disk_space_low(kb) {
+                    warn_count = warn_count + 1u64
+                    ui_row(style, "warn", row_label, "${gib} GiB free at ${extra_path} (warn below 6 GiB)", "free disk space or pass --no-frontend to skip the large frontend image")
+                } else {
+                    ok_count = ok_count + 1u64
+                    ui_row(style, "ok", row_label, "${gib} GiB free at ${extra_path}", "")
+                }
+            }
+            .None => {
+                warn_count = warn_count + 1u64
+                ui_row(style, "warn", row_label, "could not determine free space at ${extra_path}", "check df -h output")
+            }
         }
     }
 

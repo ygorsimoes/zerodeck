@@ -135,14 +135,14 @@ priv fn read_entry_bytes(zr: ZipReader, index: u64, step: u64) -> Vec<u8>
     out
 }
 
-priv fn rejected_unsafe_path(path: str) -> bool needs { std.sys.Fs } {
+priv fn rejected_unsafe_path(path: str) -> bool needs { std.sys.Fs, std.test.Asserts } {
     try {
         let zr = ZipReader.open(path)?
         defer ZipReader.close(move zr)
         false
     } catch {
         ZipError.UnsafePath { .. } => true,
-        _ => false,
+        _ => { std.test.fail_msg("unexpected archive error"); false },
     }
 }
 
@@ -211,7 +211,7 @@ test "zip rejects a wrong CRC-32 on stored and deflated entries" {
             false
         } catch {
             ZipError.CrcMismatch { .. } => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert saw_crc
 
@@ -225,7 +225,7 @@ test "zip rejects a wrong CRC-32 on stored and deflated entries" {
             false
         } catch {
             ZipError.CrcMismatch { .. } => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert saw_crc2
     }
@@ -249,7 +249,7 @@ test "zip reports truncated payload and oversized actual output" {
             false
         } catch {
             ZipError.Truncated => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert rejected
 
@@ -273,7 +273,7 @@ test "zip reports truncated payload and oversized actual output" {
             false
         } catch {
             ZipError.SizeMismatch { .. } => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert saw_size
     }
@@ -300,7 +300,7 @@ test "zip handles comments, zero entries, absent EOCD and duplicate names" {
             false
         } catch {
             ZipError.EntryOutOfRange { .. } => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert bad_index
 
@@ -314,7 +314,7 @@ test "zip handles comments, zero entries, absent EOCD and duplicate names" {
             false
         } catch {
             ZipError.MissingEocd => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert missing
 
@@ -373,7 +373,7 @@ test "zip rejects every Zip-Slip form and symlinks" {
             false
         } catch {
             ZipError.SymlinkEntry { .. } => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert saw_symlink
     }
@@ -397,7 +397,7 @@ test "zip enforces archive, entry-count, entry-size and total-size limits" {
             false
         } catch {
             ZipError.TooManyEntries { .. } => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert too_many
 
@@ -407,7 +407,7 @@ test "zip enforces archive, entry-count, entry-size and total-size limits" {
             false
         } catch {
             ZipError.ArchiveTooLarge { .. } => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert too_large
 
@@ -417,7 +417,7 @@ test "zip enforces archive, entry-count, entry-size and total-size limits" {
             false
         } catch {
             ZipError.EntryTooLarge { .. } => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert entry_large
 
@@ -427,7 +427,7 @@ test "zip enforces archive, entry-count, entry-size and total-size limits" {
             false
         } catch {
             ZipError.TotalTooLarge { .. } => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert total_large
     }
@@ -458,7 +458,8 @@ test "zip reader never returns an entry path outside the jail for fuzzed names" 
                 ZipReader.close(move zr)
                 all_ok
             } catch {
-                _ => true,
+                ZipError.MissingEocd | ZipError.Truncated | ZipError.Malformed | ZipError.UnsupportedZip64 | ZipError.UnsupportedMultiDisk | ZipError.Encrypted | ZipError.UnsupportedFlags { .. } | ZipError.UnsupportedCompression { .. } | ZipError.InvalidName | ZipError.UnsafePath { .. } | ZipError.SymlinkEntry { .. } | ZipError.TooManyEntries { .. } | ZipError.ArchiveTooLarge { .. } | ZipError.EntryTooLarge { .. } | ZipError.TotalTooLarge { .. } | ZipError.HeaderMismatch { .. } | ZipError.EntryOutOfRange { .. } | ZipError.CrcMismatch { .. } | ZipError.SizeMismatch { .. } | ZipError.CorruptDeflate | ZipError.DeflateLimit => true,
+                std.sys.IoError { .. } => { std.test.fail_msg("unexpected IoError while opening fuzzed ZIP"); false },
             }
             assert safe
         }
@@ -551,7 +552,7 @@ test "zip central-directory parser never exposes an entry outside the jail for t
             .Err(_) => true,
             .Ok(_) => false,
         },
-        _ => false,
+        _ => { std.test.fail_msg("unexpected archive error"); false },
     }
     assert safe
 }
@@ -569,7 +570,8 @@ test "zip open refuses symlinks to valid archives" {
             defer ZipReader.close(move zr)
             false
         } catch {
-            _ => true,
+            std.sys.IoError { .. } => true,
+            _ => { std.test.fail_msg("expected symlink open to fail with IoError"); false },
         }
         assert refused
     }

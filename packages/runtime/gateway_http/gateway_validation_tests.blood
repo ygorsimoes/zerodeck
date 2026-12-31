@@ -104,7 +104,7 @@ test "fetch route accepts a 2 MiB request body (route cap 16 MiB overrides react
             let s = GatewayServer.open(gv_fetch_server_cfg(), gv_fetch_cfg(), queue)?
             .Some(move s)
         } catch {
-            _ => .None,
+            _ => { std.test.fail_msg("gateway server open failed"); .None },
         }
         let .Some(server) = move server_opt else {
             assert false
@@ -130,7 +130,7 @@ test "fetch route still rejects 16 MiB + 1 before reading the body" {
             let s = GatewayServer.open(gv_fetch_server_cfg(), gv_fetch_cfg(), queue)?
             .Some(move s)
         } catch {
-            _ => .None,
+            _ => { std.test.fail_msg("gateway server open failed"); .None },
         }
         let .Some(server) = move server_opt else {
             assert false

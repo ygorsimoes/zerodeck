@@ -190,7 +190,7 @@ test "tar rejects symlinks and hardlinks like release staging" {
             false
         } catch {
             TarError.LinkRejected { .. } => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert saw_link
 
@@ -205,7 +205,7 @@ test "tar rejects symlinks and hardlinks like release staging" {
             false
         } catch {
             TarError.LinkRejected { .. } => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert saw_symlink
     }
@@ -232,7 +232,7 @@ test "tar rejects device, FIFO and sparse entries" {
             } catch {
                 TarError.UnsupportedType { .. } => true,
                 TarError.SparseRejected { .. } => true,
-                _ => false,
+                _ => { std.test.fail_msg("unexpected archive error"); false },
             }
             assert rejected
             idx += 1u64
@@ -255,7 +255,7 @@ test "tar rejects duplicate entries, traversal and group-writable modes" {
             false
         } catch {
             TarError.DuplicateEntry { .. } => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert dup_rejected
 
@@ -269,7 +269,7 @@ test "tar rejects duplicate entries, traversal and group-writable modes" {
             false
         } catch {
             TarError.UnsafePath { .. } => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert trav_rejected
 
@@ -283,7 +283,7 @@ test "tar rejects duplicate entries, traversal and group-writable modes" {
             false
         } catch {
             TarError.InsecureMode { .. } => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert mode_rejected
     }
@@ -331,7 +331,7 @@ test "tar gzip streams files and rejects a truncated gzip trailer" {
         } catch {
             TarError.Truncated => true,
             TarError.GzipChecksum => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert saw_truncated
     }
@@ -374,7 +374,7 @@ test "tar bounds trailing gzip drain by decompressed byte budget" {
             false
         } catch {
             TarError.TotalTooLarge { .. } => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert bounded
     }
@@ -432,7 +432,8 @@ test "tar open refuses symlinks, from_fd survives path swap, and allow_writable_
             defer TarReader.close(move r)
             false
         } catch {
-            _ => true,
+            std.sys.IoError { .. } => true,
+            _ => { std.test.fail_msg("expected symlink open to fail with IoError"); false },
         }
         assert refused_link
 
@@ -444,7 +445,7 @@ test "tar open refuses symlinks, from_fd survives path swap, and allow_writable_
             false
         } catch {
             TarError.InsecureMode { .. } => true,
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert rejected_mode
 
@@ -544,7 +545,7 @@ test "tar content survives chunk boundaries and random read steps" {
             try {
                 tar_chunk_probe(path.clone(), size_a, size_b, step, seed)?
             } catch {
-                _ => false,
+                _ => { std.test.fail_msg("unexpected archive error"); false },
             }
         }
     }
@@ -566,7 +567,7 @@ test "seeded tar chunk-boundary archive fuzz" (seed: u64, word: u64) {
         let ok = try {
             tar_chunk_probe(path.clone(), size_a, size_b, step, seed % 1000u64)?
         } catch {
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert ok
     }
@@ -596,7 +597,7 @@ test "tar mapped errors preserve offending entry path and typeflag" {
                     assert got == flag
                     true
                 }
-                _ => false,
+                _ => { std.test.fail_msg("unexpected archive error"); false },
             }
             assert saw
             idx += 1u64
@@ -616,7 +617,7 @@ test "tar mapped errors preserve offending entry path and typeflag" {
                 assert name == "sparse.bin"
                 true
             }
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert saw_sparse
 
@@ -635,7 +636,7 @@ test "tar mapped errors preserve offending entry path and typeflag" {
                 assert path == "same.txt"
                 true
             }
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert saw_dup
 
@@ -653,7 +654,7 @@ test "tar mapped errors preserve offending entry path and typeflag" {
                 assert path == "big.bin"
                 true
             }
-            _ => false,
+            _ => { std.test.fail_msg("unexpected archive error"); false },
         }
         assert saw_big
     }

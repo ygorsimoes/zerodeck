@@ -192,7 +192,7 @@ test "P1-09 GatewayServer cancels pending_fetches and caps live DNS jobs past ma
             let s = GatewayServer.open(w4_server_cfg(4u64), w4_fetch_cfg(), queue)?
             .Some(move s)
         } catch {
-            _ => .None,
+            _ => { std.test.fail_msg("gateway server open failed"); .None },
         }
         let .Some(server) = move server_opt else {
             assert false

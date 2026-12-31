@@ -391,6 +391,7 @@ priv fn upgrade_ws(
 priv fn open_test_server(
     queue: gateway_http.WsDetachQueue,
 ) -> Option<gateway_http.GatewayServer> needs {
+    std.test.Asserts,
     gateway_http.PluginAssetLoader,
     gateway_http.GatewayBackend,
     gateway_fetch.HostResolver,
@@ -404,8 +405,7 @@ priv fn open_test_server(
         let s = gateway_http.GatewayServer.open(test_server_cfg(16u64, 12000u64), test_gateway_cfg("integration-test", "it-invocation", IT_AUTH, true, false), queue)?
         .Some(move s)
     } catch {
-        std.sys.IoError { .. } => .None,
-        _ => .None,
+        _ => { std.test.fail_msg("gateway test server open failed"); .None },
     }
     opened
 }

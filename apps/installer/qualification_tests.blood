@@ -53,7 +53,7 @@ fn qt_free_port() -> u16 needs { std.sys.Net } {
     let l_opt: Option<std.os.Fd> = try {
         .Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?)
     } catch {
-        err => .None,
+        std.sys.IoError { .. } => .None,
     }
     let .Some(l) = l_opt else { return 0u16 }
     let p_res = try std.sys.Net.local_port(l)

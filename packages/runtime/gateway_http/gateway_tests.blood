@@ -1032,7 +1032,7 @@ test "GatewayServer streams >16 MiB /fetch response and handles a slow client" {
             let s = GatewayServer.open(srv_cfg, gw_cfg, queue)?
             .Some(move s)
         } catch {
-            _ => .None
+            _ => { std.test.fail_msg("gateway server open failed"); .None }
         }
         let .Some(server) = move server_opt else {
             assert false

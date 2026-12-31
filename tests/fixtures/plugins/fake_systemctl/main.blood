@@ -1,0 +1,129 @@
+/// Native Blood port of `tests/fixtures/plugins/fake_systemctl.py` (EXT-11).
+///
+/// Resolves the fake state root from `ZERODECK_FAKE_ROOT` or `<self_path>.root`.
+/// On `start ... zerodeck-admin.service`, validates `state/admin-apply.env` and
+/// `state/admin-plan.json`, then records a succeeded `state/admin-operation.json`.
+namespace fake_systemctl
+
+priv fn die(msg: str) needs { std.sys.Stdio, std.sys.Process } {
+    std.sys.Stdio.eprintln(msg)
+    std.sys.Process.exit(1u8)
+}
+
+priv fn now_secs() -> i64 needs { std.sys.Clock } {
+    let ns: i64 = std.time.wall_ns()
+    if ns <= 0i64 { 0i64 } else { ns / 1_000_000_000i64 }
+}
+
+priv fn slice_contains(items: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == needle {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn resolve_root() -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if std.sys.Env.var("ZERODECK_FAKE_ROOT") is .Some(env_root) {
+        let trimmed: str = env_root.trim()
+        if trimmed.len() > 0u64 {
+            return .Some(trimmed)
+        }
+    }
+    let self_bin: str = match (try std.sys.Process.self_path()) {
+        .Ok(p) => p,
+        .Err(_) => return .None,
+    }
+    let root_file: str = "${self_bin}.root"
+    let root_opt: Option<str> = try std.sys.Fs.read_text(root_file)
+    match root_opt {
+        .Some(text) => {
+            let trimmed: str = text.trim()
+            if trimmed.len() > 0u64 { .Some(trimmed) } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let args: Vec<str> = std.os.args()
+    if args.len() >= 3u64 && args[0u64] == "start" && slice_contains(args.view_of(), "zerodeck-admin.service") {
+        let root: str = match resolve_root() {
+            .Some(r) => r,
+            .None => {
+                die("missing fake systemctl root (set ZERODECK_FAKE_ROOT or <exe>.root)")
+                return
+            }
+        }
+        let env_path: str = "${root}/state/admin-apply.env"
+        let env_opt: Option<str> = try std.sys.Fs.read_text(env_path)
+        let env_text: str = match env_opt {
+            .Some(t) => t,
+            .None => {
+                die("missing admin-apply.env")
+                return
+            }
+        }
+        let plan_id: Option<str> = .None
+        for line in std.text.lines(env_text) {
+            if line.starts_with("ZERODECK_ADMIN_PLAN=") {
+                plan_id = .Some(line[20u64..line.len()].clone())
+            }
+        }
+        let plan_path: str = "${root}/state/admin-plan.json"
+        let plan_opt: Option<str> = try std.sys.Fs.read_text(plan_path)
+        let plan_text: str = match plan_opt {
+            .Some(t) => t,
+            .None => {
+                die("missing admin plan")
+                return
+            }
+        }
+        if plan_id is .None {
+            die("missing admin plan")
+            return
+        }
+        let plan: std.json.Value = match (try std.json.Value.parse(plan_text)) {
+            .Ok(v) => v,
+            .Err(_) => {
+                die("invalid admin plan JSON")
+                return
+            }
+        }
+        let op_id_json: str = match plan.get_view("operation_id") {
+            .Some(v) => v.to_owned().encode(),
+            .None => {
+                die("missing operation_id in admin plan")
+                return
+            }
+        }
+        let plan_id_json: str = match plan.get_view("id") {
+            .Some(v) => v.to_owned().encode(),
+            .None => {
+                die("missing id in admin plan")
+                return
+            }
+        }
+        let action_json: str = match plan.get_view("action") {
+            .Some(v) => v.to_owned().encode(),
+            .None => {
+                die("missing action in admin plan")
+                return
+            }
+        }
+        let now: i64 = now_secs()
+        let op: str = "{\"schema\":1,\"id\":${op_id_json},\"plan_id\":${plan_id_json},\"action\":${action_json},\"phase\":\"succeeded\",\"progress\":null,\"message\":null,\"started_at\":${now},\"finished_at\":${now},\"error\":null}"
+        let op_path: str = "${root}/state/admin-operation.json"
+        match (try std.sys.Fs.write(op_path, std.bytes.of_str(op))) {
+            .Ok(()) => return,
+            .Err(err) => {
+                die("failed to write admin-operation.json: ${err.kind}")
+                return
+            }
+        }
+    }
+    die("unsupported systemctl invocation")
+}

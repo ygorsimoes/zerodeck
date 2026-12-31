@@ -954,15 +954,34 @@ priv fn http_exchange(mut conn: RawConn, head: str, t0: u64, deadline_ns: u64) -
     let head_bytes: [u8] = head
     raw_write_all(mut conn, head_bytes, deadline_ns, "HTTP request send")?
     let rx = std.bytes.Bytes.new()
+    let expected_total: Option<u64> = .None
     loop {
         if rx.len() >= MAX_HTTP_BODY_BYTES + 1_048_576u64 {
             return .Err(RpcError.new("protocol", "HTTP response exceeds size limit"))
+        }
+        if expected_total is .Some(total) {
+            if rx.len() >= total {
+                break
+            }
         }
         let want: u64 = MAX_HTTP_BODY_BYTES + 1_048_576u64 - rx.len()
         let cap: u64 = if want < 8192u64 { want } else { 8192u64 }
         let n = raw_read_some(mut conn, mut rx, cap, deadline_ns, "HTTP response read")?
         if n == 0u64 {
             break
+        }
+        if expected_total is .None {
+            if find_double_crlf(rx.view_of()) is .Some(_) {
+                let parsed_head = try http.parse_reply_head(rx.view_of(), false)
+                if parsed_head is .Ok(head) {
+                    if header_value(head.headers.clone(), "Content-Length") is .Some(cl_raw) {
+                        let cl_opt: Option<u64> = try std.text.parse_u64(cl_raw.trim())
+                        if cl_opt is .Some(cl) {
+                            expected_total = .Some(head.body_start + cl)
+                        }
+                    }
+                }
+            }
         }
     }
     let reply_res: Result<http.Reply, RpcError> = try {
@@ -1245,21 +1264,16 @@ pub fn session_recv_text(mut session: RpcSession, deadline_ns: u64) -> Result<st
     .Err(RpcError.new("closed", "WebSocket session ended"))
 }
 
-pub fn session_open(
+/// Opens a loopback WebSocket connection to an arbitrary path (used by `browser-smoke` for CDP
+/// and by `session_open` for ZeroDeck's authenticated `/ws` route).
+pub fn session_open_path(
     port: u16,
+    path: str,
     token: str,
-    session_id: str,
     timeout_ms: u64,
 ) -> Result<RpcSession, RpcError> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
-    if token.len() == 0u64 || has_ctl(token) {
-        return .Err(RpcError.new("protocol", "invalid auth token parameter"))
-    }
-    if has_ctl(session_id) {
-        return .Err(RpcError.new("protocol", "invalid session parameter"))
-    }
-    let path: str = "/ws?auth=${percent_component(token)}"
-    if session_id.len() > 0u64 {
-        path = "${path}&session=${percent_component(session_id)}"
+    if path.len() == 0u64 || !path.starts_with("/") || has_ctl(path) {
+        return .Err(RpcError.new("protocol", "invalid WebSocket path parameter"))
     }
     let nonce_res = random_bytes_exact(16u64)
     let nonce_vec: Vec<u8> = match nonce_res {
@@ -1384,6 +1398,25 @@ pub fn session_open(
     let _ = head_end
     let _ = t0
     .Ok(session)
+}
+
+pub fn session_open(
+    port: u16,
+    token: str,
+    session_id: str,
+    timeout_ms: u64,
+) -> Result<RpcSession, RpcError> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if token.len() == 0u64 || has_ctl(token) {
+        return .Err(RpcError.new("protocol", "invalid auth token parameter"))
+    }
+    if has_ctl(session_id) {
+        return .Err(RpcError.new("protocol", "invalid session parameter"))
+    }
+    let path: str = "/ws?auth=${percent_component(token)}"
+    if session_id.len() > 0u64 {
+        path = "${path}&session=${percent_component(session_id)}"
+    }
+    session_open_path(port, path, token, timeout_ms)
 }
 
 // ─── Public RPC API ───────────────────────────────────────────────────────────────────────────

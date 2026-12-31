@@ -784,7 +784,7 @@ _check-runtime tag image:
     }
     # A missing Chrome fails the required gate instead of skipping.
     browser_gate() {
-        ZERODECK_BROWSER_REQUIRED=1 node deploy/update/tests/browser-smoke.mjs "${base}"
+        ZERODECK_BROWSER_REQUIRED=1 ./.blood/bin/zerodeck-bench browser-smoke "${base}"
     }
     mkdir -p "${ZERODECK_RUNTIME_HOME}/plugins"
     prepare_browser
@@ -1203,9 +1203,9 @@ _fe-build-e2e:
     pnpm --dir frontend build:e2e
 
 [private]
-_browser-smoke base:
+_browser-smoke base: _bench-build
     if [[ -z "${CHROME_PATH:-}" && -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ]]; then chrome="$(find "${PLAYWRIGHT_BROWSERS_PATH}" -type f \( -name chrome -o -name headless_shell \) -print -quit 2>/dev/null || true)"; [[ -z "${chrome}" ]] || export CHROME_PATH="${chrome}"; fi
-    node deploy/update/tests/browser-smoke.mjs "{{ base }}"
+    ./.blood/bin/zerodeck-bench browser-smoke "{{ base }}"
 
 [private]
 _fe-test:

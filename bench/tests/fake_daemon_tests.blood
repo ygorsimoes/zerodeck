@@ -1,0 +1,57 @@
+/// Pure contract tests for `bench/fake_daemon.blood` argument parsing (EXT-10).
+namespace bench
+
+test "parse_fake_daemon_args parses defaults, modes, host and port" {
+    match parse_fake_daemon_args([]) {
+        .Ok(args) => {
+            assert args.mode == .Graceful
+            assert args.host == "127.0.0.1"
+            assert args.port == 0u16
+        }
+        .Err(_) => assert false,
+    }
+    match parse_fake_daemon_args(["--mode", "ignore-term", "--host", "127.0.0.1", "--port", "4321"]) {
+        .Ok(args) => {
+            assert args.mode == .IgnoreTerm
+            assert args.host == "127.0.0.1"
+            assert args.port == 4321u16
+        }
+        .Err(_) => assert false,
+    }
+    match parse_fake_daemon_args(["--mode", "orphan-leader"]) {
+        .Ok(args) => assert args.mode == .OrphanLeader,
+        .Err(_) => assert false,
+    }
+    match parse_fake_daemon_args(["--mode", "exit-early"]) {
+        .Ok(args) => assert args.mode == .ExitEarly,
+        .Err(_) => assert false,
+    }
+    match parse_fake_daemon_args(["--mode", "no-listen"]) {
+        .Ok(args) => assert args.mode == .NoListen,
+        .Err(_) => assert false,
+    }
+    match parse_fake_daemon_args(["--mode", "sleep"]) {
+        .Ok(args) => assert args.mode == .Sleep,
+        .Err(_) => assert false,
+    }
+    match parse_fake_daemon_args(["--port", "not-a-number"]) {
+        .Ok(args) => assert args.port == 0u16,
+        .Err(_) => assert false,
+    }
+    assert parse_fake_daemon_args(["--mode", "bogus"]) is .Err { .. }
+    assert parse_fake_daemon_args(["--mode"]) is .Err { .. }
+    assert parse_fake_daemon_args(["--host"]) is .Err { .. }
+    assert parse_fake_daemon_args(["--port"]) is .Err { .. }
+    assert parse_fake_daemon_args(["--unknown"]) is .Err { .. }
+}
+
+test "parse_args dispatches fake-daemon and maps invalid usage to exit 2" {
+    assert parse_args(["fake-daemon", "--mode", "graceful"]) is .Ok(.FakeDaemon(_))
+    match parse_args(["fake-daemon", "--mode", "invalid"]) {
+        .Err(err) => {
+            assert BenchError.exit_code(err) == 2u8
+            assert err.message.contains("invalid fake-daemon mode")
+        }
+        .Ok(_) => assert false,
+    }
+}

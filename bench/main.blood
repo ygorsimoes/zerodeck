@@ -43,6 +43,16 @@ pub fn main() needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, s
             write_stdout_line(targets_text())
             0u8
         }
+        .Ok(.RuntimeSmoke(smoke)) => match run_runtime_smoke(smoke) {
+            .Ok(message) => {
+                write_stdout_line(message)
+                0u8
+            }
+            .Err(msg) => {
+                write_stderr_line(msg)
+                1u8
+            }
+        }
         .Ok(.Run(config)) => match preflight(config) {
             .Err(err) => {
                 write_stderr_line("zerodeck-bench: ${err.message}\n\nRun 'zerodeck-bench --help' for usage.")

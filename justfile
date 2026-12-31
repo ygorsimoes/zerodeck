@@ -499,7 +499,7 @@ bench-baseline profile="quick" label="":
 
 # Smoke the packaged runtime image and validate the release archives built from that same image
 [group('release')]
-check-runtime tag image="zerodeck:runtime": _blood-build-policy
+check-runtime tag image="zerodeck:runtime": _blood-build-policy _blood-build-bench
     just _check-runtime "{{ tag }}" "{{ image }}"
 
 # Export the browser test harness built with the runtime image's pinned frontend dependencies
@@ -748,13 +748,17 @@ _check-runtime tag image:
     stop_daemon() {
         docker compose down --timeout 5 >/dev/null
     }
-    # Run the pinned Node from the same Dockerfile line the build uses, in the daemon's network
-    # namespace, so the smoke talks to the real loopback service without a host Node install.
+    # Run the compiled Blood smoke binary in the daemon's network namespace (no extra Node container).
     smoke() {
-        local network="container:$(docker compose ps -q zerodeckd)"
-        docker run --rm --network "${network}" \
-            --mount "type=bind,source=${PWD}/deploy/update/tests,target=/smoke,readonly" \
-            --entrypoint node "${node_image}" /smoke/runtime-smoke.mjs "${base}" "${expected}" "$1"
+        if [[ "{{ native }}" == "true" ]]; then
+            ./.blood/bin/zerodeck-bench runtime-smoke "${base}" "${expected}" "$1"
+        else
+            local network="container:$(docker compose ps -q zerodeckd)"
+            docker run --rm --network "${network}" \
+                --mount "type=bind,source=${PWD}/.blood/bin/zerodeck-bench,target=/zerodeck-bench,readonly" \
+                --entrypoint /zerodeck-bench "{{ blood_image }}" \
+                runtime-smoke "${base}" "${expected}" "$1"
+        fi
     }
     # The runtime container is read-only, so a derived image carries the test harness into the
     # daemon. The published `{{ image }}` and the release archives never contain it.
@@ -775,8 +779,6 @@ _check-runtime tag image:
     browser_gate() {
         ZERODECK_BROWSER_REQUIRED=1 node deploy/update/tests/browser-smoke.mjs "${base}"
     }
-    node_image="$(awk '/^FROM node:/ { print $2; exit }' Dockerfile)"
-    [[ -n "${node_image}" ]] || { echo "error: no pinned Node image in the Dockerfile" >&2; exit 1; }
     mkdir -p "${ZERODECK_RUNTIME_HOME}/plugins"
     prepare_browser
 
@@ -880,6 +882,12 @@ _blood-build-release:
     {{ blood }} blood pkg fetch
     {{ blood }} mkdir -p .blood/bin
     {{ blood }} blood build release.main -o .blood/bin/zerodeck-release
+
+[private]
+_blood-build-bench:
+    {{ blood }} blood pkg fetch
+    {{ blood }} mkdir -p .blood/bin
+    {{ blood }} blood build --release bench.main -o .blood/bin/zerodeck-bench
 
 [private]
 _blood-build:

@@ -126,7 +126,7 @@ The automated coverage has three separate layers; none replaces the physical row
 
 | Layer | What runs | Where |
 |---|---|---|
-| File/runtime smoke | `deploy/update/tests/runtime-smoke.mjs` starts the packaged daemon with the `ci-echo` fixture, verifies `/readyz` build identity, packaged frontend files and one authenticated WebSocket plugin RPC (plus the intentional failure fixture). | Required `docker` job via `just check-runtime`; also `just smoke`. |
+| File/runtime smoke | `zerodeck-bench runtime-smoke` starts the packaged daemon with the `ci-echo` fixture, verifies `/readyz` build identity, packaged frontend files and one authenticated WebSocket plugin RPC (plus the intentional failure fixture). | Required `docker` job via `just check-runtime`; also `just smoke`. |
 | Browser with simulated Steam | `deploy/update/tests/browser-smoke.mjs` opens the packaged frontend in headless Chrome against the daemon and exercises the panel fixture; the packaged Playwright suite (`frontend/e2e/specs/`, 3 specs / 8 tests) drives the `?native=1` fake Webpack QAM renderer through the real daemon bundle, host lifecycle and worker RPC. | Required `docker` job sets `ZERODECK_RUNTIME_BROWSER=1` and `ZERODECK_RUNTIME_PLAYWRIGHT=1` and runs `just check-runtime`; `just browser-e2e` remains the manual local entry point against a running daemon. |
 | Physical Steam Deck / Steam | Real Gaming Mode QAM tab, Steam renderer, input isolation and sleep/resume behavior in the matrix above. | Manual only; a headless browser, simulated Webpack harness or VM does not satisfy a physical row. |
 

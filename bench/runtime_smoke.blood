@@ -1,0 +1,456 @@
+/// Native Blood port of `deploy/update/tests/runtime-smoke.mjs` (EXT-17).
+///
+/// Exercises a packaged `zerodeckd` daemon end to end over loopback HTTP and WebSocket using
+/// `bench/rpc.blood` (`pkg/http` framing + `std.json`). Requires the daemon to be running with
+/// the `ci-echo` (`ok`) or `ci-echo-failing` (`fail`) fixture plugin installed.
+///
+/// Exit codes match the former script: 0 pass, 1 check/transport failure, 2 usage error.
+namespace bench
+
+/// Overall timeout waiting for `/healthz` and for a ready plugin worker (60 s).
+pub const SMOKE_DEADLINE_MS: u64 = 60_000u64
+
+/// Per-request `/healthz` polling timeout (2 s).
+pub const SMOKE_HEALTHZ_TIMEOUT_MS: u64 = 2_000u64
+
+/// Per-request HTTP timeout for `/auth/token`, `/readyz` and `/frontend/*` (10 s).
+pub const SMOKE_HTTP_TIMEOUT_MS: u64 = 10_000u64
+
+/// Per-attempt WebSocket RPC reply timeout (15 s).
+pub const SMOKE_WS_TIMEOUT_MS: u64 = 15_000u64
+
+/// Delay between retries while waiting for `/healthz` or a plugin worker (500 ms).
+pub const SMOKE_RETRY_SLEEP_MS: i64 = 500i64
+
+/// Expected minimum byte length for each packaged frontend asset.
+pub const SMOKE_MIN_ASSET_BYTES: u64 = 100u64
+
+/// Expected behavior for the `ci-echo` plugin RPC call.
+@derive(Eq)
+pub enum SmokeMode {
+    Ok,
+    Fail,
+}
+
+/// Validated positional arguments for `zerodeck-bench runtime-smoke`.
+@derive(Eq)
+pub struct SmokeArgs {
+    pub base_url: str,
+    pub port: u16,
+    pub expected_build: str,
+    pub mode: SmokeMode,
+}
+
+/// Terminal reply received for `id == 1` over the smoke WebSocket connection.
+@derive(Eq)
+pub enum SmokeCallOutcome {
+    Reply { value_json: str },
+    Error { name: str, error: str },
+}
+
+/// Parses `<base-url> <expected-build-id> [ok|fail]` (excluding the `runtime-smoke` token).
+pub fn parse_smoke_args(args: [str]) -> Result<SmokeArgs, str> {
+    if args.len() < 2u64 || args.len() > 3u64 {
+        return .Err("usage: runtime-smoke <base-url> <build-id> [ok|fail]".clone())
+    }
+    let base_raw: str = args[0u64].clone()
+    let expected_build: str = args[1u64].clone()
+    if base_raw.len() == 0u64 || expected_build.len() == 0u64 {
+        return .Err("usage: runtime-smoke <base-url> <build-id> [ok|fail]".clone())
+    }
+    let mode_str: str = if args.len() == 3u64 { args[2u64].clone() } else { "ok".clone() }
+    let mode: SmokeMode = if mode_str == "ok" {
+        .Ok
+    } else if mode_str == "fail" {
+        .Fail
+    } else {
+        return .Err("mode must be ok or fail".clone())
+    }
+    let port: u16 = parse_smoke_base_port(base_raw.clone())?
+    let base_clean: str = strip_trailing_slash(base_raw)
+    .Ok(SmokeArgs {
+        base_url: base_clean,
+        port,
+        expected_build,
+        mode,
+    })
+}
+
+priv fn strip_trailing_slash(raw: str) -> str {
+    if raw.len() > 0u64 && raw.ends_with("/") {
+        raw[0u64..(raw.len() - 1u64)].clone()
+    } else {
+        raw
+    }
+}
+
+/// Extracts the loopback TCP port from `http://127.0.0.1[:port]` or `http://localhost[:port]`
+/// (optional single trailing slash). Rejects non-loopback hosts, paths, queries and fragments.
+pub fn parse_smoke_base_port(base_raw: str) -> Result<u16, str> {
+    let base: str = strip_trailing_slash(base_raw.clone())
+    if !base.starts_with("http://") {
+        return .Err("base URL must start with http:// (got '${base_raw}')".clone())
+    }
+    let authority: str = base[7u64..base.len()].clone()
+    if authority.len() == 0u64 || authority.contains("/") || authority.contains("?") || authority.contains("#") {
+        return .Err("base URL must be an origin without path/query/fragment (got '${base_raw}')".clone())
+    }
+    let host: str = authority.clone()
+    let port_str: Option<str> = .None
+    if authority.starts_with("[::1]") {
+        let rest: str = authority[5u64..authority.len()].clone()
+        host = "[::1]".clone()
+        if rest.len() > 0u64 {
+            if !rest.starts_with(":") {
+                return .Err("invalid base URL authority '${authority}'".clone())
+            }
+            port_str = .Some(rest[1u64..rest.len()].clone())
+        }
+    } else {
+        let colon_opt: Option<u64> = try {
+            .Some(authority.find(":")?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        match colon_opt {
+            .Some(idx) => {
+                host = authority[0u64..idx].clone()
+                port_str = .Some(authority[(idx + 1u64)..authority.len()].clone())
+            }
+            .None => {}
+        }
+    }
+    if host != "127.0.0.1" && host != "localhost" && host != "[::1]" {
+        return .Err("runtime-smoke only supports loopback base URLs (got '${host}')".clone())
+    }
+    match port_str {
+        .None => .Ok(80u16),
+        .Some(raw) => {
+            if raw.len() == 0u64 || raw.len() > 5u64 {
+                return .Err("invalid port '${raw}' in base URL '${base_raw}'".clone())
+            }
+            let acc: u32 = 0u32
+            let i: u64 = 0u64
+            while i < raw.len() {
+                let b: u8 = raw.byte(i)
+                if b < 48u8 || b > 57u8 {
+                    return .Err("invalid port '${raw}' in base URL '${base_raw}'".clone())
+                }
+                acc = acc * 10u32 + (b - 48u8).to_u32()
+                if acc > 65535u32 {
+                    return .Err("port out of range in base URL '${base_raw}'".clone())
+                }
+                i = i + 1u64
+            }
+            if acc == 0u32 {
+                return .Err("invalid port '0' in base URL '${base_raw}'".clone())
+            }
+            .Ok(acc.to_u16())
+        }
+    }
+}
+
+/// Validates `/readyz` JSON for exact `build_id` match and `python_host_ready == true`.
+pub fn check_smoke_readyz(body: str, expected_build: str) -> Result<(), str> {
+    let parsed = try {
+        std.json.Value.parse(body)?
+    } catch {
+        std.json.Bad { .. } => return .Err("/readyz returned invalid JSON".clone()),
+    }
+    if !parsed.is_object() {
+        return .Err("/readyz body is not a JSON object".clone())
+    }
+    let build_id: str = match parsed.get_view("build_id") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => "undefined".clone(),
+        },
+        .None => "undefined".clone(),
+    }
+    if build_id != expected_build {
+        return .Err("/readyz reports build '${build_id}', expected '${expected_build}'".clone())
+    }
+    let py_ready: bool = match parsed.get_view("python_host_ready") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    if !py_ready {
+        return .Err("the packaged Python host is not importable".clone())
+    }
+    .Ok(())
+}
+
+/// Parses one WebSocket text frame for the smoke call (`id == 1`).
+///
+/// Returns `.Ok(.Some(outcome))` on REPLY (`type == 1`) or ERROR (`type == -1`),
+/// `.Ok(.None)` for unrelated frames, and `.Err(...)` on DISCARD (`type == 2`) or malformed JSON.
+pub fn parse_smoke_ws_frame(text: str) -> Result<Option<SmokeCallOutcome>, str> {
+    let obj = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("malformed JSON in WebSocket frame".clone()),
+    }
+    if !obj.is_object() {
+        return .Ok(.None)
+    }
+    let frame_type: i64 = match obj.get_view("type") {
+        .Some(v) => match v.as_i64() {
+            .Some(t) => t,
+            .None => return .Ok(.None),
+        },
+        .None => return .Ok(.None),
+    }
+    let frame_id: u64 = match obj.get_view("id") {
+        .Some(v) => match v.as_u64() {
+            .Some(id) => id,
+            .None => return .Ok(.None),
+        },
+        .None => return .Ok(.None),
+    }
+    if frame_id != 1u64 {
+        return .Ok(.None)
+    }
+    if frame_type == 1i64 {
+        let value_json: str = match obj.get_view("result") {
+            .Some(v) => v.to_owned().encode(),
+            .None => "null".clone(),
+        }
+        return .Ok(.Some(.Reply { value_json }))
+    }
+    if frame_type == 2i64 {
+        return .Err("the daemon discarded the call".clone())
+    }
+    if frame_type == -1i64 {
+        let name: str = "undefined".clone()
+        let error: str = "undefined".clone()
+        match obj.get_view("error") {
+            .Some(ev) => {
+                if ev.is_object() {
+                    match ev.get_view("name") {
+                        .Some(nv) => match nv.as_str() {
+                            .Some(s) => name = s.clone(),
+                            .None => {}
+                        },
+                        .None => {}
+                    }
+                    match ev.get_view("error") {
+                        .Some(mv) => match mv.as_str() {
+                            .Some(s) => error = s.clone(),
+                            .None => {}
+                        },
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+        return .Ok(.Some(.Error { name, error }))
+    }
+    .Ok(.None)
+}
+
+/// Evaluates a terminal call outcome against `mode` (`ok` or `fail`) with the exact messages
+/// emitted by the former `runtime-smoke.mjs`.
+pub fn evaluate_smoke_result(mode: SmokeMode, outcome: SmokeCallOutcome) -> Result<str, str> {
+    match mode {
+        .Ok => match outcome {
+            .Reply { value_json } => {
+                let val_ok: bool = match (try std.json.Value.parse(value_json.clone())) {
+                    .Ok(v) => match v.get_view("value") {
+                        .Some(inner) => match inner.as_str() {
+                            .Some(s) => s == "hello",
+                            .None => false,
+                        },
+                        .None => false,
+                    },
+                    .Err(_) => false,
+                }
+                if !val_ok {
+                    return .Err("healthy fixture RPC failed: {\"ok\":true,\"value\":${value_json}}".clone())
+                }
+                .Ok("runtime smoke passed: packaged daemon served the frontend and called the Python worker over WebSocket".clone())
+            }
+            .Error { name, error } => {
+                let err_json: str = "{\"ok\":false,\"error\":{\"name\":${std.json.encode(name)},\"error\":${std.json.encode(error)}}}"
+                .Err("healthy fixture RPC failed: ${err_json}".clone())
+            }
+        },
+        .Fail => match outcome {
+            .Reply { .. } => {
+                .Err("the failing fixture did not report its intentional error: undefined: undefined".clone())
+            }
+            .Error { name, error } => {
+                let detail: str = "${name}: ${error}"
+                if !error.contains("intentional failure") {
+                    return .Err("the failing fixture did not report its intentional error: ${detail}".clone())
+                }
+                .Ok("runtime smoke rejected the failing fixture with its intentional error (${detail})".clone())
+            }
+        },
+    }
+}
+
+priv fn smoke_is_2xx(status: u16) -> bool {
+    status >= 200u16 && status < 300u16
+}
+
+priv fn smoke_http_get_ok(
+    port: u16,
+    path: str,
+    auth: Option<str>,
+    timeout_ms: u64,
+) -> Result<str, str> needs { std.sys.Net, std.sys.Poll } {
+    match http_get_with_auth(port, path.clone(), auth, timeout_ms) {
+        .Ok(resp) => {
+            if !smoke_is_2xx(resp.status) {
+                return .Err("${path} answered HTTP ${resp.status}".clone())
+            }
+            .Ok(resp.body)
+        }
+        .Err(err) => .Err("${path} failed: ${err.message}".clone()),
+    }
+}
+
+priv fn smoke_hex_byte(b: u8) -> str {
+    let digits: str = "0123456789abcdef"
+    let hi: u64 = ((b >> 4u8) & 0x0fu8).to_u64()
+    let lo: u64 = (b & 0x0fu8).to_u64()
+    "${digits[hi..(hi + 1u64)]}${digits[lo..(lo + 1u64)]}"
+}
+
+priv fn smoke_session_id() -> Result<str, str> needs { std.sys.Random } {
+    let raw: Vec<u8> = match (try std.sys.Random.bytes(16u64)) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("failed to generate random WebSocket session id".clone()),
+    }
+    if raw.len() != 16u64 {
+        return .Err("failed to generate random WebSocket session id".clone())
+    }
+    let out: str = "smoke-"
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out = "${out}${smoke_hex_byte(raw[i])}"
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn smoke_call_plugin(
+    port: u16,
+    token: str,
+) -> Result<SmokeCallOutcome, str> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let session_id: str = smoke_session_id()?
+    let session: RpcSession = match session_open(port, token, session_id, SMOKE_WS_TIMEOUT_MS) {
+        .Ok(s) => s,
+        .Err(err) => return .Err("the WebSocket connection failed: ${err.message}".clone()),
+    }
+    let deadline_ns: u64 = deadline_after_ms(SMOKE_WS_TIMEOUT_MS)
+    let sync_frame: str = "{\"type\":4,\"messages\":[]}"
+    let call_frame: str = "{\"type\":0,\"id\":1,\"route\":\"loader/call_plugin_method\",\"args\":[\"CI Echo\",\"echo\",\"hello\"]}"
+    match session_send_text(mut session, sync_frame, deadline_ns) {
+        .Ok(_) => {}
+        .Err(err) => {
+            close_session(move session)
+            return .Err("the WebSocket connection failed: ${err.message}".clone())
+        }
+    }
+    match session_send_text(mut session, call_frame, deadline_ns) {
+        .Ok(_) => {}
+        .Err(err) => {
+            close_session(move session)
+            return .Err("the WebSocket connection failed: ${err.message}".clone())
+        }
+    }
+    loop {
+        if std.perf.now_ns() >= deadline_ns {
+            close_session(move session)
+            return .Err("the plugin RPC never answered".clone())
+        }
+        let text: str = match session_recv_text(mut session, deadline_ns) {
+            .Ok(t) => t,
+            .Err(err) => {
+                close_session(move session)
+                if err.class == "timeout" {
+                    return .Err("the plugin RPC never answered".clone())
+                }
+                if err.class == "closed" {
+                    return .Err("the WebSocket closed before the reply".clone())
+                }
+                return .Err("the WebSocket connection failed: ${err.message}".clone())
+            }
+        }
+        match parse_smoke_ws_frame(text) {
+            .Ok(.Some(outcome)) => {
+                close_session(move session)
+                return .Ok(outcome)
+            }
+            .Ok(.None) => continue,
+            .Err(msg) => {
+                close_session(move session)
+                return .Err(msg)
+            }
+        }
+    }
+    close_session(move session)
+    .Err("the plugin RPC never answered".clone())
+}
+
+/// Executes the end-to-end runtime smoke check against a live `zerodeckd` daemon.
+pub fn run_runtime_smoke(args: SmokeArgs) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let deadline_ns: u64 = deadline_after_ms(SMOKE_DEADLINE_MS)
+    loop {
+        match http_get_with_auth(args.port, "/healthz".clone(), .None, SMOKE_HEALTHZ_TIMEOUT_MS) {
+            .Ok(resp) => {
+                if smoke_is_2xx(resp.status) {
+                    break
+                }
+            }
+            .Err(_) => {}
+        }
+        if std.perf.now_ns() > deadline_ns {
+            return .Err("${args.base_url}/healthz did not answer".clone())
+        }
+        std.sys.Clock.sleep(std.time.millis(SMOKE_RETRY_SLEEP_MS))
+    }
+
+    let token_raw: str = smoke_http_get_ok(args.port, "/auth/token".clone(), .None, SMOKE_HTTP_TIMEOUT_MS)?
+    let token: str = token_raw.trim()
+    if token.len() == 0u64 {
+        return .Err("/auth/token returned an empty token".clone())
+    }
+
+    let ready_body: str = smoke_http_get_ok(
+        args.port,
+        "/readyz".clone(),
+        .Some(token.clone()),
+        SMOKE_HTTP_TIMEOUT_MS,
+    )?
+    check_smoke_readyz(ready_body, args.expected_build)?
+
+    let assets: [str; 3] = ["index.js", "bootstrap.js", "fallback.js"]
+    for asset in assets {
+        let body: str = smoke_http_get_ok(
+            args.port,
+            "/frontend/${asset}",
+            .None,
+            SMOKE_HTTP_TIMEOUT_MS,
+        )?
+        if body.len() < SMOKE_MIN_ASSET_BYTES {
+            return .Err("packaged frontend/${asset} is empty (${body.len()} bytes)".clone())
+        }
+    }
+
+    let outcome: SmokeCallOutcome = loop {
+        match smoke_call_plugin(args.port, token.clone()) {
+            .Ok(out) => break out,
+            .Err(err) => {
+                if std.perf.now_ns() > deadline_ns {
+                    return .Err(err)
+                }
+                std.sys.Clock.sleep(std.time.millis(SMOKE_RETRY_SLEEP_MS))
+            }
+        }
+    }
+    evaluate_smoke_result(args.mode, outcome)
+}

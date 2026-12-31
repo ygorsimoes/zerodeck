@@ -13,6 +13,7 @@ pub enum BenchCommand {
     Version,
     ListTargets,
     Run(Config),
+    RuntimeSmoke(SmokeArgs),
 }
 
 priv fn usage(message: str) -> BenchError {
@@ -35,7 +36,7 @@ pub fn default_config() -> Config {
 /// Returns the `--help` text documenting commands, options, defaults, deferred v1 features and
 /// exit codes.
 pub fn help_text() -> str {
-    "zerodeck-bench - ZeroDeck benchmark suite v1 (startup, idle, rpc)\n\nUsage: zerodeck-bench run [OPTIONS]\n       zerodeck-bench --help | --version | --list-targets\n\nCommands:\n  run                     Run the selected benchmark scenarios (explicit 'run' required)\n\nOptions:\n      --profile <PROFILE>    smoke or quick [default: quick]\n      --targets <LIST>       Comma-separated ids: zerodeck, decky, decky-rust [default: zerodeck]\n      --scenario <SCENARIO>  startup, idle, rpc or all [default: all]\n      --output <DIR>         Results directory [default: bench/results]\n      --list-targets         Print the target registry and qualification status\n  -h, --help                 Print help\n  -V, --version              Print version\n\nV1 profiles: smoke, quick. Deferred: scale, soak, full profile and third-party qualification.\nExit codes: 0 ok/help/version/list, 1 runtime/not-implemented, 2 usage/preflight refusal."
+    "zerodeck-bench - ZeroDeck benchmark suite v1 (startup, idle, rpc)\n\nUsage: zerodeck-bench run [OPTIONS]\n       zerodeck-bench runtime-smoke <base-url> <build-id> [ok|fail]\n       zerodeck-bench --help | --version | --list-targets\n\nCommands:\n  run                     Run the selected benchmark scenarios (explicit 'run' required)\n  runtime-smoke           Exercise a packaged daemon over HTTP and WebSocket\n\nOptions:\n      --profile <PROFILE>    smoke or quick [default: quick]\n      --targets <LIST>       Comma-separated ids: zerodeck, decky, decky-rust [default: zerodeck]\n      --scenario <SCENARIO>  startup, idle, rpc or all [default: all]\n      --output <DIR>         Results directory [default: bench/results]\n      --list-targets         Print the target registry and qualification status\n  -h, --help                 Print help\n  -V, --version              Print version\n\nV1 profiles: smoke, quick. Deferred: scale, soak, full profile and third-party qualification.\nExit codes: 0 ok/help/version/list, 1 runtime/not-implemented, 2 usage/preflight refusal."
 }
 
 /// Returns the `--version` line embedding the workspace `contracts.version.DECLARED_VERSION`.
@@ -275,6 +276,18 @@ pub fn parse_args(args: [str]) -> Result<BenchCommand, BenchError> {
     let first: str = args[0u64]
     if first == "--help" || first == "-h" {
         return .Ok(.Help)
+    }
+    if first == "runtime-smoke" {
+        let rest = Vec.with_capacity<str>(args.len() - 1u64)
+        let ri: u64 = 1u64
+        while ri < args.len() {
+            rest.push(args[ri].clone())
+            ri = ri + 1u64
+        }
+        return match parse_smoke_args(rest.view_of()) {
+            .Ok(smoke) => .Ok(.RuntimeSmoke(smoke)),
+            .Err(msg) => .Err(usage(msg)),
+        }
     }
     validate_version_and_list_tokens(args)?
     parse_matches(args)

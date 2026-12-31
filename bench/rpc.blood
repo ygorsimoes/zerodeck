@@ -685,7 +685,7 @@ priv fn io_error_from(err: std.sys.IoError, phase: str) -> RpcError {
     }
 }
 
-priv fn deadline_after_ms(timeout_ms: u64) -> u64 {
+pub fn deadline_after_ms(timeout_ms: u64) -> u64 {
     let now_ns: u64 = std.perf.now_ns()
     let delta: u64 = if timeout_ms > u64.MAX / 1_000_000u64 {
         u64.MAX
@@ -906,7 +906,7 @@ pub fn http_get(
     http_get_with_auth(port, path, .None, timeout_ms)
 }
 
-priv fn http_get_with_auth(
+pub fn http_get_with_auth(
     port: u16,
     path: str,
     auth_opt: Option<str>,
@@ -1084,7 +1084,7 @@ priv fn session_send_frame(mut session: RpcSession, opcode: u8, payload: [u8], d
     session_write_all(mut session, frame.view_of(), deadline_ns, "WebSocket frame send")
 }
 
-priv fn session_send_text(mut session: RpcSession, text: str, deadline_ns: u64) -> Result<(), RpcError>
+pub fn session_send_text(mut session: RpcSession, text: str, deadline_ns: u64) -> Result<(), RpcError>
     needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let bytes: [u8] = text
     session_send_frame(mut session, OPCODE_TEXT, bytes, deadline_ns)
@@ -1139,7 +1139,7 @@ priv fn session_next_ws_id(mut session: RpcSession) -> u64 {
     id
 }
 
-priv fn session_recv_text(mut session: RpcSession, deadline_ns: u64) -> Result<str, RpcError>
+pub fn session_recv_text(mut session: RpcSession, deadline_ns: u64) -> Result<str, RpcError>
     needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     loop {
         let decoded = http.ws_decode_frame(session.rx.view_of(), MAX_WS_MESSAGE_BYTES)
@@ -1245,7 +1245,7 @@ priv fn session_recv_text(mut session: RpcSession, deadline_ns: u64) -> Result<s
     .Err(RpcError.new("closed", "WebSocket session ended"))
 }
 
-priv fn session_open(
+pub fn session_open(
     port: u16,
     token: str,
     session_id: str,

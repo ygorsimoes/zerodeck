@@ -280,7 +280,7 @@ test "load_plugin_scope_file blocks symlinked dist, assets, and data subroots an
 }
 
 test "PluginWorker.stop enforces deadline and SIGKILLs a worker ignoring SIGTERM" {
-    provide { processes.SpawnHost, std.sys.Host } {
+    provide { TestHostSpawn } {
         let req = processes.SpawnRequest.new("/bin/sh")
         req.arg("-c")
         req.arg("trap '' TERM; printf READY; sleep 30")
@@ -331,7 +331,7 @@ test "PluginWorker.stop enforces deadline and SIGKILLs a worker ignoring SIGTERM
 }
 
 test "all 25 WS routes dispatch cleanly without panic" {
-    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+    provide { TestHostResolver } {
 
     let coord = CallCoordinator.new()
     let scope = replay.SyncScope.Session("route-table-test")
@@ -377,7 +377,7 @@ test "all 25 WS routes dispatch cleanly without panic" {
 }
 
 test "scenario ID 41: disconnect before permit, FULL_SYNC reattaches, ACK evicts, second FULL_SYNC is indeterminate" {
-    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+    provide { TestHostResolver } {
 
     let coord = CallCoordinator.with_limits(256u64, 300_000_000_000u64, 1u64, 16u64, 1u64)
     let scope = replay.SyncScope.Session("id41-session")
@@ -597,7 +597,7 @@ test "probe_python_host runs real import and distinguishes missing, broken, corr
 }
 
 test "read_jailed_manifest_text rejects symlinked and oversized plugin.json" {
-    provide { storage.SafeFsHost, std.sys.Host } {
+    provide { TestHostSafeFs } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-manifest")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -625,7 +625,7 @@ test "read_jailed_manifest_text rejects symlinked and oversized plugin.json" {
 }
 
 test "PluginDirCache resolves by manifest name without rescanning on repeated lookups" {
-    provide { storage.SafeFsHost, std.sys.Host } {
+    provide { TestHostSafeFs } {
         let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-cache")?
         defer std.r#test.TempDir.close_quiet(move td)
         let plugins_dir = td.path()
@@ -743,7 +743,7 @@ test "parse_ipc_message forwards raw res and event args" {
 }
 
 test "build_live_plugins_json and build_live_health_json match DTO wire bytes at P=20" {
-    provide { storage.SafeFsHost, std.sys.Host } {
+    provide { TestHostSafeFs } {
         let coord = CallCoordinator.new()
         coord.plugin_manager_ready = true
         let catalog = Vec.with_capacity<DiscoveredPlugin>(20u64)
@@ -862,7 +862,7 @@ test "build_live_plugins_json and build_live_health_json match DTO wire bytes at
 }
 
 test "health RSS cache reuses a sample within TTL and refreshes after it" {
-    provide { storage.SafeFsHost, std.sys.Host } {
+    provide { TestHostSafeFs } {
         let coord = CallCoordinator.new()
         coord.plugin_manager_ready = true
         coord.last_reactor_now_ns = 5_000_000_000u64

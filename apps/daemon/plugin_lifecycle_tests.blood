@@ -45,30 +45,10 @@ priv fn vl_prepare_dirs(root: str) needs { std.sys.Fs, std.sys.Process } fails {
 }
 
 priv fn vl_config(root: str) -> DaemonConfig needs { std.sys.Fs } {
-    let is_root = vl_is_root()
-    let host_uid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
-    let host_gid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
-    DaemonConfig {
-        host: "127.0.0.1",
-        port: 0u16,
-        unprivileged_path: root.clone(),
-        privileged_path: root.clone(),
-        user_home: root.clone(),
-        plugins_dir: "${root}/plugins",
-        settings_dir: "${root}/settings",
-        runtime_dir: "${root}/data",
-        log_dir: "${root}/logs",
-        python_bin: resolve_python_bin(.None),
-        python_host_dir: resolve_python_host_dir(.None),
-        version: "0.1.7",
-        build_id: "validation-w3-lifecycle",
-        invocation_id: "validation-w3-lifecycle",
-        safe_mode: false,
-        check_config: false,
-        healthcheck: false,
-        host_uid,
-        host_gid,
-    }
+    let cfg = test_daemon_config(root, 0u16, "validation-w3-lifecycle", "validation-w3-lifecycle");
+    cfg.cef_debugger_base_url = "http://127.0.0.1:8080";
+    cfg.cef_frontend_base_url = "";
+    cfg
 }
 
 priv fn vl_coord_for(cfg: DaemonConfig) -> CallCoordinator needs { std.sys.Fs, storage.SafeFs } {
@@ -241,7 +221,7 @@ priv fn vl_has_journal(plugins_dir: str) -> bool needs { std.sys.Fs } {
 
 // W3-2.4 — a catalog replacement in the same directory must replace the running worker.
 test "W3-2.4 reconciliation restarts worker when catalog revision changes in same directory" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestNativeHosts } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-val-w3-24")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -307,7 +287,7 @@ test "W3-2.4 reconciliation restarts worker when catalog revision changes in sam
 
 // W3-2.5 — install must wait for backend readiness before confirming, and roll back on failure.
 test "W3-2.5 failed upgrade backend startup rolls back to previous plugin tree" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestNativeHosts } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-val-w3-25")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -506,7 +486,7 @@ test "W3-2.6 in-flight plugin call times out and releases pending execution reso
 
 // W3-2.9 — unexpected worker death must trigger reconciliation even without catalog mutation.
 test "W3-2.9 dead worker triggers automatic reconciliation without catalog mutation" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls } {
+    provide { TestNativeHosts } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-val-w3-29a")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
@@ -558,7 +538,7 @@ test "W3-2.9 dead worker triggers automatic reconciliation without catalog mutat
 
 // W3-2.9 — repeated crashes must back off and trip a crash-loop breaker instead of respawning forever.
 test "W3-2.9 repeated worker crashes trip backoff or crash-loop circuit breaker" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
+    provide { TestNativeHostsDisabled } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-val-w3-29b")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()

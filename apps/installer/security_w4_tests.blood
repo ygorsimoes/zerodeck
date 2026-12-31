@@ -74,7 +74,7 @@ test "W4-P0-01 run_install as root without --yes must prompt interactively or no
 }
 
 test "W4-P0-01 run_install as non-root without --no-sudo must attempt elevation" {
-    provide { storage.SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, std.tasks.PoolTasks, trust_crypto.SodiumHost } {
+    provide { TestInstallerRuntimeLiteralPool } {
         if current_euid() == 0u32 {
             // Non-root elevation path is exercised directly by running the built zerodeck-install
             // binary as an unprivileged user (e.g. `deck`).

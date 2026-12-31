@@ -220,7 +220,7 @@ priv fn pir_assert_concurrent(root: str, first_hint: str, second_hint: str) need
 }
 
 test "concurrent same-name async installs with different hints keep one identity in both orders" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+    provide { TestSafeSpawnHosts } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-pir-concurrent-a")?
         defer std.r#test.TempDir.close_quiet(move td)
         pir_assert_concurrent(td.path().clone(), "Alpha".clone(), "Beta".clone())?
@@ -231,7 +231,7 @@ test "concurrent same-name async installs with different hints keep one identity
 }
 
 test "failed async install before and after journal releases reservation and converges" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+    provide { TestSafeSpawnHosts } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-pir-rollback")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
@@ -371,7 +371,7 @@ test "directory reservation applies to every name reservation held by the same j
 }
 
 test "uninstall reload and disable racing an in-flight install fail closed then succeed after commit" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+    provide { TestSafeSpawnHosts } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-pir-admin-race")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()

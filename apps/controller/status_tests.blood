@@ -247,10 +247,7 @@ test "public status pinned fixture reports pinned selection and failed check" {
 }
 
 test "status falls back to public snapshot and unavailable JSON with exit 0" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
-        tls_native.TlsHost,
-        tls_native.NativeTls,
-    } {
+    provide { TestControllerRuntimeCapture } {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-status-cli")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td).clone()

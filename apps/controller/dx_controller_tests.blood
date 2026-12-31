@@ -50,12 +50,7 @@ test "controller defaults resolve XDG user paths and managed/dev fallbacks" {
 }
 
 test "controller rejects extra positionals and suggests near subcommands" {
-    provide {
-        std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs,
-        std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test,
-        std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
-        tls_native.TlsHost, tls_native.NativeTls,
-    } {
+    provide { TestControllerRuntime } {
         let status_extra = run_cli(["status".clone(), "extra".clone()])
         assert status_extra.exit_code == 2u8
         assert std.text.contains(status_extra.stderr.clone(), "unexpected argument 'extra'")
@@ -81,12 +76,7 @@ test "controller rejects extra positionals and suggests near subcommands" {
 }
 
 test "controller help lists exit codes url token and resolved default root" {
-    provide {
-        std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs,
-        std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test,
-        std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
-        tls_native.TlsHost, tls_native.NativeTls,
-    } {
+    provide { TestControllerRuntime } {
         let env_map = std.sys.EnvMap.from([
             ("ZERODECK_UPDATE_ROOT", "/devhome/update-root".clone()),
             ("PATH", "/usr/bin:/bin".clone()),
@@ -105,7 +95,7 @@ test "controller help lists exit codes url token and resolved default root" {
 }
 
 test "url and token use ZERODECK_DEV_PORT and fetch a live ephemeral token" {
-    provide { std.sys.Host, processes.SpawnHost, trust_crypto.SodiumHost, gateway_fetch.LiteralResolver, std.tasks.PoolTasks, gateway_fetch.DisabledFetchTls } {
+    provide { TestControllerHostPool } {
         let (l1, p1) = nt_listen()?
         defer std.sys.Net.close_quiet(move l1)
         let env_url = std.sys.EnvMap.from([
@@ -159,7 +149,7 @@ test "url and token use ZERODECK_DEV_PORT and fetch a live ephemeral token" {
 }
 
 test "token reports the endpoint and next step when the daemon is unreachable" {
-    provide { std.sys.Host, processes.SpawnHost, trust_crypto.SodiumHost, gateway_fetch.LiteralResolver, std.tasks.PoolTasks, gateway_fetch.DisabledFetchTls } {
+    provide { TestControllerHostPool } {
         let (l1, p1) = nt_listen()?
         std.sys.Net.close_quiet(move l1)
         let env_map = std.sys.EnvMap.from([
@@ -178,7 +168,7 @@ test "token reports the endpoint and next step when the daemon is unreachable" {
 }
 
 test "reset-cef consumes ZERODECK_DEV_PORT without ZERODECK_READY_URL" {
-    provide { std.sys.Host, processes.SpawnHost, trust_crypto.SodiumHost, gateway_fetch.LiteralResolver, std.tasks.PoolTasks, gateway_fetch.DisabledFetchTls } {
+    provide { TestControllerHostPool } {
         let (l1, p1) = nt_listen()?
         defer std.sys.Net.close_quiet(move l1)
         let env_map = std.sys.EnvMap.from([
@@ -292,7 +282,7 @@ test "journalctl fallback prints an absolute dev log path and never a literal ho
 }
 
 test "token --json returns the live token with the auth header" {
-    provide { std.sys.Host, processes.SpawnHost, trust_crypto.SodiumHost, gateway_fetch.LiteralResolver, std.tasks.PoolTasks, gateway_fetch.DisabledFetchTls } {
+    provide { TestControllerHostPool } {
         let (l1, p1) = nt_listen()?
         defer std.sys.Net.close_quiet(move l1)
         let env_map = std.sys.EnvMap.from([
@@ -318,7 +308,7 @@ test "token --json returns the live token with the auth header" {
 }
 
 test "token --json escapes hostile token characters as valid JSON" {
-    provide { std.sys.Host, processes.SpawnHost, trust_crypto.SodiumHost, gateway_fetch.LiteralResolver, std.tasks.PoolTasks, gateway_fetch.DisabledFetchTls } {
+    provide { TestControllerHostPool } {
         let (l1, p1) = nt_listen()?
         defer std.sys.Net.close_quiet(move l1)
         let hostile = "tok\"en\\bad"
@@ -570,12 +560,7 @@ test "logs --follow --json flushes a parseable line before an interrupted child 
 }
 
 test "url --json via CLI reports the configured dev endpoint" {
-    provide {
-        std.sys.Net.Live, std.sys.Poll.Live, gateway_fetch.LiteralResolver, std.sys.SystemFs,
-        std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null, std.sys.Clock.Test,
-        std.sys.Random.Live, processes.SpawnHost, trust_crypto.SodiumHost,
-        tls_native.TlsHost, tls_native.NativeTls,
-    } {
+    provide { TestControllerRuntime } {
         let env_map = std.sys.EnvMap.from([
             ("ZERODECK_DEV_PORT", "1400"),
             ("PATH", "/usr/bin:/bin"),

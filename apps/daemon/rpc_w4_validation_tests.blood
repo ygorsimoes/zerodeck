@@ -123,43 +123,7 @@ priv fn w4_write_plugin(
 }
 
 priv fn w4r_config(root: str, port: u16) -> DaemonConfig needs { std.sys.Fs } {
-    let euid = match std.os.current_euid() {
-        .Some(uid) => uid,
-        .None => 0u32,
-    }
-    let is_root = euid == 0u32
-    let host_uid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
-    let host_gid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
-    DaemonConfig {
-        host: "127.0.0.1",
-        port,
-        unprivileged_path: root.clone(),
-        privileged_path: root.clone(),
-        user_home: root.clone(),
-        plugins_dir: "${root}/plugins",
-        settings_dir: "${root}/settings",
-        runtime_dir: "${root}/data",
-        log_dir: "${root}/logs",
-        python_bin: resolve_python_bin(.None),
-        python_host_dir: resolve_python_host_dir(.None),
-        version: "0.1.7",
-        build_id: "w4-validation",
-        invocation_id: "w4-invocation",
-        safe_mode: false,
-        check_config: false,
-        healthcheck: false,
-        frontend_dir: .None,
-        update_status_path: .None,
-        host_user: .None,
-        host_uid,
-        host_gid,
-        host_groups: Vec.new<u32>(),
-        update_root: root.clone(),
-        controller_path: "${root}/bin/zerodeckctl",
-        cef_debugger_base_url: "http://127.0.0.1:18080",
-        cef_frontend_base_url: "http://127.0.0.1:1337",
-        disable_cef: false,
-    }
+    test_daemon_config(root, port, "w4-validation", "w4-invocation")
 }
 
 priv fn w4r_free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
@@ -707,7 +671,7 @@ priv fn w4_frame_has(frames: std.json.Value, wanted: str) -> bool {
 }
 
 test "W4 P1-01 legacy HTTP RPC blocks /healthz and WS ping until the plugin responds" {
-    provide { storage.SafeFsHost, std.sys.Host, std.tasks.PoolTasks, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
+    provide { TestDaemonRuntime } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-w4-p101")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
@@ -742,7 +706,7 @@ test "W4 P1-01 legacy HTTP RPC blocks /healthz and WS ping until the plugin resp
 }
 
 test "W4 P1-02 concurrent WS reply is lost while legacy HTTP RPC completes" {
-    provide { storage.SafeFsHost, std.sys.Host, std.tasks.PoolTasks, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
+    provide { TestDaemonRuntime } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-w4-p102")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
@@ -797,7 +761,7 @@ test "W4 P1-02 concurrent WS reply is lost while legacy HTTP RPC completes" {
 }
 
 test "W4 P1-03 worker in_flight_calls stays at 16 after coordinator timeout and rejects the 17th call" {
-    provide { storage.SafeFsHost, std.sys.Host, std.tasks.PoolTasks, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
+    provide { TestDaemonRuntime } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-w4-p103")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
@@ -951,7 +915,7 @@ test "W4 P1-03 worker in_flight_calls stays at 16 after coordinator timeout and 
 }
 
 test "W4 P1-08 plugin upgrade drops the DISCARD frame of a pending call" {
-    provide { storage.SafeFsHost, std.sys.Host, std.tasks.PoolTasks, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
+    provide { TestDaemonRuntime } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-w4-p108-up")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
@@ -995,7 +959,7 @@ test "W4 P1-08 plugin upgrade drops the DISCARD frame of a pending call" {
 }
 
 test "W4 P1-08 disable, uninstall and reload leave pending calls hanging without DISCARD" {
-    provide { storage.SafeFsHost, std.sys.Host, std.tasks.PoolTasks, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
+    provide { TestDaemonRuntime } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-w4-p108-lc")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
@@ -1054,7 +1018,7 @@ test "W4 P1-08 disable, uninstall and reload leave pending calls hanging without
 }
 
 test "W4 §5.4 CallCoordinator promotes 240 waiting calls FIFO with indexed O(1) lookup" {
-    provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+    provide { TestHostResolver } {
         let coord = CallCoordinator.with_limits(512u64, 60_000_000_000u64, 64u64, 256u64, 256u64)
         let scope = replay.SyncScope.Session("w4-perf-54")
         let t0: u64 = 1_000_000_000_000u64

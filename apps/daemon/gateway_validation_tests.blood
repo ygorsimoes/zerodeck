@@ -77,39 +77,9 @@ priv fn gv_write_plugin(
 }
 
 priv fn gv_config(root: str, port: u16, update_status_path: Option<str>) -> DaemonConfig needs { std.sys.Fs } {
-    let is_root = gv_is_root()
-    let host_uid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
-    let host_gid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
-    DaemonConfig {
-        host: "127.0.0.1",
-        port,
-        unprivileged_path: root.clone(),
-        privileged_path: root.clone(),
-        user_home: root.clone(),
-        plugins_dir: "${root}/plugins",
-        settings_dir: "${root}/settings",
-        runtime_dir: "${root}/data",
-        log_dir: "${root}/logs",
-        python_bin: resolve_python_bin(.None),
-        python_host_dir: resolve_python_host_dir(.None),
-        version: "0.1.7",
-        build_id: "gv-test",
-        invocation_id: "gv-invocation",
-        safe_mode: false,
-        check_config: false,
-        healthcheck: false,
-        frontend_dir: .None,
-        update_status_path: update_status_path.clone(),
-        host_user: .None,
-        host_uid,
-        host_gid,
-        host_groups: Vec.new<u32>(),
-        update_root: root.clone(),
-        controller_path: "${root}/bin/zerodeckctl",
-        cef_debugger_base_url: "http://127.0.0.1:18080",
-        cef_frontend_base_url: "http://127.0.0.1:1337",
-        disable_cef: false,
-    }
+    let cfg = test_daemon_config(root, port, "gv-test", "gv-invocation");
+    cfg.update_status_path = update_status_path.clone();
+    cfg
 }
 
 priv fn gv_free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
@@ -438,7 +408,7 @@ priv fn gv_assert_no_fatal(result_text: str, parsed: std.json.Value) needs { std
 }
 
 test "CEF HTTP endpoints return live supervisor status and JSON instead of 503" {
-    provide { storage.SafeFsHost, std.sys.Host, std.tasks.PoolTasks, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
+    provide { TestDaemonRuntime } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-gv-cef")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
@@ -468,7 +438,7 @@ test "CEF HTTP endpoints return live supervisor status and JSON instead of 503" 
 }
 
 test "legacy HTTP call_plugin_method reaches the live plugin worker like WS does" {
-    provide { storage.SafeFsHost, std.sys.Host, std.tasks.PoolTasks, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
+    provide { TestDaemonRuntime } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-gv-legacy")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
@@ -492,7 +462,7 @@ test "legacy HTTP call_plugin_method reaches the live plugin worker like WS does
 }
 
 test "update_status reflects a controller snapshot written after daemon startup" {
-    provide { storage.SafeFsHost, std.sys.Host, std.tasks.PoolTasks, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
+    provide { TestDaemonRuntime } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-gv-update")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
@@ -514,7 +484,7 @@ test "update_status reflects a controller snapshot written after daemon startup"
 }
 
 test "debug plugin hot reload is watched and emits reload events" {
-    provide { storage.SafeFsHost, std.sys.Host, std.tasks.PoolTasks, processes.SpawnHost, notify.NotifyHost, gateway_fetch.LiteralResolver, tls_native.TlsHost, tls_native.NativeTls, tls.Disabled } {
+    provide { TestDaemonRuntime } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zd-gv-watch")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()

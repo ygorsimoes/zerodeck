@@ -112,7 +112,7 @@ priv fn lca_run_install(
 }
 
 test "async local plugin install job completes without blocking the reactor" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+    provide { TestSafeSpawnHosts } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w4-async-local")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
@@ -148,7 +148,7 @@ test "async local plugin install job completes without blocking the reactor" {
 }
 
 test "async remote install job streams and stages remote_binary asynchronously" {
-    provide { storage.SafeFsHost, std.sys.Host, processes.SpawnHost, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
+    provide { TestSafeSpawnHosts } {
         let td = std.r#test.TempDir.new_in("/var/tmp", "zc-w4-async-remotebin")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()

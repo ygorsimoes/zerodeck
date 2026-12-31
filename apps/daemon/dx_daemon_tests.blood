@@ -93,27 +93,12 @@ test "check-config failure prints a next line and no startup summary" {
         let td = std.r#test.TempDir.new_in("/tmp", "zd-daemon-checkcfg")?
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.r#test.TempDir.path(td).clone()
-        let cfg = DaemonConfig {
-            host: "127.0.0.1",
-            port: 0u16,
-            unprivileged_path: base.clone(),
-            privileged_path: base.clone(),
-            user_home: base.clone(),
-            plugins_dir: "${base}/plugins",
-            settings_dir: "${base}/settings",
-            runtime_dir: "${base}/data",
-            log_dir: "${base}/logs",
-            python_bin: "/usr/bin/python3",
-            python_host_dir: "${base}/no-such-host",
-            version: "0.1.7",
-            build_id: "dx-check-config",
-            invocation_id: "",
-            safe_mode: false,
-            check_config: true,
-            healthcheck: false,
-            host_uid: .None,
-            host_gid: .None,
-        }
+        let cfg = test_daemon_config(base.clone(), 0u16, "dx-check-config", "")
+        cfg.python_bin = "/usr/bin/python3"
+        cfg.python_host_dir = "${base}/no-such-host"
+        cfg.check_config = true
+        cfg.host_uid = .None
+        cfg.host_gid = .None
         let code = run_daemon_with_ready(cfg, -1i32)
         assert code == 1i32
         let err = std.sys.Stdio.Capture.stderr_text()?

@@ -1,0 +1,156 @@
+/// Shared test helpers for `apps/daemon` test files.
+namespace daemon
+
+/// Minimal test-harness skip primitive: emits a structured marker that
+/// `zerodeck-policy test-gate` counts and reports as `skipped=<test>: <reason>` while
+/// `blood test` still runs the file.
+fn test_skip(reason: str) {
+    let msg = "BLOOD_TEST_SKIP_V1 ${reason}"
+    let _ = dbg(msg)
+}
+
+/// Builds the common daemon configuration used by test fixtures.
+fn test_daemon_config(
+    root: str,
+    port: u16,
+    build_id: str,
+    invocation_id: str,
+) -> DaemonConfig needs { std.sys.Fs } {
+    let is_root = match std.os.current_euid() {
+        .Some(uid) => uid == 0u32,
+        .None => false,
+    }
+    let host_uid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
+    let host_gid: Option<u32> = if is_root { .Some(65534u32) } else { .None }
+    DaemonConfig {
+        host: "127.0.0.1",
+        port,
+        unprivileged_path: root.clone(),
+        privileged_path: root.clone(),
+        user_home: root.clone(),
+        plugins_dir: "${root}/plugins",
+        settings_dir: "${root}/settings",
+        runtime_dir: "${root}/data",
+        log_dir: "${root}/logs",
+        python_bin: resolve_python_bin(.None),
+        python_host_dir: resolve_python_host_dir(.None),
+        version: "0.1.7",
+        build_id: build_id.clone(),
+        invocation_id: invocation_id.clone(),
+        safe_mode: false,
+        check_config: false,
+        healthcheck: false,
+        frontend_dir: .None,
+        update_status_path: .None,
+        host_user: .None,
+        host_uid,
+        host_gid,
+        host_groups: Vec.new<u32>(),
+        update_root: root.clone(),
+        controller_path: "${root}/bin/zerodeckctl",
+        cef_debugger_base_url: "http://127.0.0.1:18080",
+        cef_frontend_base_url: "http://127.0.0.1:1337",
+        disable_cef: false,
+    }
+}
+
+/// Builds the common gateway configuration used by daemon tests.
+fn test_gateway_cfg(
+    build_id: str,
+    invocation_id: str,
+    auth_token: str,
+    python_host_ready: bool,
+    safe_mode: bool,
+) -> gateway_http.GatewayConfig {
+    gateway_http.GatewayConfig {
+        version: "0.1.7",
+        build_id: build_id.clone(),
+        python_host_ready,
+        safe_mode,
+        invocation_id: invocation_id.clone(),
+        auth_token: auth_token.clone(),
+    }
+}
+
+/// Builds the common loopback gateway server configuration used by daemon tests.
+fn test_server_cfg(max_conns: u64, drain_ms: u64) -> gateway_http.GatewayServerConfig {
+    gateway_http.GatewayServerConfig {
+        host: "127.0.0.1",
+        port: 0u16,
+        max_conns,
+        drain_ms,
+        tick_ms: 5u64,
+    }
+}
+
+/// Builds the integration test daemon configuration shared across daemon suites.
+fn integration_config(root: str) -> DaemonConfig needs { std.sys.Fs } {
+    let cfg = test_daemon_config(root, 0u16, "integration-test", "it-invocation");
+    cfg.cef_debugger_base_url = "http://127.0.0.1:8080";
+    cfg.cef_frontend_base_url = "";
+    cfg
+}
+
+/// Shared native runtime provider stack for daemon integration tests.
+layer TestDaemonRuntime = {
+    storage.SafeFsHost,
+    std.sys.Host,
+    std.tasks.PoolTasks,
+    processes.SpawnHost,
+    notify.NotifyHost,
+    gateway_fetch.LiteralResolver,
+    tls_native.TlsHost,
+    tls_native.NativeTls,
+    tls.Disabled,
+}
+
+/// Shared native host stack without the pool/CEF-disabled layer.
+layer TestNativeHosts = {
+    storage.SafeFsHost,
+    std.sys.Host,
+    processes.SpawnHost,
+    notify.NotifyHost,
+    gateway_fetch.LiteralResolver,
+    tls_native.TlsHost,
+    tls_native.NativeTls,
+}
+
+/// Shared native host stack with plaintext TLS disabled.
+layer TestNativeHostsDisabled = {
+    storage.SafeFsHost,
+    std.sys.Host,
+    processes.SpawnHost,
+    notify.NotifyHost,
+    gateway_fetch.LiteralResolver,
+    tls_native.TlsHost,
+    tls_native.NativeTls,
+    tls.Disabled,
+}
+
+/// Shared safe-fs + spawn stack with plaintext fetch TLS.
+layer TestSafeSpawnHosts = {
+    storage.SafeFsHost,
+    std.sys.Host,
+    processes.SpawnHost,
+    gateway_fetch.LiteralResolver,
+    gateway_fetch.DisabledFetchTls,
+}
+
+/// Shared host + literal resolver + plaintext fetch TLS stack.
+layer TestHostResolver = {
+    std.sys.Host,
+    gateway_fetch.LiteralResolver,
+    gateway_fetch.DisabledFetchTls,
+}
+
+/// Shared host + spawn stack.
+layer TestHostSpawn = {
+    std.sys.Host,
+    processes.SpawnHost,
+}
+
+/// Shared host + safe-fs stack.
+layer TestHostSafeFs = {
+    std.sys.Host,
+    storage.SafeFsHost,
+}

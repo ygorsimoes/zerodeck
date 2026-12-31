@@ -31,6 +31,72 @@ priv fn ops_tar_read_entry_bounded(mut reader: archives.TarReader, max_bytes: u6
     .Ok(std.bytes.Bytes.into_vec(move data))
 }
 
+priv fn ops_sync_dir_path(path: str) -> Result<(), OpError> needs { std.sys.Fs } {
+    let synced: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path.clone()))?)
+    } catch {
+        err => .Err(err)
+    }
+    match synced {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err(op_fail("cannot sync staged directory '${path}': ${err.kind}")),
+    }
+}
+
+/// Recursively flushes every staged directory entry (including implicit ancestors) after its
+/// child directories. Regular staged files are flushed separately through `ops_sync_staged_tree`.
+priv fn ops_sync_staged_dirs(path: str) -> Result<(), OpError> needs { std.sys.Fs } {
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.list(path.clone())?)
+    } catch {
+        err => .Err(err)
+    }
+    let entries = match listed {
+        .Ok(v) => v,
+        .Err(err) => return .Err(op_fail("cannot read staged directory '${path}': ${err.kind}")),
+    }
+    for entry in entries {
+        let child = host.path_join(path.clone(), entry.name.clone())
+        if entry.kind is .Dir {
+            ops_sync_staged_dirs(child.clone())?
+        } else if !(entry.kind is .File) {
+            return .Err(op_fail("staged tree contains an unexpected non-regular entry '${child}'"))
+        }
+    }
+    ops_sync_dir_path(path)
+}
+
+/// Single staging-tree durability barrier run before the atomic root rename: every staged file
+/// with owner-read is fsynced with `SyncMode.Stable` and every staged directory entry is synced.
+/// Files without owner-read are flushed while their descriptor is still open (see
+/// `ops_restore_stream_file`). Deferring the per-file fsyncs until all writes are complete lets
+/// the filesystem batch journal commits while preserving the POSIX guarantee that no partially
+/// persisted payload is exposed after a crash.
+priv fn ops_sync_staged_tree(staged_files: Vec<str>, staging_root: str) -> Result<(), OpError> needs { std.sys.Fs } {
+    for file in staged_files {
+        let opened: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.open(file.clone(), std.sys.OpenHow.ReadNonBlockNoFollow)?)
+        } catch {
+            err => .Err(err)
+        }
+        let fd = match opened {
+            .Ok(f) => f,
+            .Err(err) => return .Err(op_fail("cannot open staged file '${file}': ${err.kind}")),
+        }
+        let synced: Result<(), std.sys.IoError> = try {
+            .Ok(std.sys.Fs.sync(fd, .Stable)?)
+        } catch {
+            err => .Err(err)
+        }
+        std.sys.Fs.close_quiet(move fd)
+        match synced {
+            .Ok(()) => {}
+            .Err(err) => return .Err(op_fail("cannot sync staged file '${file}': ${err.kind}")),
+        }
+    }
+    ops_sync_staged_dirs(staging_root)
+}
+
 priv fn ops_restore_stream_file(
     mut reader: archives.TarReader,
     dest: str,
@@ -93,15 +159,22 @@ priv fn ops_restore_stream_file(
             return .Err(err)
         }
     }
-    let synced: Result<(), std.sys.IoError> = try {
-        .Ok(std.sys.Fs.sync(out_fd, .Stable)?)
-    } catch {
-        err => .Err(err)
-    }
-    std.sys.Fs.close_quiet(move out_fd)
-    match synced {
-        .Ok(()) => .Ok((size, hasher.hex())),
-        .Err(err) => .Err(op_fail("cannot sync staged file '${dest}': ${err.kind}")),
+    if (file_mode & 0o400u32) == 0u32 {
+        // Files without owner-read cannot be reopened by the staged-tree barrier, so flush
+        // them while their descriptor is still open.
+        let synced: Result<(), std.sys.IoError> = try {
+            .Ok(std.sys.Fs.sync(out_fd, .Stable)?)
+        } catch {
+            err => .Err(err)
+        }
+        std.sys.Fs.close_quiet(move out_fd)
+        match synced {
+            .Ok(()) => .Ok((size, hasher.hex())),
+            .Err(err) => .Err(op_fail("cannot sync staged file '${dest}': ${err.kind}")),
+        }
+    } else {
+        std.sys.Fs.close_quiet(move out_fd)
+        .Ok((size, hasher.hex()))
     }
 }
 
@@ -212,6 +285,8 @@ pub fn ops_restore_from_fd(
     defer archives.TarReader.close(move reader)
     let manifest_bytes: Option<Vec<u8>> = .None
     let file_entries = Vec.new<backup.FileEntry>()
+    let ensured_dirs = std.Set.new<str>()
+    let staged_files = Vec.new<str>()
     let total = 0u64
     loop {
         let next_entry: Result<Option<archives.TarEntry>, str> = try {
@@ -252,23 +327,32 @@ pub fn ops_restore_from_fd(
         }
         let dest = host.path_join(staging, entry.path.clone())
         if entry.kind is .Directory {
-            let dir_mode = ops_backup_safe_mode(entry.mode, true)
-            let created = host_fs.create_dir_mode(dest.clone(), dir_mode)
-            match created {
-                .Ok(()) => {}
-                .Err(err) => return .Err(op_fail(host_fs.HostFsError.message(err))),
+            if !ensured_dirs.contains_str(dest) {
+                let dir_mode = ops_backup_safe_mode(entry.mode, true)
+                let created = host_fs.create_dir_mode(dest.clone(), dir_mode)
+                match created {
+                    .Ok(()) => {}
+                    .Err(err) => return .Err(op_fail(host_fs.HostFsError.message(err))),
+                }
+                let _ = ensured_dirs.insert_str_view(dest.clone())
             }
             continue
         }
         let parent = host.path_parent(dest.clone())
         if parent != "." && parent != "/" && parent != host.path_parent(parent.clone()) {
-            match host_fs.create_dir_mode(parent.clone(), 0o700u32) {
-                .Ok(()) => {}
-                .Err(err) => return .Err(op_fail(host_fs.HostFsError.message(err))),
+            if !ensured_dirs.contains_str(parent) {
+                match host_fs.create_dir_mode(parent.clone(), 0o700u32) {
+                    .Ok(()) => {}
+                    .Err(err) => return .Err(op_fail(host_fs.HostFsError.message(err))),
+                }
+                let _ = ensured_dirs.insert_str_view(parent.clone())
             }
         }
         let file_mode = ops_backup_safe_mode(entry.mode, false)
         let (size, sha256) = ops_restore_stream_file(mut reader, dest.clone(), file_mode, total)?
+        if (file_mode & 0o400u32) != 0u32 {
+            staged_files.push(dest.clone())
+        }
         total = total + size
         file_entries.push(backup.FileEntry {
             path: entry.path.clone(),
@@ -334,6 +418,7 @@ pub fn ops_restore_from_fd(
             return .Err(op_fail("stale restore artifact exists at '${previous}'"))
         }
     }
+    ops_sync_staged_tree(staged_files, staging.clone())?
     let applied = Vec.new<OpsRestoreApplied>()
     let replaced = Vec.new<str>()
     for rp in plan.root_plans.clone() {

@@ -863,6 +863,27 @@ fn ot_tar_fixture_finish(mut out: std.bytes.Bytes) -> Vec<u8> {
     std.compress.gzip.compress(out.view_of())
 }
 
+/// Encodes a TAR fixture as concatenated gzip members of `chunk_bytes` uncompressed bytes each,
+/// matching the legacy 64 KiB-per-member backup layout.
+fn ot_tar_fixture_finish_members(mut out: std.bytes.Bytes, chunk_bytes: u64) -> Vec<u8> {
+    let i = 0u64
+    while i < 1024u64 {
+        out.push_byte(0u8)
+        i = i + 1u64
+    }
+    let raw = out.view_of()
+    let gz = Vec.new<u8>()
+    let off = 0u64
+    while off < raw.len {
+        let rem = raw.len - off
+        let take = if rem < chunk_bytes { rem } else { chunk_bytes }
+        let member = std.compress.gzip.compress(raw[off..off + take])
+        gz.push_bytes(member.view_of())
+        off = off + take
+    }
+    gz
+}
+
 fn ot_hash_file_stream(path: str) -> str needs { std.sys.Fs } {
     let fd = match (try std.sys.Fs.open(path.clone(), std.sys.OpenHow.ReadNonBlockNoFollow)) {
         .Ok(f) => f,
@@ -1103,7 +1124,76 @@ test "backup and restore normalize 0664/0775 modes, accept legacy writable modes
     }
 }
 
-// Observed isolated runtime ~58s on a loaded host; allow 3x headroom without dropping 10k coverage.
+test "restore accepts legacy multi-member gzip backup archives" {
+    provide { TestControllerRuntime } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-restore-multimember")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let manifest_json = "{\"schema\":2,\"created_unix\":1700000000,\"source\":\"/hb\",\"roots\":[\"settings\",\"data\"],\"root_states\":[{\"root\":\"settings\",\"state\":\"empty\"},{\"root\":\"data\",\"state\":\"present\"}]}"
+        let payload = std.text.repeat("legacy-chunk-".clone(), 10_000u64)
+        let tar = std.bytes.Bytes.new()
+        ot_tar_fixture_entry(mut tar, "manifest.json", 0o644u32, 48u8, "", std.bytes.of_str(manifest_json).view_of())
+        ot_tar_fixture_entry(mut tar, "data/legacy-multi.txt", 0o644u32, 48u8, "", std.bytes.of_str(payload.clone()).view_of())
+        // Old backups emitted one gzip member per 64 KiB TAR chunk.
+        let legacy_gz = ot_tar_fixture_finish_members(mut tar, 65_536u64)
+        let out_dir = host.path_join(base.clone(), "out")
+        ot_mkdir(out_dir.clone())
+        let archive = host.path_join(out_dir.clone(), "legacy-multimember.tar.gz")
+        ot_write_bytes(archive.clone(), legacy_gz.view_of(), 0o600u32)
+        let sha = ot_hash_file_stream(archive.clone())
+
+        let root = host.path_join(base.clone(), "root")
+        ot_mkdir(root.clone())
+        let target_hb = host.path_join(base.clone(), "target-hb")
+        ot_mkdir(target_hb.clone())
+        let bin = host.path_join(base.clone(), "bin")
+        ot_mkdir(bin.clone())
+        let systemctl = ot_inactive_systemctl(bin)
+
+        let restored = op_restore(root, target_hb.clone(), archive, sha, systemctl, false)
+        if restored.exit_code != 0u8 {
+            std.test.fail_msg("legacy multi-member restore failed: ${restored.stderr}")
+        }
+        assert std.sys.Fs.read_text(host.path_join(target_hb.clone(), "data/legacy-multi.txt"))? == payload
+    }
+}
+
+test "restore stages and syncs unreadable 0000 files without reopening them" {
+    provide { TestControllerRuntime } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-ctl-restore-0000")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td).clone()
+        let manifest_json = "{\"schema\":2,\"created_unix\":1700000000,\"source\":\"/hb\",\"roots\":[\"settings\",\"data\"],\"root_states\":[{\"root\":\"settings\",\"state\":\"empty\"},{\"root\":\"data\",\"state\":\"present\"}]}"
+        let tar = std.bytes.Bytes.new()
+        ot_tar_fixture_entry(mut tar, "manifest.json", 0o644u32, 48u8, "", std.bytes.of_str(manifest_json).view_of())
+        ot_tar_fixture_entry(mut tar, "data/private.txt", 0o000u32, 48u8, "", std.bytes.of_str("hidden").view_of())
+        let gz = ot_tar_fixture_finish(mut tar)
+        let out_dir = host.path_join(base.clone(), "out")
+        ot_mkdir(out_dir.clone())
+        let archive = host.path_join(out_dir.clone(), "private.tar.gz")
+        ot_write_bytes(archive.clone(), gz.view_of(), 0o600u32)
+        let sha = ot_hash_file_stream(archive.clone())
+
+        let root = host.path_join(base.clone(), "root")
+        ot_mkdir(root.clone())
+        let target_hb = host.path_join(base.clone(), "target-hb")
+        ot_mkdir(target_hb.clone())
+        let bin = host.path_join(base.clone(), "bin")
+        ot_mkdir(bin.clone())
+        let systemctl = ot_inactive_systemctl(bin)
+
+        let restored = op_restore(root, target_hb.clone(), archive, sha, systemctl, false)
+        if restored.exit_code != 0u8 {
+            std.test.fail_msg("0000 restore failed: ${restored.stderr}")
+        }
+        let st = std.sys.Fs.lstat(host.path_join(target_hb.clone(), "data/private.txt"))?
+        assert st.len == 6u64
+        assert (st.mode.to_u32() & 0o777u32) == 0u32
+    }
+}
+
+// Prints per-phase wall milliseconds and archive bytes via dbg (visible with --show-output) for
+// legible before/after comparisons; keeps 180s headroom without asserting on wall time.
 @timeout(ms: 180000)
 test "backup and restore roundtrip over 10000 entries" {
     provide { TestControllerRuntime } {
@@ -1115,6 +1205,7 @@ test "backup and restore roundtrip over 10000 entries" {
         let data_dir = host.path_join(hb.clone(), "data")
         ot_mkdir(data_dir.clone())
 
+        let fixture_start = std.perf.now_ns()
         // Create 10,050 tiny files across 101 buckets (100 files per bucket except last 50).
         let total_files = 10_050u64
         let created = 0u64
@@ -1129,14 +1220,18 @@ test "backup and restore roundtrip over 10000 entries" {
             std.sys.Fs.close_quiet(move fd)
             created = created + 1u64
         }
+        let fixture_ms = (std.perf.now_ns() - fixture_start) / 1_000_000u64
 
         let out_dir = host.path_join(base.clone(), "out")
         ot_mkdir(out_dir.clone())
         let archive = host.path_join(out_dir.clone(), "many.tar.gz")
+        let backup_start = std.perf.now_ns()
         let made = op_backup(hb, archive.clone(), false)
+        let backup_ms = (std.perf.now_ns() - backup_start) / 1_000_000u64
         if made.exit_code != 0u8 {
             std.test.fail_msg("10k backup failed: ${made.stderr}")
         }
+        let archive_bytes = std.sys.Fs.lstat(archive.clone())?.len
         let sha = ot_hash_file_stream(archive.clone())
 
         let root = host.path_join(base.clone(), "root")
@@ -1147,7 +1242,10 @@ test "backup and restore roundtrip over 10000 entries" {
         ot_mkdir(bin.clone())
         let systemctl = ot_inactive_systemctl(bin)
 
+        let restore_start = std.perf.now_ns()
         let restored = op_restore(root, target_hb.clone(), archive, sha, systemctl, false)
+        let restore_ms = (std.perf.now_ns() - restore_start) / 1_000_000u64
+        let _ = dbg("ops_backup_10k fixture_ms=${fixture_ms} backup_ms=${backup_ms} restore_ms=${restore_ms} archive_bytes=${archive_bytes}")
         if restored.exit_code != 0u8 {
             std.test.fail_msg("10k restore failed: ${restored.stderr}")
         }

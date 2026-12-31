@@ -53,12 +53,11 @@ priv fn ss_blood(stage_extra: str, lib64: str) -> str {
 }
 
 test "sysroot-sync accepts the normalized synchronized fixture" {
-    provide { std.sys.SystemFs } {
-        let td = std.r#test.TempDir.new_in("/tmp", "zd-policy-sysroot-ok")?
-        defer std.r#test.TempDir.close_quiet(move td)
-        let root: str = td.path().clone()
-        let empty: str = "".clone()
-        let lib64: str = "/usr/lib64".clone()
+    provide { std.sys.MemFs } {
+        let td: str = "/zd-policy-sysroot-ok"
+        let root: str = td
+        let empty: str = ""
+        let lib64: str = "/usr/lib64"
         ss_setup(root.clone(), ss_main(empty.clone(), lib64.clone()), ss_blood(empty.clone(), lib64.clone()))
         let run: GateRun = run_sysroot_sync(root)
         assert run.exit_code == 0u8
@@ -68,10 +67,9 @@ test "sysroot-sync accepts the normalized synchronized fixture" {
 }
 
 test "sysroot-sync rejects missing Dockerfiles" {
-    provide { std.sys.SystemFs } {
-        let td = std.r#test.TempDir.new_in("/tmp", "zd-policy-sysroot-missing")?
-        defer std.r#test.TempDir.close_quiet(move td)
-        let run: GateRun = run_sysroot_sync(td.path().clone())
+    provide { std.sys.MemFs } {
+        let td: str = "/zd-policy-sysroot-missing"
+        let run: GateRun = run_sysroot_sync(td)
         assert run.exit_code == 1u8
         assert std.text.contains(run.stderr.clone(), "check-sysroot-sync: missing ")
         assert std.text.contains(run.stderr.clone(), "Dockerfile")
@@ -79,43 +77,39 @@ test "sysroot-sync rejects missing Dockerfiles" {
 }
 
 test "sysroot-sync rejects missing stages and missing sysroot blocks" {
-    provide { std.sys.SystemFs } {
-        let td = std.r#test.TempDir.new_in("/tmp", "zd-policy-sysroot-nostage-main")?
-        defer std.r#test.TempDir.close_quiet(move td)
-        let root: str = td.path().clone()
-        let empty: str = "".clone()
-        ss_setup(root.clone(), "FROM ubuntu AS blood\nRUN true\n".clone(), ss_blood(empty.clone(), "/usr/lib64".clone()))
+    provide { std.sys.MemFs } {
+        let td: str = "/zd-policy-sysroot-nostage-main"
+        let root: str = td
+        let empty: str = ""
+        ss_setup(root.clone(), "FROM ubuntu AS blood\nRUN true\n", ss_blood(empty, "/usr/lib64"))
         let no_main_stage: GateRun = run_sysroot_sync(root)
         assert no_main_stage.exit_code == 1u8
         assert std.text.contains(no_main_stage.stderr.clone(), "check-sysroot-sync: Dockerfile has no glibc-sysroot stage")
 
-        let td2 = std.r#test.TempDir.new_in("/tmp", "zd-policy-sysroot-nostage-blood")?
-        defer std.r#test.TempDir.close_quiet(move td2)
-        let root2: str = td2.path().clone()
-        let empty: str = "".clone()
-        ss_setup(root2.clone(), ss_main(empty.clone(), "/usr/lib64".clone()), "FROM ubuntu AS blood-base\n".clone())
+        let td2: str = "/zd-policy-sysroot-nostage-blood"
+        let root2: str = td2
+        let empty: str = ""
+        ss_setup(root2.clone(), ss_main(empty, "/usr/lib64"), "FROM ubuntu AS blood-base\n")
         let no_blood_stage: GateRun = run_sysroot_sync(root2)
         assert no_blood_stage.exit_code == 1u8
         assert std.text.contains(no_blood_stage.stderr.clone(), "check-sysroot-sync: tools/blood/Dockerfile has no glibc-sysroot stage")
 
-        let td3 = std.r#test.TempDir.new_in("/tmp", "zd-policy-sysroot-noblock-main")?
-        defer std.r#test.TempDir.close_quiet(move td3)
-        let root3: str = td3.path().clone()
-        let empty: str = "".clone()
+        let td3: str = "/zd-policy-sysroot-noblock-main"
+        let root3: str = td3
+        let empty: str = ""
         let stage: str = ss_stage(empty.clone())
         let minimal_main: str = "${stage}FROM ubuntu AS blood\nRUN true\n"
-        ss_setup(root3.clone(), minimal_main, ss_blood(empty.clone(), "/usr/lib64".clone()))
+        ss_setup(root3.clone(), minimal_main, ss_blood(empty.clone(), "/usr/lib64"))
         let no_main_block: GateRun = run_sysroot_sync(root3)
         assert no_main_block.exit_code == 1u8
         assert std.text.contains(no_main_block.stderr.clone(), "check-sysroot-sync: Dockerfile has no complete /opt/glibc-sysroot copy/rewrite block")
 
-        let td4 = std.r#test.TempDir.new_in("/tmp", "zd-policy-sysroot-noblock-blood")?
-        defer std.r#test.TempDir.close_quiet(move td4)
-        let root4: str = td4.path().clone()
-        let empty: str = "".clone()
+        let td4: str = "/zd-policy-sysroot-noblock-blood"
+        let root4: str = td4
+        let empty: str = ""
         let stage: str = ss_stage(empty.clone())
         let minimal_blood: str = "${stage}FROM ubuntu AS blood-base\nRUN true\n"
-        ss_setup(root4.clone(), ss_main(empty.clone(), "/usr/lib64".clone()), minimal_blood)
+        ss_setup(root4.clone(), ss_main(empty.clone(), "/usr/lib64"), minimal_blood)
         let no_blood_block: GateRun = run_sysroot_sync(root4)
         assert no_blood_block.exit_code == 1u8
         assert std.text.contains(no_blood_block.stderr.clone(), "check-sysroot-sync: tools/blood/Dockerfile has no complete /opt/glibc-sysroot copy/rewrite block")
@@ -123,21 +117,19 @@ test "sysroot-sync rejects missing stages and missing sysroot blocks" {
 }
 
 test "sysroot-sync rejects diverged stages and diverged sysroot blocks" {
-    provide { std.sys.SystemFs } {
-        let td = std.r#test.TempDir.new_in("/tmp", "zd-policy-sysroot-divstage")?
-        defer std.r#test.TempDir.close_quiet(move td)
-        let root: str = td.path().clone()
-        let empty: str = "".clone()
-        ss_setup(root.clone(), ss_main(empty.clone(), "/usr/lib64".clone()), ss_blood("RUN extra\n".clone(), "/usr/lib64".clone()))
+    provide { std.sys.MemFs } {
+        let td: str = "/zd-policy-sysroot-divstage"
+        let root: str = td
+        let empty: str = ""
+        ss_setup(root.clone(), ss_main(empty, "/usr/lib64"), ss_blood("RUN extra\n", "/usr/lib64"))
         let bad_stage: GateRun = run_sysroot_sync(root)
         assert bad_stage.exit_code == 1u8
         assert std.text.contains(bad_stage.stderr.clone(), "check-sysroot-sync: Dockerfile and tools/blood/Dockerfile glibc-sysroot setup diverged")
 
-        let td2 = std.r#test.TempDir.new_in("/tmp", "zd-policy-sysroot-divblock")?
-        defer std.r#test.TempDir.close_quiet(move td2)
-        let root2: str = td2.path().clone()
-        let empty: str = "".clone()
-        ss_setup(root2.clone(), ss_main(empty.clone(), "/usr/lib64".clone()), ss_blood(empty.clone(), "/usr/lib/x86_64-linux-gnu".clone()))
+        let td2: str = "/zd-policy-sysroot-divblock"
+        let root2: str = td2
+        let empty: str = ""
+        ss_setup(root2.clone(), ss_main(empty.clone(), "/usr/lib64"), ss_blood(empty.clone(), "/usr/lib/x86_64-linux-gnu"))
         let bad_block: GateRun = run_sysroot_sync(root2)
         assert bad_block.exit_code == 1u8
         assert std.text.contains(bad_block.stderr.clone(), "check-sysroot-sync: Dockerfile and tools/blood/Dockerfile glibc-sysroot setup diverged")

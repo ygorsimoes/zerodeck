@@ -170,7 +170,7 @@ check-blood:
     just _blood-build
     just _release-security-check
 
-# Protocol DTO bindings: regenerate 44 TS files and compare byte-for-byte with the committed goldens
+# Protocol DTO bindings: regenerate all TS files (contracts/dto/*.json + index.ts) and compare byte-for-byte with the committed goldens
 [group('ci')]
 check-protocol:
     just _dto-check
@@ -496,11 +496,6 @@ bench-smoke:
 [group('release')]
 bench-baseline profile="quick" label="":
     just _bench-baseline "{{ profile }}" "{{ label }}"
-
-# Package only the managed generation archive (archive root: release.json, bin, python, frontend)
-[group('release')]
-dist-managed tag image="zerodeck:runtime":
-    just _dist managed "{{ tag }}" "{{ image }}"
 
 # Smoke the packaged runtime image and validate the release archives built from that same image
 [group('release')]
@@ -887,12 +882,6 @@ _blood-build-release:
     {{ blood }} blood build release.main -o .blood/bin/zerodeck-release
 
 [private]
-_blood-build-signer:
-    {{ blood }} blood pkg fetch
-    {{ blood }} mkdir -p .blood/bin
-    {{ blood }} blood build signer.main -o .blood/bin/zerodeck-signer
-
-[private]
 _blood-build:
     {{ blood }} blood pkg fetch
     {{ blood }} mkdir -p .blood/bin
@@ -911,7 +900,7 @@ _dto-check:
     {{ blood }} rm -rf .blood/dto-gen-out
     {{ blood }} blood build dto_gen.main -o .blood/bin/zerodeck-dto-gen
     {{ blood }} ./.blood/bin/zerodeck-dto-gen
-    {{ blood }} bash -lc 'set -euo pipefail; golden="$(find frontend/src/protocol/generated -maxdepth 1 -type f -name "*.ts" | wc -l | tr -d " ")"; generated="$(find .blood/dto-gen-out -maxdepth 1 -type f -name "*.ts" | wc -l | tr -d " ")"; test "${golden}" = 44; test "${generated}" = 44; diff -ru frontend/src/protocol/generated .blood/dto-gen-out'
+    {{ blood }} bash -lc 'set -euo pipefail; expected="$(( $(find contracts/dto -maxdepth 1 -type f -name "*.json" | wc -l | tr -d " ") + 1 ))"; golden="$(find frontend/src/protocol/generated -maxdepth 1 -type f -name "*.ts" | wc -l | tr -d " ")"; generated="$(find .blood/dto-gen-out -maxdepth 1 -type f -name "*.ts" | wc -l | tr -d " ")"; test "${golden}" = "${expected}"; test "${generated}" = "${expected}"; diff -ru frontend/src/protocol/generated .blood/dto-gen-out'
 
 [private]
 _dto-update:
@@ -925,15 +914,7 @@ _dto-update:
 [private]
 _test-lifecycle:
     {{ blood }} blood pkg fetch
-    {{ blood }} blood test --engine native \
-        apps/installer apps/recover \
-        packages/lifecycle/activation packages/lifecycle/admin \
-        packages/lifecycle/backup packages/lifecycle/boot_fs \
-        packages/lifecycle/host packages/lifecycle/host_fs \
-        packages/lifecycle/journal packages/lifecycle/journal_fs \
-        packages/lifecycle/recover_reader packages/lifecycle/selection \
-        packages/lifecycle/staging packages/lifecycle/trust \
-        packages/lifecycle/trust_crypto
+    {{ blood }} bash -lc 'set -euo pipefail; mapfile -t pkgs < <(find packages/lifecycle -mindepth 2 -maxdepth 2 -name package.blood | sed "s|/package.blood$||" | sort); test "${#pkgs[@]}" -gt 0; exec blood test --engine native apps/installer apps/recover "${pkgs[@]}"'
 
 [private]
 _test-qualification:
@@ -983,7 +964,7 @@ _test-qualification:
 [private]
 _test-recovery:
     {{ blood }} blood pkg fetch
-    {{ blood }} blood test --engine native apps/recover packages/lifecycle/recover_reader packages/lifecycle/journal packages/lifecycle/journal_fs
+    {{ blood }} blood test --engine native apps/recover packages/lifecycle/recover_reader packages/lifecycle/journal
 
 [private]
 _test-privileged:

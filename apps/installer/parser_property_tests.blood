@@ -1,0 +1,115 @@
+/// Property and fuzz tests for the `zerodeck-install` CLI parser.
+namespace installer
+
+priv fn installer_parse_fuzz_case(mut t: std.Tape) -> bool {
+    let tokens: [str; 20] = [
+        "verify",
+        "plan",
+        "install",
+        "host",
+        "--manifest",
+        "--signature",
+        "--keys",
+        "--channel",
+        "--version",
+        "--pr",
+        "--dry-run",
+        "--check",
+        "--yes",
+        "--quiet",
+        "--json",
+        "--root",
+        "--package",
+        "--",
+        "-h",
+        "--unknown",
+    ]
+    let args = Vec.new<str>()
+    let count = t.uint_span(0u64, 8u64)
+    for _ in 0u64..count {
+        if t.pick(4u64) == 0u64 {
+            let raw = if t.bool() { t.ascii(18u64) } else { t.utf8(12u64) }
+            args.push(raw)
+        } else {
+            let idx = t.pick(tokens.len())
+            args.push(tokens[idx].clone())
+        }
+    }
+    match parse(args) {
+        .Ok(_) => true,
+        .Err(err) => {
+            if err.message.is_empty() {
+                return false
+            }
+            if !err.usage.starts_with("Usage: zerodeck-install") {
+                return false
+            }
+            let kind = err.kind
+            let code = CliError.exit_code(err)
+            if kind == .Help {
+                code == EXIT_OK
+            } else {
+                code == EXIT_USAGE
+            }
+        },
+    }
+}
+
+priv fn installer_option_fuzz_case(mut t: std.Tape) -> bool {
+    let subcommands: [str; 4] = ["verify", "plan", "install", "host"]
+    let options: [str; 16] = [
+        "--manifest",
+        "--signature",
+        "--keys",
+        "--channel",
+        "--version",
+        "--pr",
+        "--dry-run",
+        "--check",
+        "--yes",
+        "--quiet",
+        "--json",
+        "--allow-http",
+        "--root",
+        "--package",
+        "--sha256",
+        "--bogus",
+    ]
+    let args = Vec.new<str>()
+    let sub = subcommands[t.pick(4u64)]
+    args.push(sub.clone())
+    let option_count = t.uint_span(0u64, 4u64)
+    for _ in 0u64..option_count {
+        let option = options[t.pick(options.len())]
+        args.push(option.clone())
+        if t.bool() {
+            args.push(t.ascii(8u64))
+        }
+    }
+    match (parse(args.clone()), parse(args)) {
+        (.Ok(a), .Ok(b)) => a == b,
+        (.Err(a), .Err(b)) => {
+            a.message.len() > 0u64
+                && a.usage.starts_with("Usage: zerodeck-install")
+                && a == b
+        },
+        _ => false,
+    }
+}
+
+test "arbitrary argv never traps the installer parser" {
+    verify.property(name: "installer_parse_fuzz", seed: 0x5EED_12A1, trials: 128u64) { mut t =>
+        installer_parse_fuzz_case(mut t)
+    }
+}
+
+test "generated installer options keep parse outcomes deterministic and typed" {
+    verify.property(name: "installer_option_fuzz", seed: 0x5EED_12A2, trials: 96u64) { mut t =>
+        installer_option_fuzz_case(mut t)
+    }
+}
+
+test "seeded installer parser fuzz corpus" (seed: u64, word: u64) {
+    let t = std.tape.fresh(seed ^ word)
+    assert installer_parse_fuzz_case(mut t)
+}

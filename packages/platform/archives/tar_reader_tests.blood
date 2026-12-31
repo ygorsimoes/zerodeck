@@ -475,3 +475,105 @@ test "tar open refuses symlinks, from_fd survives path swap, and allow_writable_
         assert r_fd.next_entry()?.is_none()
     }
 }
+
+priv fn tar_chunk_probe(
+    path: str,
+    size_a: u64,
+    size_b: u64,
+    step: u64,
+    seed: u64,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError, TarError } {
+    let payload_a = bytes_of(size_a, seed)
+    let payload_b = bytes_of(size_b, seed + 1u64)
+    let out = std.bytes.Bytes.with_capacity(size_a + size_b + 4096u64)
+    append_entry(mut out, "a.bin", 48u8, 0o644u32, payload_a.clone())
+    append_entry(mut out, "b.bin", 48u8, 0o644u32, payload_b.clone())
+    let bytes = finish_bytes(move out)
+    std.sys.Fs.write(path.clone(), bytes)?
+    let r = TarReader.open(path)?
+    defer TarReader.close(move r)
+    let .Some(first) = r.next_entry()? else { return false }
+    if first.path != "a.bin" || first.size != size_a {
+        return false
+    }
+    let data_a: Vec<u8> = []
+    let chunk = Vec.new<u8>()
+    loop {
+        chunk.clear()
+        match r.next_data(mut chunk, step)? {
+            .Some(_n) => data_a.push_bytes(chunk.view_of()),
+            .None => break,
+        }
+    }
+    if data_a != payload_a {
+        return false
+    }
+    let .Some(second) = r.next_entry()? else { return false }
+    if second.path != "b.bin" || second.size != size_b {
+        return false
+    }
+    let data_b: Vec<u8> = []
+    loop {
+        chunk.clear()
+        match r.next_data(mut chunk, step)? {
+            .Some(_n) => data_b.push_bytes(chunk.view_of()),
+            .None => break,
+        }
+    }
+    if data_b != payload_b {
+        return false
+    }
+    match r.next_entry()? {
+        .None => {}
+        .Some(_) => return false,
+    }
+    let counters = TarReader.counters(r)
+    counters.entries == 2u64
+        && counters.files == 2u64
+        && counters.content_bytes == size_a + size_b
+}
+
+test "tar content survives chunk boundaries and random read steps" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zc-tar-prop")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.r#test.TempDir.join(td, "prop.tar")?
+        verify.property(name: "tar_chunk_boundaries", seed: 0x5EED_7A21, trials: 24u64) { mut t =>
+            let size_a = if t.bool() {
+                t.uint_span(0u64, 128u64)
+            } else {
+                t.uint_span(65000u64, 74000u64)
+            }
+            let size_b = t.uint_span(0u64, 3000u64)
+            let step = t.uint_span(1u64, 2048u64)
+            let seed = t.uint_span(0u64, 1000u64)
+            try {
+                tar_chunk_probe(path.clone(), size_a, size_b, step, seed)?
+            } catch {
+                _ => false,
+            }
+        }
+    }
+}
+
+test "seeded tar chunk-boundary archive fuzz" (seed: u64, word: u64) {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zc-tar-prop-seed")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.r#test.TempDir.join(td, "prop.tar")?
+        let t = std.tape.fresh(seed ^ word)
+        let size_a = if t.bool() {
+            t.uint_span(0u64, 128u64)
+        } else {
+            t.uint_span(65000u64, 74000u64)
+        }
+        let size_b = t.uint_span(0u64, 3000u64)
+        let step = t.uint_span(1u64, 2048u64)
+        let ok = try {
+            tar_chunk_probe(path.clone(), size_a, size_b, step, seed % 1000u64)?
+        } catch {
+            _ => false,
+        }
+        assert ok
+    }
+}

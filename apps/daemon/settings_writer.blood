@@ -27,6 +27,9 @@ pub struct AsyncSettingsState {
     pub in_flight: bool,
     pub in_flight_seq: u64,
     pub in_flight_json: str,
+    pub in_flight_revision: u64,
+    /// Snapshot last submitted to the writer, used to detect genuinely new mutations.
+    pub attempted_json: str,
     pub retry: SettingsPersistRetry,
 }
 
@@ -37,6 +40,8 @@ pub fn AsyncSettingsState.new() -> AsyncSettingsState {
         in_flight: false,
         in_flight_seq: 0u64,
         in_flight_json: "".clone(),
+        in_flight_revision: 0u64,
+        attempted_json: "".clone(),
         retry: SettingsPersistRetry.new(),
     }
 }
@@ -84,25 +89,32 @@ priv fn apply_settings_write_result(
     if res.seq != st.in_flight_seq {
         return
     }
+    let written_revision = st.in_flight_revision
+    let stale = coord.settings_revision != written_revision
     st.in_flight = false
     if res.ok {
         st.retry.attempts = 0u64
         st.retry.next_attempt_at_ns = 0u64
         st.retry.backoff_ns = SETTINGS_PERSIST_BACKOFF_BASE_NS
         st.retry.abandoned_logged = false
-        // Only clear dirty if no newer mutation arrived while this write was in flight.
-        if coord.settings_json == st.in_flight_json {
+        // Only clear dirty if no newer mutation or synchronous write arrived while in flight.
+        if !stale && coord.settings_json == st.in_flight_json {
             coord.settings_dirty = false
         }
         st.in_flight_json = "".clone()
+        coord.complete_pending_settings_acks(now_ns, written_revision, true, "".clone())
         return
     }
     st.in_flight_json = "".clone()
+    if stale {
+        return
+    }
     coord.counters.record_settings_persist_failure(res.err_msg.clone())
     if st.retry.attempts >= SETTINGS_PERSIST_MAX_ATTEMPTS {
         st.retry.abandoned_logged = true
         st.retry.next_attempt_at_ns = 0u64
         std.sys.Stdio.eprintln("zerodeckd event=${EVENT_SETTINGS_PERSIST_ABANDONED} code=${CODE_SETTINGS_PERSIST_FAILED} attempts=${st.retry.attempts} error=${res.err_msg}")
+        coord.complete_pending_settings_acks(now_ns, written_revision, false, res.err_msg.clone())
     } else {
         let backoff = st.retry.backoff_ns
         let next = if now_ns > u64.MAX - backoff { u64.MAX } else { now_ns + backoff }
@@ -143,6 +155,13 @@ pub fn step_async_settings_persist(
         st.retry.abandoned_logged = false
         return
     }
+    if st.attempted_json != coord.settings_json {
+        // A genuinely new mutation gets a fresh retry budget even after abandonment.
+        st.retry.attempts = 0u64
+        st.retry.next_attempt_at_ns = 0u64
+        st.retry.backoff_ns = SETTINGS_PERSIST_BACKOFF_BASE_NS
+        st.retry.abandoned_logged = false
+    }
     if st.retry.attempts >= SETTINGS_PERSIST_MAX_ATTEMPTS {
         if !st.retry.abandoned_logged {
             st.retry.abandoned_logged = true
@@ -166,7 +185,9 @@ pub fn step_async_settings_persist(
             st.retry.attempts = st.retry.attempts + 1u64
             st.in_flight = true
             st.in_flight_seq = seq
-            st.in_flight_json = snapshot
+            st.in_flight_json = snapshot.clone()
+            st.in_flight_revision = coord.settings_revision
+            st.attempted_json = snapshot
         }
         .Err(_) => {}
     }
@@ -183,7 +204,7 @@ pub fn wait_settings_in_flight(
     while st.in_flight {
         match std.sync.Channel.recv_timeout<SettingsWriteResult>(res_ch, 5_000_000_000u64) {
             .Ok(res) => apply_settings_write_result(mut coord, mut st, res, now_ns),
-            .Err(.Timeout) => break,
+            .Err(.Timeout) => {}
             .Err(.Closed) => {
                 st.in_flight = false
                 break
@@ -202,7 +223,7 @@ pub fn flush_and_stop_settings_writer(
     now_ns: u64,
 ) needs { std.sys.Stdio, std.sys.Fs } {
     wait_settings_in_flight(mut coord, mut st, res_ch, now_ns)
-    if coord.settings_dirty && st.retry.attempts < SETTINGS_PERSIST_MAX_ATTEMPTS {
+    if coord.settings_dirty {
         let seq = st.next_seq
         st.next_seq = seq + 1u64
         let snapshot = coord.settings_json.clone()
@@ -216,18 +237,23 @@ pub fn flush_and_stop_settings_writer(
                 st.retry.attempts = st.retry.attempts + 1u64
                 st.in_flight = true
                 st.in_flight_seq = seq
-                st.in_flight_json = snapshot
+                st.in_flight_json = snapshot.clone()
+                st.in_flight_revision = coord.settings_revision
+                st.attempted_json = snapshot
                 wait_settings_in_flight(mut coord, mut st, res_ch, now_ns)
             }
             .Err(_) => {
                 // Fallback direct flush if the writer already exited.
+                let rev = coord.settings_revision
                 match write_loader_settings_json(settings_dir, snapshot) {
                     .Ok(()) => {
                         coord.settings_dirty = false
+                        coord.complete_pending_settings_acks(now_ns, rev, true, "".clone())
                     }
                     .Err(err) => {
                         coord.counters.record_settings_persist_failure(err.1.clone())
                         std.sys.Stdio.eprintln("zerodeckd event=${EVENT_SETTINGS_PERSIST_ABANDONED} code=${CODE_SETTINGS_PERSIST_FAILED} error=${err.1}")
+                        coord.complete_pending_settings_acks(now_ns, rev, false, err.1.clone())
                     }
                 }
             }
@@ -237,10 +263,26 @@ pub fn flush_and_stop_settings_writer(
     std.sync.Sink.close<SettingsWriteCmd>(cmd_sink)
 }
 
-/// True when a WS message text might execute a synchronous transactional plugin settings mutation.
+priv fn is_settings_tx_route(route: str) -> bool {
+    match route {
+        "loader/enable_plugin" | "loader/disable_plugin" | "loader/set_plugin_order" | "loader/uninstall_plugin" => true,
+        _ => false,
+    }
+}
+
+/// True when a decoded WS message executes a synchronous transactional plugin settings mutation.
+/// Uses the wire parser so JSON-escaped route strings cannot bypass the ordering guard.
 pub fn ws_message_may_mutate_settings_tx(text: str) -> bool {
-    text.contains("enable_plugin")
-        || text.contains("disable_plugin")
-        || text.contains("set_plugin_order")
-        || text.contains("uninstall_plugin")
+    match parse_ws_inbound(text) {
+        .Call { call } => is_settings_tx_route(call.route),
+        .FullSync { calls } => {
+            for call in calls {
+                if is_settings_tx_route(call.route) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
 }

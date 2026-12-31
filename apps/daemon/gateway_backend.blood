@@ -77,6 +77,7 @@ priv fn backend_start_plugin_locked(
     std.sys.Clock,
     std.sys.Net,
     std.sys.Process,
+    std.sys.Poll,
 } {
     let api_version = backend_plugin_api_version(coord, plugin_name.clone()) ?? 1i64
     let (route, rpc_args, _legacy_flag) = backend_build_rpc(plugin_name.clone(), method_name.clone(), args_json, legacy, api_version)
@@ -92,6 +93,12 @@ priv fn backend_start_plugin_locked(
             },
         },
         .Joined | .Queued => .Pending { call_id },
+        .DeferredSettingsAck => .Ready {
+            reply: gateway_http.PluginCallHttpReply {
+                status: 500u16,
+                body: "{\"success\":false,\"result\":\"unexpected deferred settings route\"}",
+            },
+        },
         .InvokePlugin { ipc_id, plugin_name: pname, method_name: mname, args_json: fargs, key: _, legacy: lflag } => {
             let outs = dispatch_invoke_plugin(mut workers, mut coord, now_ns, ipc_id, pname, mname, fargs, lflag)
             queue_deferred_ws(mut coord, outs)
@@ -116,6 +123,7 @@ priv fn backend_call_plugin_locked(
     std.sys.Clock,
     std.sys.Net,
     std.sys.Process,
+    std.sys.Poll,
     std.sys.Stdio,
 } {
     let api_version = backend_plugin_api_version(coord, plugin_name.clone()) ?? 1i64
@@ -139,6 +147,12 @@ priv fn backend_call_plugin_locked(
         .Joined => {}
         .Queued => {
             coord.promote_waiting()
+        }
+        .DeferredSettingsAck => {
+            finished = .Some(gateway_http.PluginCallHttpReply {
+                status: 500u16,
+                body: "{\"success\":false,\"result\":\"unexpected deferred settings route\"}",
+            })
         }
         .InvokePlugin { ipc_id, plugin_name: pname, method_name: mname, args_json: fargs, key: _, legacy: lflag } => {
             let outs = dispatch_invoke_plugin(mut workers, mut coord, now_ns, ipc_id, pname, mname, fargs, lflag)
@@ -205,6 +219,7 @@ pub layer DaemonGatewayBackend(runtime: DaemonRuntime): gateway_http.GatewayBack
     std.sys.Clock,
     std.sys.Net,
     std.sys.Process,
+    std.sys.Poll,
     std.sys.Stdio,
 } {
     fn cef_status() -> Option<str> {

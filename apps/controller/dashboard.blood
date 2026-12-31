@@ -260,10 +260,22 @@ priv fn dash_resume() -> Option<std.sys.TtyMode> needs { std.sys.Tty, std.sys.St
     }
 }
 
-priv fn dash_draw(machine: terminal.Machine, ctx: terminal.CommandContext) needs { std.sys.Stdio } {
-    let frame = terminal.render_ansi(machine, ctx)
-    dash_write_ignore(DASH_HOME)
-    dash_write_ignore(frame)
+priv fn dash_draw(
+    machine: terminal.Machine,
+    ctx: terminal.CommandContext,
+    mut canvas: terminal.Canvas,
+    mut out_buf: std.bytes.Bytes,
+) needs { std.sys.Stdio } {
+    out_buf.clear()
+    out_buf.push_str(DASH_HOME)
+    terminal.render_ansi_into(machine, ctx, mut canvas, mut out_buf)
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Stdio.write_out(out_buf.view_of())?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    let _ = res
 }
 
 /// Runs the interactive controller dashboard on the controlling TTY, restoring the terminal mode
@@ -277,6 +289,8 @@ pub fn run_controller_dashboard(cli: Cli) -> OpOutcome needs {
     let ctx = dash_ctx(cli)
     let (cols, rows) = dash_size()
     let machine = terminal.Machine.with_theme_size(dash_theme(cli), cols, rows)
+    let canvas = terminal.Canvas.empty()
+    let out_buf = std.bytes.Bytes.with_capacity(4096u64)
     let saved_mode: std.sys.TtyMode = match dash_enter_raw() {
         .Ok(mode) => mode,
         .Err(err) => return op_from_result(.Err(op_fail(err))),
@@ -288,10 +302,10 @@ pub fn run_controller_dashboard(cli: Cli) -> OpOutcome needs {
             return op_from_result(.Err(op_fail(err)))
         }
     }
-    dash_draw(machine, ctx)
+    dash_draw(machine, ctx, mut canvas, mut out_buf)
     let start = machine.start_effects()
     dash_apply_loads(mut machine, cli, start.reload)
-    dash_draw(machine, ctx)
+    dash_draw(machine, ctx, mut canvas, mut out_buf)
     let decoder = terminal.KeyDecoder.new()
     let active_mode = saved_mode
     let quit = false
@@ -367,7 +381,7 @@ pub fn run_controller_dashboard(cli: Cli) -> OpOutcome needs {
                 quit = true
                 break
             }
-            dash_draw(machine, ctx)
+            dash_draw(machine, ctx, mut canvas, mut out_buf)
         }
         if quit || machine.should_quit() {
             break
@@ -376,7 +390,7 @@ pub fn run_controller_dashboard(cli: Cli) -> OpOutcome needs {
         if new_cols != machine.width() || new_rows != machine.height() {
             let resize = machine.handle_event(.Resize { width: new_cols, height: new_rows })
             if resize.redraw {
-                dash_draw(machine, ctx)
+                dash_draw(machine, ctx, mut canvas, mut out_buf)
             }
         }
     }

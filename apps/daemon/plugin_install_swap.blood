@@ -11,6 +11,7 @@ priv fn rollback_install_job_pending(
     std.sys.Net,
     std.sys.Unix,
     std.sys.Process,
+    std.sys.Poll,
     processes.SpawnHost,
     storage.SafeFs,
     gateway_fetch.FetchTls,
@@ -74,6 +75,7 @@ priv fn finalize_install_job_success(
 ) -> Result<str, (str, str)> needs {
     std.sys.Fs,
     std.sys.Net,
+    std.sys.Poll,
     processes.SpawnHost,
     gateway_fetch.FetchTls,
 } {

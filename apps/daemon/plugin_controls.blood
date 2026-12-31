@@ -47,6 +47,8 @@ pub fn set_plugin_disabled(
     coord.disabled_plugins = next
     coord.settings_json = next_json
     coord.settings_dirty = false
+    coord.settings_revision = coord.settings_revision + 1u64
+    coord.complete_pending_settings_acks(now_ns, coord.settings_revision, true, "".clone())
     if disable {
         coord.discard_and_queue_outputs(now_ns, name.clone())
     }
@@ -59,6 +61,7 @@ pub fn set_plugin_disabled(
 pub fn set_plugin_order_managed(
     mut coord: CallCoordinator,
     order: Vec<str>,
+    now_ns: u64 = 0u64,
 ) -> Result<str, (str, str)> needs { std.sys.Fs } {
     for name in order.clone() {
         if install_reservation_blocks(coord, name.clone()) {
@@ -76,6 +79,8 @@ pub fn set_plugin_order_managed(
     coord.plugin_order = order.clone()
     coord.settings_json = next_json
     coord.settings_dirty = false
+    coord.settings_revision = coord.settings_revision + 1u64
+    coord.complete_pending_settings_acks(now_ns, coord.settings_revision, true, "".clone())
     coord.plugin_mutation_dirty = true
     coord.inventory_revision = coord.inventory_revision + 1u64
     .Ok("true".clone())

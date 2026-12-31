@@ -170,6 +170,7 @@ pub fn watch_tick_locked(
 ) -> Vec<WatchEvent> needs {
     std.sys.Fs,
     std.sys.Process,
+    std.sys.Poll,
     processes.SpawnHost,
     std.sys.Net,
     std.sys.Unix,

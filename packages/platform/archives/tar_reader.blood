@@ -123,6 +123,10 @@ pub struct TarReader {
     priv entry_open: bool,
     priv last_entry_end_offset: u64,
     priv finished: bool,
+    /// Retained slice of bytes pushed to `parser`, indexed by absolute decompressed offset,
+    /// used to recover header path/typeflag diagnostics when `pkg/tar` rejects an entry.
+    priv raw_window: std.bytes.Bytes,
+    priv raw_window_start: u64,
 }
 
 priv fn map_gzip_error(err: std.compress.gzip.Error) -> TarError {
@@ -134,7 +138,46 @@ priv fn map_gzip_error(err: std.compress.gzip.Error) -> TarError {
     }
 }
 
-priv fn map_tar_error(err: tar.Error, limits: TarLimits) -> TarError {
+priv fn tar_error_header_offset(err: tar.Error) -> u64 {
+    match err {
+        .UnsupportedType { at, .. } => at,
+        .TooLarge { at, .. } => at,
+        .PathRejected { at, .. } => at,
+        .LinkRejected { at, .. } => at,
+        _ => 0u64,
+    }
+}
+
+/// Decodes the raw USTAR/GNU header path at `at` from the retained byte window, if present.
+priv fn raw_header_name_at(r: TarReader, at: u64) -> str {
+    if at < r.raw_window_start {
+        return "".clone()
+    }
+    let rel = at - r.raw_window_start
+    let win_len = r.raw_window.len()
+    if rel + TAR_BLOCK_SIZE > win_len {
+        return "".clone()
+    }
+    let view = r.raw_window.view_of()
+    let block = view[rel..rel + TAR_BLOCK_SIZE]
+    let name_stop = std.bytes.find_byte(block, 0u64, 100u64, 0u8)
+    let name_end = if name_stop > 100u64 { 100u64 } else { name_stop }
+    let name = std.text.from_utf8_lossy(block[0u64..name_end])
+    let is_ustar = block[257u64] == 117u8 && block[258u64] == 115u8
+        && block[259u64] == 116u8 && block[260u64] == 97u8 && block[261u64] == 114u8
+    if !is_ustar {
+        return name
+    }
+    let prefix_stop = std.bytes.find_byte(block, 345u64, 500u64, 0u8)
+    let prefix_end = if prefix_stop > 500u64 { 500u64 } else { prefix_stop }
+    if prefix_end <= 345u64 {
+        return name
+    }
+    let prefix = std.text.from_utf8_lossy(block[345u64..prefix_end])
+    "${prefix}/${name}"
+}
+
+priv fn map_tar_error(err: tar.Error, limits: TarLimits, move header_name: str) -> TarError {
     match err {
         .Truncated { .. } => .Truncated,
         .Checksum { at } => .ChecksumMismatch { offset: at },
@@ -143,9 +186,9 @@ priv fn map_tar_error(err: tar.Error, limits: TarLimits) -> TarError {
         .BadMagic { at } => .MalformedHeader { offset: at },
         .UnsupportedType { flag, .. } => {
             if flag == 83u8 {
-                .SparseRejected { name: "" }
+                .SparseRejected { name: header_name }
             } else {
-                .UnsupportedType { name: "", flag }
+                .UnsupportedType { name: header_name, flag }
             }
         },
         .EntryOverrun { declared, written } => {
@@ -159,9 +202,9 @@ priv fn map_tar_error(err: tar.Error, limits: TarLimits) -> TarError {
                 .Pax | .Global | .LongName | .LongLink => {
                     .MetadataTooLarge { size: len, max: limits.max_metadata_bytes }
                 },
-                .Entry => .EntryTooLarge { path: "", size: len, max: limits.max_entry_bytes },
-                .Path => .UnsafePath { name: "" },
-                .Link => .LinkRejected { name: "" },
+                .Entry => .EntryTooLarge { path: header_name, size: len, max: limits.max_entry_bytes },
+                .Path => .UnsafePath { name: header_name },
+                .Link => .LinkRejected { name: header_name },
                 .Keys => .TotalTooLarge { size: len, max: cap },
                 .Owner => .MalformedHeader { offset: at },
             }
@@ -169,11 +212,11 @@ priv fn map_tar_error(err: tar.Error, limits: TarLimits) -> TarError {
         .PaxMalformed { at } => .PaxMalformed { offset: at },
         .PathRejected { fault, .. } => {
             match fault {
-                .Duplicate | .Conflict => .DuplicateEntry { path: "" },
-                _ => .UnsafePath { name: "" },
+                .Duplicate | .Conflict => .DuplicateEntry { path: header_name },
+                _ => .UnsafePath { name: header_name },
             }
         },
-        .LinkRejected { .. } => .LinkRejected { name: "" },
+        .LinkRejected { .. } => .LinkRejected { name: header_name },
         .WrongState { at } => .MalformedHeader { offset: at },
     }
 }
@@ -197,6 +240,7 @@ priv fn fill_plain(mut r: TarReader, limit: u64) -> bool needs { std.sys.Fs } fa
     r.file_pos += n
     let data: [u8] = chunk.view_of()
     r.parser.push(data)
+    r.raw_window.push_bytes(data)
     true
 }
 
@@ -217,6 +261,7 @@ priv fn accept_output(mut r: TarReader, data: [u8]) -> () fails { TarError } {
     r.decompressed_bytes = next
     if !r.draining {
         r.parser.push(data)
+        r.raw_window.push_bytes(data)
     }
 }
 
@@ -304,9 +349,25 @@ priv fn fill_gzip(mut r: TarReader, budget: u64)
     false
 }
 
+priv fn trim_raw_window(mut r: TarReader) {
+    let consumed = r.parser.offset()
+    if consumed <= r.raw_window_start {
+        return
+    }
+    let drop = consumed - r.raw_window_start
+    if drop >= r.raw_window.len() {
+        r.raw_window.clear()
+        r.raw_window_start = consumed
+    } else {
+        r.raw_window.consume(drop)
+        r.raw_window_start = consumed
+    }
+}
+
 priv fn next_step(mut r: TarReader)
     -> tar.Step needs { std.sys.Fs } fails { std.sys.IoError, TarError } {
     loop {
+        trim_raw_window(mut r)
         let step_res: Result<tar.Step, tar.Error> = try {
             .Ok(r.parser.next()?)
         } catch {
@@ -314,7 +375,10 @@ priv fn next_step(mut r: TarReader)
         }
         let step: tar.Step = match step_res {
             .Ok(value) => value,
-            .Err(err) => fail map_tar_error(err, r.limits),
+            .Err(err) => {
+                let hname = raw_header_name_at(r, tar_error_header_offset(err))
+                fail map_tar_error(err, r.limits, move hname)
+            },
         }
         match step {
             .NeedMore => {
@@ -557,6 +621,8 @@ pub fn TarReader.from_fd(move fd: std.os.Fd, limits: TarLimits)
         entry_open: false,
         last_entry_end_offset: 0u64,
         finished: false,
+        raw_window: std.bytes.Bytes.new(),
+        raw_window_start: 0u64,
     }
 }
 

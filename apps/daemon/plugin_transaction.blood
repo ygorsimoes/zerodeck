@@ -89,7 +89,7 @@ priv fn coord_plugin_is_disabled(coord: CallCoordinator, name: str) -> bool {
 pub fn stop_worker_by_name(
     mut workers: Vec<PluginWorker>,
     plugin_name: str,
-) -> bool needs { processes.SpawnHost, std.sys.Net, std.sys.Fs } {
+) -> bool needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Poll } {
     let old = std.mem.replace<Vec<PluginWorker>>(mut workers, Vec.new_linear<PluginWorker>())
     let had_running = false
     for w in move old {
@@ -155,6 +155,7 @@ pub fn rollback_replacement(
     std.sys.Unix,
     std.sys.Clock,
     std.sys.Process,
+    std.sys.Poll,
     storage.SafeFs,
 } {
     if candidate_name is .Some(cname) {
@@ -222,6 +223,7 @@ pub fn finalize_swapped_install(
     std.sys.Unix,
     std.sys.Clock,
     std.sys.Process,
+    std.sys.Poll,
     storage.SafeFs,
 } {
     let published = match plugins.on_published(pending.journal) {

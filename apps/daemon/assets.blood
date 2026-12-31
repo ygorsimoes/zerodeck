@@ -176,13 +176,24 @@ priv fn fetch_jailed_cached(
     let .Some(clean_rel) = storage.enclosed(rel_path) else {
         return .None
     }
-    let .Some(jail) = cache.cached_jail(root) else {
+    let .Some(jail) = cache.cached_jail(root.clone()) else {
         return .None
     }
-    let .Some(opened) = open_jailed_in_jail(jail, clean_rel.clone()) else {
-        return .None
+    match open_jailed_in_jail(jail, clean_rel.clone()) {
+        .Some(opened) => finish_asset_fetch(move opened, clean_rel, cond),
+        .None => {
+            // The cached root inode may have been replaced (atomic deploy/recreate). Drop the
+            // stale jail and retry once with a freshly built SafePath.
+            cache.evict_jail(root.clone())
+            let .Some(fresh) = cache.cached_jail(root) else {
+                return .None
+            }
+            let .Some(opened) = open_jailed_in_jail(fresh, clean_rel.clone()) else {
+                return .None
+            }
+            finish_asset_fetch(move opened, clean_rel, cond)
+        }
     }
-    finish_asset_fetch(move opened, clean_rel, cond)
 }
 
 priv fn finish_asset_fetch(
@@ -614,7 +625,25 @@ priv fn cache_store_index(
         st.dir_mtime_ns = mtime
         st.valid = true
         st.rebuild_count = st.rebuild_count + 1u64
+        st.jails = Vec.new<(str, storage.SafePath)>()
     })
+}
+
+priv fn PluginDirCache.evict_jail(cache: PluginDirCache, root: str) {
+    std.sync.Shared.with<std.sync.Mutex<PluginDirCacheState>, ()>(
+        cache.inner,
+        |m: std.sync.Mutex<PluginDirCacheState>| {
+            std.sync.Mutex.with<PluginDirCacheState, ()>(m, |mut st: PluginDirCacheState| {
+                let kept = Vec.new<(str, storage.SafePath)>()
+                for i in 0u64..st.jails.len() {
+                    if st.jails[i].0 != root {
+                        kept.push(st.jails[i].clone())
+                    }
+                }
+                st.jails = kept
+            })
+        },
+    )
 }
 
 priv fn cache_lookup_dir(

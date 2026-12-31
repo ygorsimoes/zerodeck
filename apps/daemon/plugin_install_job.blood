@@ -219,6 +219,7 @@ priv fn put_job_candidate_worker(mut job: PluginInstallJob, move w: PluginWorker
     processes.SpawnHost,
     std.sys.Net,
     std.sys.Fs,
+    std.sys.Poll,
 } {
     let old = std.mem.replace<Option<PluginWorker>>(mut job.candidate_worker, .Some(move w))
     match old {

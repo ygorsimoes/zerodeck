@@ -65,6 +65,22 @@ priv fn drain_log_fd(mut w: PluginWorker, is_err: bool) needs { std.sys.Net, std
     }
 }
 
+/// Closes an optional worker poller descriptor, ignoring close errors.
+pub fn close_worker_poller_option(move opt: Option<std.sys.Poller>) needs { std.sys.Poll } {
+    match opt {
+        .Some(p) => {
+            let p = move p
+            let _ = try { std.sys.Poll.close(mut p)?; true } catch { _ => false }
+        }
+        .None => {}
+    }
+}
+
+priv fn PluginWorker.close_io_poller(mut w: PluginWorker) needs { std.sys.Poll } {
+    let p_opt = std.mem.replace<Option<std.sys.Poller>>(mut w.io_poller, .None)
+    close_worker_poller_option(move p_opt)
+}
+
 priv fn PluginWorker.ensure_io_poller(mut w: PluginWorker) -> bool needs { std.sys.Poll } {
     if w.io_poller is .Some(_) {
         return true
@@ -134,7 +150,8 @@ priv fn PluginWorker.refresh_io_readiness(mut w: PluginWorker) needs { std.sys.P
     w.io_poller = .Some(move p)
 }
 
-priv fn kill_bounded_worker(mut w: PluginWorker) needs { std.sys.Process } {
+priv fn kill_bounded_worker(mut w: PluginWorker) needs { std.sys.Process, std.sys.Poll } {
+    w.close_io_poller()
     if w.pid > 0i32 {
         let _ = try { std.sys.Process.kill(w.pid.to_u64(), SIGKILL)?; true } catch { _ => false }
     }
@@ -145,7 +162,7 @@ priv fn kill_bounded_worker(mut w: PluginWorker) needs { std.sys.Process } {
     w.tx_off = 0u64
 }
 
-priv fn process_buffered_lines(mut w: PluginWorker, mut replies: Vec<IpcReply>) -> bool needs { std.sys.Process } {
+priv fn process_buffered_lines(mut w: PluginWorker, mut replies: Vec<IpcReply>) -> bool needs { std.sys.Process, std.sys.Poll } {
     let max_bytes = contracts.limits.WORKER_MAX_IPC_LINE_BYTES
     loop {
         let view = w.rx_buf.view_of()
@@ -250,7 +267,7 @@ pub fn PluginWorker.enqueue_call(
     method: str,
     args_json: str,
     legacy: bool = false,
-) -> bool needs { std.sys.Net, std.sys.Process } {
+) -> bool needs { std.sys.Net, std.sys.Process, std.sys.Poll } {
     if w.dead {
         return false
     }
@@ -280,7 +297,7 @@ pub fn PluginWorker.take_events(mut w: PluginWorker) -> Vec<PluginEvent> {
 
 /// Flushes queued IPC writes, logs bounded stdout/stderr lines, and drains completed worker IPC
 /// lines with the 4 MiB IPC line cap and per-turn read budget.
-pub fn PluginWorker.poll(mut w: PluginWorker) -> Vec<IpcReply> needs { std.sys.Net, std.sys.Stdio, std.sys.Process } {
+pub fn PluginWorker.poll(mut w: PluginWorker) -> Vec<IpcReply> needs { std.sys.Net, std.sys.Stdio, std.sys.Process, std.sys.Poll } {
     let replies = Vec.new<IpcReply>()
     if w.io_ready & 2u8 != 0u8 {
         drain_log_fd(mut w, false)
@@ -336,7 +353,7 @@ pub fn PluginWorker.poll(mut w: PluginWorker) -> Vec<IpcReply> needs { std.sys.N
 
 /// Gracefully shuts down the worker: closes IPC socket, removes a native socket path, sends
 /// `SIGTERM`, and reaps PID.
-pub fn PluginWorker.stop(move w: PluginWorker) -> i32 needs { processes.SpawnHost, std.sys.Net, std.sys.Fs } {
+pub fn PluginWorker.stop(move w: PluginWorker) -> i32 needs { processes.SpawnHost, std.sys.Net, std.sys.Fs, std.sys.Poll } {
     let PluginWorker {
         info: _,
         pid,
@@ -362,7 +379,10 @@ pub fn PluginWorker.stop(move w: PluginWorker) -> i32 needs { processes.SpawnHos
         startup_deadline_ns: _,
         startup_observe_deadline_ns: _,
         startup_expected_uid: _,
+        io_poller,
+        io_events: _,
     } = move w
+    close_worker_poller_option(move io_poller)
     std.sys.Net.close_quiet(move sock)
     std.sys.Net.close_quiet(move out_fd)
     std.sys.Net.close_quiet(move err_fd)

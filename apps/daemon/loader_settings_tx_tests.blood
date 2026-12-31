@@ -251,3 +251,384 @@ test "F04 dirty settings tick retry persists durable state after transient failu
         assert err.contains(EVENT_SETTINGS_PERSIST_RETRY)
     }
 }
+
+priv fn settings_fake_failure(mut res_sink: std.sync.Sink<SettingsWriteResult>, seq: u64) {
+    let _ = std.sync.Sink.send<SettingsWriteResult>(res_sink, SettingsWriteResult {
+        seq,
+        ok: false,
+        err_name: "BackendError".clone(),
+        err_msg: "${CODE_SETTINGS_PERSIST_FAILED}: injected failure".clone(),
+    })
+}
+
+test "R1-01 async settings writer retries a new mutation after retry exhaustion" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let coord = CallCoordinator.new()
+        coord.settings_dir = "/settings".clone()
+        coord.settings_json = "{\"demo\":{\"x\":1}}".clone()
+        coord.settings_dirty = true
+
+        let cmd_ch = std.sync.Channel.unbounded<SettingsWriteCmd>()
+        let cmd_sink = std.sync.Channel.sink<SettingsWriteCmd>(cmd_ch)
+        let res_ch = std.sync.Channel.unbounded<SettingsWriteResult>()
+        let res_sink = std.sync.Channel.sink<SettingsWriteResult>(res_ch)
+        let st = AsyncSettingsState.new()
+
+        let now: u64 = 1_000_000_000u64
+        let attempt: u64 = 0u64
+        while attempt < SETTINGS_PERSIST_MAX_ATTEMPTS {
+            step_async_settings_persist(mut coord, "/settings".clone(), mut st, cmd_sink, res_ch, now)
+            assert st.in_flight
+            assert st.retry.attempts == attempt + 1u64
+            match std.sync.Channel.try_recv<SettingsWriteCmd>(cmd_ch) {
+                .Ok(.Write { .. }) => {}
+                _ => {
+                    std.test.fail_msg("expected a submitted settings write")
+                    assert false
+                }
+            }
+            settings_fake_failure(mut res_sink, st.in_flight_seq)
+            step_async_settings_persist(mut coord, "/settings".clone(), mut st, cmd_sink, res_ch, now)
+            assert !st.in_flight
+            now = if st.retry.next_attempt_at_ns > 0u64 {
+                st.retry.next_attempt_at_ns
+            } else {
+                now + 1_000_000_000u64
+            }
+            attempt = attempt + 1u64
+        }
+        assert st.retry.attempts == SETTINGS_PERSIST_MAX_ATTEMPTS
+        assert st.retry.abandoned_logged
+        assert coord.settings_dirty
+
+        // A new mutation after abandonment must reset the retry budget and be persisted.
+        coord.settings_json = "{\"demo\":{\"x\":2}}".clone()
+        coord.settings_dirty = true
+        let later = now + 10_000_000_000u64
+        step_async_settings_persist(mut coord, "/settings".clone(), mut st, cmd_sink, res_ch, later)
+        assert st.in_flight
+        assert st.retry.attempts == 1u64
+        assert st.in_flight_json.contains("\"x\":2")
+        match std.sync.Channel.try_recv<SettingsWriteCmd>(cmd_ch) {
+            .Ok(.Write { settings_json, .. }) => assert settings_json.contains("\"x\":2"),
+            _ => {
+                std.test.fail_msg("new mutation after abandonment was not submitted")
+                assert false
+            }
+        }
+        let _ = std.sync.Sink.send<SettingsWriteResult>(res_sink, SettingsWriteResult {
+            seq: st.in_flight_seq,
+            ok: true,
+            err_name: "".clone(),
+            err_msg: "".clone(),
+        })
+        step_async_settings_persist(mut coord, "/settings".clone(), mut st, cmd_sink, res_ch, later)
+        assert !st.in_flight
+        assert !coord.settings_dirty
+        assert st.retry.attempts == 0u64
+
+        std.sync.Sink.send<SettingsWriteCmd>(cmd_sink, SettingsWriteCmd.Shutdown)
+        std.sync.Sink.close<SettingsWriteCmd>(cmd_sink)
+        std.sync.Sink.release<SettingsWriteCmd>(move cmd_sink)
+        std.sync.Channel.release<SettingsWriteCmd>(move cmd_ch)
+        std.sync.Sink.release<SettingsWriteResult>(move res_sink)
+        std.sync.Channel.release<SettingsWriteResult>(move res_ch)
+    }
+}
+
+test "R1-01 shutdown attempts a final flush even after retry abandonment" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let coord = CallCoordinator.new()
+        coord.settings_dir = "/settings".clone()
+        coord.settings_json = "{\"demo\":{\"x\":1}}".clone()
+        coord.settings_dirty = true
+
+        let cmd_ch = std.sync.Channel.unbounded<SettingsWriteCmd>()
+        let cmd_sink = std.sync.Channel.sink<SettingsWriteCmd>(cmd_ch)
+        let res_ch = std.sync.Channel.unbounded<SettingsWriteResult>()
+        let res_sink = std.sync.Channel.sink<SettingsWriteResult>(res_ch)
+        let st = AsyncSettingsState.new()
+        st.retry.attempts = SETTINGS_PERSIST_MAX_ATTEMPTS
+        st.retry.abandoned_logged = true
+        let expected_seq = st.next_seq
+        let _ = std.sync.Sink.send<SettingsWriteResult>(res_sink, SettingsWriteResult {
+            seq: expected_seq,
+            ok: true,
+            err_name: "".clone(),
+            err_msg: "".clone(),
+        })
+
+        flush_and_stop_settings_writer(mut coord, "/settings".clone(), mut st, cmd_sink, res_ch, 2_000_000_000u64)
+        assert !coord.settings_dirty
+        assert !st.in_flight
+        match std.sync.Channel.try_recv<SettingsWriteCmd>(cmd_ch) {
+            .Ok(.Write { settings_json, .. }) => assert settings_json.contains("\"x\":1"),
+            _ => {
+                std.test.fail_msg("shutdown skipped the final dirty settings flush")
+                assert false
+            }
+        }
+        match std.sync.Channel.try_recv<SettingsWriteCmd>(cmd_ch) {
+            .Ok(.Shutdown) => {}
+            _ => {
+                std.test.fail_msg("shutdown did not signal the writer")
+                assert false
+            }
+        }
+        std.sync.Sink.release<SettingsWriteCmd>(move cmd_sink)
+        std.sync.Channel.release<SettingsWriteCmd>(move cmd_ch)
+        std.sync.Sink.release<SettingsWriteResult>(move res_sink)
+        std.sync.Channel.release<SettingsWriteResult>(move res_ch)
+    }
+}
+
+test "R1-02 settings transaction guard parses decoded routes structurally" {
+    let escaped = "{\"type\":0,\"id\":1,\"route\":\"loader/\\u0065nable_plugin\",\"args\":[\"Demo\"]}"
+    assert ws_message_may_mutate_settings_tx(escaped)
+    let escaped_disable = "{\"type\":0,\"id\":2,\"route\":\"loader/disable_\\u0070lugin\",\"args\":[\"Demo\"]}"
+    assert ws_message_may_mutate_settings_tx(escaped_disable)
+    let full_sync = "{\"type\":4,\"messages\":[{\"id\":3,\"route\":\"loader/set_\\u0070lugin_order\",\"args\":[[\"Demo\"]]}]}"
+    assert ws_message_may_mutate_settings_tx(full_sync)
+    let uninstall = "{\"type\":0,\"id\":4,\"route\":\"loader/\\u0075ninstall_plugin\",\"args\":[\"Demo\"]}"
+    assert ws_message_may_mutate_settings_tx(uninstall)
+    let benign = "{\"type\":0,\"id\":5,\"route\":\"loader/get_plugins\",\"args\":[\"enable_plugin\"]}"
+    assert !ws_message_may_mutate_settings_tx(benign)
+    let set_setting = "{\"type\":0,\"id\":6,\"route\":\"loader/set_setting\",\"args\":[\"demo.key\",\"enable_plugin\"]}"
+    assert !ws_message_may_mutate_settings_tx(set_setting)
+}
+
+test "R1-04 loader/set_setting defers ACK until durable writer success" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.SystemEnv,
+        gateway_fetch.LiteralResolver,
+        gateway_fetch.DisabledFetchTls,
+        std.sys.Stdio.Capture,
+    } {
+        let coord = CallCoordinator.new()
+        coord.settings_dir = "/settings".clone()
+        coord.settings_json = "{}".clone()
+        let scope = replay.SyncScope.Session("r1-04-success")
+        let act = coord.handle_call(
+            1000u64,
+            7u64,
+            scope,
+            replay.WS_CODE_CALL,
+            ParsedCall { id: 7u64, route: "loader/set_setting", args_json: "[\"demo.key\",\"dark\"]" },
+            "[]",
+            "[]",
+        )
+        match act {
+            .SendNow { .. } => {
+                std.test.fail_msg("set_setting ACKed before the durable settings flush")
+                assert false
+            }
+            _ => {}
+        }
+        assert coord.settings_dirty
+        assert coord.settings_json.contains("\"dark\"")
+        assert coord.deferred_ws_outputs.len() == 0u64
+        assert coord.cache.in_flight_count() == 1u64
+
+        let cmd_ch = std.sync.Channel.unbounded<SettingsWriteCmd>()
+        let cmd_sink = std.sync.Channel.sink<SettingsWriteCmd>(cmd_ch)
+        let res_ch = std.sync.Channel.unbounded<SettingsWriteResult>()
+        let res_sink = std.sync.Channel.sink<SettingsWriteResult>(res_ch)
+        let st = AsyncSettingsState.new()
+        step_async_settings_persist(mut coord, "/settings".clone(), mut st, cmd_sink, res_ch, 1_000_000_000u64)
+        assert st.in_flight
+        match std.sync.Channel.try_recv<SettingsWriteCmd>(cmd_ch) {
+            .Ok(.Write { .. }) => {}
+            _ => {
+                std.test.fail_msg("settings write was not submitted")
+                assert false
+            }
+        }
+        // Still no ACK while the write is in flight.
+        assert coord.deferred_ws_outputs.len() == 0u64
+        let _ = std.sync.Sink.send<SettingsWriteResult>(res_sink, SettingsWriteResult {
+            seq: st.in_flight_seq,
+            ok: true,
+            err_name: "".clone(),
+            err_msg: "".clone(),
+        })
+        step_async_settings_persist(mut coord, "/settings".clone(), mut st, cmd_sink, res_ch, 1_000_000_000u64)
+        assert !st.in_flight
+        assert !coord.settings_dirty
+        assert coord.cache.in_flight_count() == 0u64
+        assert coord.deferred_ws_outputs.len() == 1u64
+        let frame = coord.deferred_ws_outputs[0u64].text.clone()
+        assert coord.deferred_ws_outputs[0u64].token_raw == 7u64
+        assert frame.contains("\"type\":1")
+        assert frame.contains("\"id\":7")
+        assert frame.contains("\"result\":true")
+
+        std.sync.Sink.send<SettingsWriteCmd>(cmd_sink, SettingsWriteCmd.Shutdown)
+        std.sync.Sink.close<SettingsWriteCmd>(cmd_sink)
+        std.sync.Sink.release<SettingsWriteCmd>(move cmd_sink)
+        std.sync.Channel.release<SettingsWriteCmd>(move cmd_ch)
+        std.sync.Sink.release<SettingsWriteResult>(move res_sink)
+        std.sync.Channel.release<SettingsWriteResult>(move res_ch)
+    }
+}
+
+test "R1-04 loader/set_setting returns an error ACK after retry exhaustion" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.SystemEnv,
+        gateway_fetch.LiteralResolver,
+        gateway_fetch.DisabledFetchTls,
+        std.sys.Stdio.Capture,
+    } {
+        let coord = CallCoordinator.new()
+        coord.settings_dir = "/settings".clone()
+        coord.settings_json = "{}".clone()
+        let scope = replay.SyncScope.Session("r1-04-failure")
+        let act = coord.handle_call(
+            1000u64,
+            8u64,
+            scope,
+            replay.WS_CODE_CALL,
+            ParsedCall { id: 8u64, route: "loader/set_setting", args_json: "[\"demo.key\",\"dark\"]" },
+            "[]",
+            "[]",
+        )
+        match act {
+            .SendNow { .. } => {
+                std.test.fail_msg("set_setting ACKed before the durable settings flush")
+                assert false
+            }
+            _ => {}
+        }
+        let cmd_ch = std.sync.Channel.unbounded<SettingsWriteCmd>()
+        let cmd_sink = std.sync.Channel.sink<SettingsWriteCmd>(cmd_ch)
+        let res_ch = std.sync.Channel.unbounded<SettingsWriteResult>()
+        let res_sink = std.sync.Channel.sink<SettingsWriteResult>(res_ch)
+        let st = AsyncSettingsState.new()
+        let now: u64 = 1_000_000_000u64
+        let attempt: u64 = 0u64
+        while attempt < SETTINGS_PERSIST_MAX_ATTEMPTS {
+            step_async_settings_persist(mut coord, "/settings".clone(), mut st, cmd_sink, res_ch, now)
+            assert st.in_flight
+            let _ = std.sync.Channel.try_recv<SettingsWriteCmd>(cmd_ch)
+            settings_fake_failure(mut res_sink, st.in_flight_seq)
+            step_async_settings_persist(mut coord, "/settings".clone(), mut st, cmd_sink, res_ch, now)
+            now = if st.retry.next_attempt_at_ns > 0u64 {
+                st.retry.next_attempt_at_ns
+            } else {
+                now + 1_000_000_000u64
+            }
+            attempt = attempt + 1u64
+        }
+        assert coord.cache.in_flight_count() == 0u64
+        assert coord.deferred_ws_outputs.len() == 1u64
+        let frame = coord.deferred_ws_outputs[0u64].text.clone()
+        assert frame.contains("\"type\":-1")
+        assert frame.contains("\"id\":8")
+        assert frame.contains("settings_persist_failed")
+
+        std.sync.Sink.send<SettingsWriteCmd>(cmd_sink, SettingsWriteCmd.Shutdown)
+        std.sync.Sink.close<SettingsWriteCmd>(cmd_sink)
+        std.sync.Sink.release<SettingsWriteCmd>(move cmd_sink)
+        std.sync.Channel.release<SettingsWriteCmd>(move cmd_ch)
+        std.sync.Sink.release<SettingsWriteResult>(move res_sink)
+        std.sync.Channel.release<SettingsWriteResult>(move res_ch)
+    }
+}
+
+test "R1-02 newer mutation stays dirty and defers its own ACK across a stale async result" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.SystemEnv,
+        gateway_fetch.LiteralResolver,
+        gateway_fetch.DisabledFetchTls,
+        std.sys.Stdio.Capture,
+    } {
+        let coord = CallCoordinator.new()
+        coord.settings_dir = "/settings".clone()
+        coord.settings_json = "{}".clone()
+        let scope = replay.SyncScope.Session("r1-02-ordering")
+        let act_a = coord.handle_call(
+            1000u64,
+            1u64,
+            scope.clone(),
+            replay.WS_CODE_CALL,
+            ParsedCall { id: 1u64, route: "loader/set_setting", args_json: "[\"demo.key\",\"a\"]" },
+            "[]",
+            "[]",
+        )
+        assert act_a is .DeferredSettingsAck
+        let cmd_ch = std.sync.Channel.unbounded<SettingsWriteCmd>()
+        let cmd_sink = std.sync.Channel.sink<SettingsWriteCmd>(cmd_ch)
+        let res_ch = std.sync.Channel.unbounded<SettingsWriteResult>()
+        let res_sink = std.sync.Channel.sink<SettingsWriteResult>(res_ch)
+        let st = AsyncSettingsState.new()
+        step_async_settings_persist(mut coord, "/settings".clone(), mut st, cmd_sink, res_ch, 1_000_000_000u64)
+        assert st.in_flight
+        let _ = std.sync.Channel.try_recv<SettingsWriteCmd>(cmd_ch)
+
+        let act_b = coord.handle_call(
+            1_000_000_001u64,
+            2u64,
+            scope,
+            replay.WS_CODE_CALL,
+            ParsedCall { id: 2u64, route: "loader/set_setting", args_json: "[\"demo.key\",\"b\"]" },
+            "[]",
+            "[]",
+        )
+        assert act_b is .DeferredSettingsAck
+        assert coord.settings_json.contains("\"b\"")
+        assert coord.settings_dirty
+
+        let _ = std.sync.Sink.send<SettingsWriteResult>(res_sink, SettingsWriteResult {
+            seq: st.in_flight_seq,
+            ok: true,
+            err_name: "".clone(),
+            err_msg: "".clone(),
+        })
+        step_async_settings_persist(mut coord, "/settings".clone(), mut st, cmd_sink, res_ch, 1_000_000_002u64)
+        // Old write completed only ACK #1; the newer snapshot is still dirty and now in flight.
+        assert coord.settings_dirty
+        assert coord.deferred_ws_outputs.len() == 1u64
+        assert coord.deferred_ws_outputs[0u64].text.contains("\"id\":1")
+        assert st.in_flight
+        assert st.in_flight_json.contains("\"b\"")
+        assert coord.pending_settings_acks.len() == 1u64
+        let _ = std.sync.Channel.try_recv<SettingsWriteCmd>(cmd_ch)
+
+        let _ = std.sync.Sink.send<SettingsWriteResult>(res_sink, SettingsWriteResult {
+            seq: st.in_flight_seq,
+            ok: true,
+            err_name: "".clone(),
+            err_msg: "".clone(),
+        })
+        step_async_settings_persist(mut coord, "/settings".clone(), mut st, cmd_sink, res_ch, 1_000_000_003u64)
+        assert !coord.settings_dirty
+        assert coord.deferred_ws_outputs.len() == 2u64
+        assert coord.deferred_ws_outputs[1u64].text.contains("\"id\":2")
+        assert coord.pending_settings_acks.len() == 0u64
+        assert coord.cache.in_flight_count() == 0u64
+
+        std.sync.Sink.send<SettingsWriteCmd>(cmd_sink, SettingsWriteCmd.Shutdown)
+        std.sync.Sink.close<SettingsWriteCmd>(cmd_sink)
+        std.sync.Sink.release<SettingsWriteCmd>(move cmd_sink)
+        std.sync.Channel.release<SettingsWriteCmd>(move cmd_ch)
+        std.sync.Sink.release<SettingsWriteResult>(move res_sink)
+        std.sync.Channel.release<SettingsWriteResult>(move res_ch)
+    }
+}

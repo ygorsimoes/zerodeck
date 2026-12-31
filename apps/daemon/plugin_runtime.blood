@@ -275,6 +275,7 @@ priv fn commit_prepared_strip(mut coord: CallCoordinator, prepared: PreparedSett
     coord.plugin_order = prepared.plugin_order.clone()
     coord.settings_json = prepared.settings_json.clone()
     coord.settings_dirty = false
+    coord.settings_revision = coord.settings_revision + 1u64
 }
 
 /// Finds a plugin by manifest name or directory entry name.

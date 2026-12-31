@@ -265,14 +265,14 @@ priv fn dash_apply_status_load(
 priv fn dash_draw(
     machine: terminal.Machine,
     ctx: terminal.CommandContext,
+    mut canvas: terminal.Canvas,
     mut out_buf: std.bytes.Bytes,
 ) needs { std.sys.Stdio } {
-    // Borrow `machine` directly (no per-frame clone) and reuse `out_buf` to batch
-    // cursor-home + frame into a single `write_out` call.
-    let frame = terminal.render_ansi(machine, ctx)
+    // Borrow `machine` directly (no per-frame clone) and reuse `canvas`/`out_buf` to batch
+    // cursor-home + frame into a single `write_out` call without per-frame allocations.
     out_buf.clear()
     out_buf.push_str(CURSOR_HOME)
-    out_buf.push_str(frame)
+    terminal.render_ansi_into(machine, ctx, mut canvas, mut out_buf)
     let res: Result<(), std.sys.IoError> = try {
         std.sys.Stdio.write_out(out_buf.view_of())?
         .Ok(())
@@ -326,12 +326,13 @@ pub fn run_dashboard_command(flags: GlobalFlags, env: TargetEnv) -> ExecOutcome 
         }
     }
     let _ = entered
+    let canvas = terminal.Canvas.empty()
     let out_buf = std.bytes.Bytes.with_capacity(4096u64)
     // First paint with loading states before any controller query can block it.
-    dash_draw(machine, ctx, mut out_buf)
+    dash_draw(machine, ctx, mut canvas, mut out_buf)
     let start = machine.start_effects()
     dash_apply_status_load(mut machine, ctx, start.reload)
-    dash_draw(machine, ctx, mut out_buf)
+    dash_draw(machine, ctx, mut canvas, mut out_buf)
 
     let decoder = terminal.KeyDecoder.new()
     let mode_ref = saved_mode
@@ -406,7 +407,7 @@ pub fn run_dashboard_command(flags: GlobalFlags, env: TargetEnv) -> ExecOutcome 
                 quit = true
                 break
             }
-            dash_draw(machine, ctx, mut out_buf)
+            dash_draw(machine, ctx, mut canvas, mut out_buf)
         }
         if quit || machine.should_quit() {
             break
@@ -416,7 +417,7 @@ pub fn run_dashboard_command(flags: GlobalFlags, env: TargetEnv) -> ExecOutcome 
         if new_cols != machine.width() || new_rows != machine.height() {
             let resize = machine.handle_event(.Resize { width: new_cols, height: new_rows })
             if resize.redraw {
-                dash_draw(machine, ctx, mut out_buf)
+                dash_draw(machine, ctx, mut canvas, mut out_buf)
             }
         }
     }

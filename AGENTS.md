@@ -17,6 +17,7 @@ apps/daemon (zerodeckd) ── packages/contracts, packages/lifecycle/*, package
 apps/cli (zerodeck) ────── packages/contracts, packages/lifecycle/*, packages/runtime/*
 apps/controller (zerodeckctl), apps/installer (zerodeck-install), apps/recover (zerodeck-recover)
 apps/release (zerodeck-release, offline release tooling), apps/signer (zerodeck-signer, offline signing helper)
+apps/dev (zerodeck-dev, developer CLI replacing Bash dev tooling; invoked via thin ./scripts/dev shim)
 apps/policy (zerodeck-policy, Blood package graph and license policy verifier)
 packages/contracts ── no dependencies, caps: [] (wire DTOs, routes, limits, error codes)
 packages/lifecycle/* ── pure decisions (caps: []); host_fs/boot_fs are adapters
@@ -52,7 +53,7 @@ Never weaken or bypass these invariants:
 - **Path-jail canonicalization:** All plugin static/asset/data routes and file operations must validate paths through `SafePath`/`SafePathSet` (`packages/platform/storage`).
 - **Atomic writes:** Config/state persistence must use durable temp file + `sync_all()` + `rename()` (`std.sys.Fs.write_durable`/`write_private_atomic`, `packages/lifecycle/host_fs`).
 - **Archive & binary safety:** Enforce `packages/platform/archives` path-guard, Zip-Slip/TAR checks, `0755` (never `0777`) permissions, and fail-closed SHA-256 verification on remote downloads unless explicitly overridden by developer opt-in.
-- **Bootstrap & Steam Deck safety:** Never recommend or invoke `steamos-readonly disable`, `pacman -S`, or `apt install` as contributor paths; user-space bootstrap (`./scripts/dev`, `./scripts/dev bootstrap`) lives strictly under XDG user directories and verifies pinned SHA-256 digests fail-closed before execution. Never stop or modify Decky Loader automatically on port `1337`; detect and report conflicts only.
+- **Bootstrap & Steam Deck safety:** Never recommend or invoke `steamos-readonly disable`, `pacman -S`, or `apt install` as contributor paths; user-space bootstrap (`./scripts/dev`, `./scripts/dev bootstrap` — a thin shell shim dispatching to `apps/dev` `zerodeck-dev` once Blood is available) lives strictly under XDG user directories and verifies pinned SHA-256 digests fail-closed before execution. Never stop or modify Decky Loader automatically on port `1337`; detect and report conflicts only.
 - **Privilege & IPC isolation:** Drop `uid`/`gid` to the unprivileged host user for plugins without the `"root"` flag; use inherited Unix `socketpair()` FDs or per-plugin `0700` directories (never predictable `/tmp` socket paths). Long-lived workers spawn only through `packages/platform/processes` (`spawn_c`).
 - **CORS & Auth:** Restrict CORS to `https://steamloopback.host` and protect mutating/IPC endpoints with the ephemeral `X-Decky-Auth` / `?auth=` token.
 - **Monotonic trust:** channel sequences, preview sequences, revocations and trusted time live in a root-owned `state/trust.json`. Recovery and rollback never restore that file. Channel and descriptor renewals authenticate the existing metadata and its `sequence` with the pinned `trusted-root.json` before re-signing. Only `packages/lifecycle/trust_crypto` holds the isolated Ed25519 boundary.

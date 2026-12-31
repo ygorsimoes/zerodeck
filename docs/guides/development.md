@@ -56,24 +56,26 @@ after the subcommand; flags that do not apply to the selected subcommand are rej
 code 2.
 
 > **Entrypoint:** `./scripts/dev` is the canonical command (a thin wrapper that `exec`s
-> `scripts/dev.sh`). Prefer `./scripts/dev` in all docs and scripts.
+> `scripts/dev.sh`, which bootstraps Blood if needed and hands off to the native Blood CLI
+> `zerodeck-dev` built from `apps/dev`). Prefer `./scripts/dev` in all docs and scripts.
 
 ### Script layout
 
-`./scripts/dev` is a thin wrapper around `scripts/dev.sh`, which owns argument parsing, usage,
-lifecycle dispatch (`run`/`setup`/`doctor`/`logs`/`clean`/`check`/`bootstrap`) and launch. Shared
-helpers live in `scripts/lib/`:
+`./scripts/dev` is a thin wrapper around `scripts/dev.sh`, a minimal POSIX-compatible bootstrap
+shim that resolves/installs the pinned Blood toolchain on bare hosts and then builds and `exec`s
+`zerodeck-dev` (`apps/dev`). The Blood binary owns argument parsing, terminal formatting, runtime
+detection, build planning, frontend staging (direct `std.sys.Fs` copies, no `tar`), `dev.env`/`zd`
+generation, loopback HTTP readiness probes (`std.sys.Net`, no `curl`/`wget`), SHA-256 cache
+fingerprints (`packages/platform/hash`), `doctor`, `logs`, `clean` and `check`.
 
-| Module | Responsibility |
+| Component | Responsibility |
 |---|---|
-| `scripts/lib/dev-terminal.sh` | Color policy, `NO_COLOR`/`CI`/`TERM=dumb`/TTY handling, terminal width detection (`COLUMNS`/`stty`/`tput`), token-safe wrapping, `ui_heading`/`ui_stage`/`ui_row` formatting, stage timing, reuse summary, and the minimal download spinner |
-| `scripts/lib/dev-runtime.sh` | Blood/Docker detection, `choose_runtime`, library/header probes, and frontend toolchain checks |
-| `scripts/lib/dev-bootstrap.sh` | Cache/lock helpers, checksum-verified downloads with TTY timing/spinner, user-space Blood/Node/pnpm installs, and bootstrap runtime resolution |
-| `scripts/lib/dev-build.sh` | Preflight checks, build plan, binary builds with reuse markers/timing, frontend staging/build with state tracking, dev home and `dev.env` generation |
-| `scripts/lib/dev-doctor.sh` | Grouped `doctor` report, `fix:` lines, `Next step` guidance, color-TTY `Start here` on failing runs (plain/pipe output keeps the summary only), and exit status |
+| `apps/dev` (`zerodeck-dev`) | Native Blood dev CLI: `args.blood`, `terminal.blood` (color policy, width, wrapping, timing, reuse summary), `paths.blood` (pins, `hash` SHA-256 fingerprints, `dev.env`/`zd`), `runtime.blood` (Blood/Docker/toolchain probes), `net_probe.blood` (`std.sys.Net` loopback HTTP), `build.blood` (preflight, `std.sys.Fs.lock`, build plan, frontend staging), `doctor.blood` (grouped report, `fix:` lines, `Next step`, color-TTY `Start here` on failing runs; plain/pipe output keeps the summary only), `lifecycle.blood` (`check`, launch, `logs`, `clean`, `sha256`, `http-get`) |
+| `scripts/dev` + `scripts/dev.sh` | Thin bootstrap shim: reads `tools/blood/toolchain.env` and `tools/node-toolchain.env`, handles `--help` and bare-host diagnostics, builds/caches `zerodeck-dev` and `exec`s it |
+| `scripts/lib/dev-bootstrap.sh` | Cache/lock helpers, checksum-verified downloads with TTY timing/spinner, user-space Blood/Node/pnpm installs, and bootstrap runtime resolution on hosts without Blood or Docker |
 
-Both `scripts/dev.sh` and `scripts/lib/*.sh` keep `set -euo pipefail`; module paths are resolved
-from `BASH_SOURCE` so `./scripts/dev` works from any working directory.
+Both `scripts/dev` and `scripts/dev.sh` keep `set -euo pipefail`; paths are resolved from
+`BASH_SOURCE` so `./scripts/dev` works from any working directory.
 
 ### Subcommands
 

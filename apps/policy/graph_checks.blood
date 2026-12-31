@@ -399,9 +399,109 @@ priv fn g_dep_list_contains(deps: [GraphDep], name: str) -> bool {
     false
 }
 
+priv fn g_dep_list_allows_ffi(deps: [GraphDep], name: str) -> bool {
+    for dep in deps {
+        if dep.name == name && dep.allow_ffi {
+            return true
+        }
+    }
+    false
+}
+
+priv fn g_read_workspace_grant_vias(root_abs: str, mut errors: Vec<str>) -> Option<Vec<Vec<str>>> needs { std.sys.Fs } {
+    let ws_path: str = g_join(root_abs, "workspace.blood".clone())
+    let exists: bool = match g_is_regular_file(ws_path.clone()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            errors.push(e)
+            return .None
+        }
+    }
+    if !exists {
+        return .None
+    }
+    let text: str = match g_read_text(ws_path) {
+        .Ok(t) => t,
+        .Err(e) => {
+            errors.push(e)
+            return .None
+        }
+    }
+    let ws_raw: str = strip_comments(text)
+    let open_index: u64 = match gp_find_keyword_brace(ws_raw.clone(), "Workspace".clone()) {
+        .Some(idx) => idx,
+        .None => return .None,
+    }
+    let close_index: u64 = gp_find_matching(ws_raw.clone(), open_index, 123u8, 125u8)
+    if close_index >= ws_raw.len {
+        return .None
+    }
+    let body: str = ws_raw[open_index + 1u64..close_index].clone()
+    let parse_errs: Vec<str> = []
+    let fields: Vec<ParsedField> = gp_parse_fields(body, "workspace.blood".clone(), mut parse_errs)
+    let vias: Vec<Vec<str>> = []
+    match gp_field_index(fields.view_of(), "grants".clone()) {
+        .None => {}
+        .Some(idx) => {
+            if fields[idx].kind is .List {
+                let graw: str = fields[idx].value.clone()
+                let gn: u64 = graw.len
+                let gi: u64 = 0u64
+                while gi < gn {
+                    while gi < gn && (
+                        is_ascii_ws(graw.byte(gi))
+                        || graw.byte(gi) == 44u8
+                        || graw.byte(gi) == 59u8
+                    ) {
+                        gi = gi + 1u64
+                    }
+                    if gi >= gn {
+                        break
+                    }
+                    let starts_grant: bool = gi + 5u64 <= gn && graw[gi..gi + 5u64] == "Grant"
+                    let grant_boundary_bad: bool = gi + 5u64 < gn
+                        && is_ident_char(graw.byte(gi + 5u64))
+                    if !starts_grant || grant_boundary_bad {
+                        break
+                    }
+                    let gj: u64 = gi + 5u64
+                    while gj < gn && is_ascii_ws(graw.byte(gj)) {
+                        gj = gj + 1u64
+                    }
+                    if gj >= gn || graw.byte(gj) != 123u8 {
+                        break
+                    }
+                    let gend: u64 = gp_find_matching(graw, gj, 123u8, 125u8)
+                    if gend >= gn {
+                        break
+                    }
+                    let gbody: str = graw[gj + 1u64..gend].clone()
+                    let gfields: Vec<ParsedField> = gp_parse_fields(
+                        gbody,
+                        "workspace.blood.Grant".clone(),
+                        mut parse_errs,
+                    )
+                    match gp_field_index(gfields.view_of(), "via".clone()) {
+                        .Some(vidx) => {
+                            if gfields[vidx].kind is .List {
+                                vias.push(gp_quoted_strings(gfields[vidx].value.clone()))
+                            }
+                        }
+                        .None => {}
+                    }
+                    gi = gend + 1u64
+                }
+            }
+        }
+    }
+    .Some(vias)
+}
+
 /// Reports stale entries in the static policy matrix relative to the manifests under `root`:
 /// `allowed_deps` edges unused by any manifest `deps`/`test_deps`, `cap_ceiling` and
-/// `test_cap_ceiling` caps unused by their package, and rows without a matching manifest.
+/// `test_cap_ceiling` caps unused by their package, unused `allow_ffi_exceptions`,
+/// `tls_capability_packages`, `http_allowed_packages` and (when `workspace.blood` exists)
+/// `allowed_workspace_grants` entries, and rows without a matching manifest.
 pub fn check_matrix_hygiene(root: str) -> Vec<str> needs { std.sys.Fs } {
     let errors: Vec<str> = []
     let rules: GraphRuleSet = g_rules()
@@ -508,6 +608,77 @@ pub fn check_matrix_hygiene(root: str) -> Vec<str> needs { std.sys.Fs } {
                     if !gp_contains(test_caps.view_of(), cap.clone()) {
                         errors.push("${entry.key} test_cap_ceiling entry '${cap}' is unused by its package.blood test_caps")
                     }
+                }
+            }
+        }
+    }
+    for exc in rules.allow_ffi_exceptions.view_of() {
+        match g_find_package_by_dir(packages.view_of(), exc.rel.clone()) {
+            .None => {
+                errors.push("allow_ffi_exceptions row '${exc.rel}' has no matching package.blood")
+            }
+            .Some(idx) => {
+                let used: bool = g_dep_list_allows_ffi(
+                    packages[idx].deps.view_of(),
+                    exc.dep.clone(),
+                ) || g_dep_list_allows_ffi(
+                    packages[idx].test_deps.view_of(),
+                    exc.dep.clone(),
+                )
+                if !used {
+                    errors.push("${exc.rel} allow_ffi_exceptions entry '${exc.dep}' is unused by any package.blood allow_ffi dep")
+                }
+            }
+        }
+    }
+    for rel in rules.tls_capability_packages.view_of() {
+        match g_find_package_by_dir(packages.view_of(), rel.clone()) {
+            .None => {
+                errors.push("tls_capability_packages entry '${rel}' has no matching package.blood")
+            }
+            .Some(idx) => {
+                let used: bool = g_dep_list_contains(
+                    packages[idx].deps.view_of(),
+                    "tls".clone(),
+                ) || g_dep_list_contains(
+                    packages[idx].test_deps.view_of(),
+                    "tls".clone(),
+                )
+                if !used {
+                    errors.push("${rel} tls_capability_packages entry is unused (package does not depend on 'tls')")
+                }
+            }
+        }
+    }
+    for pattern in rules.http_allowed_packages.view_of() {
+        let single: Vec<str> = [pattern.clone()]
+        let used: bool = false
+        for pkg in packages.view_of() {
+            if g_rel_matches_patterns(single.view_of(), pkg.dir.clone())
+                && (g_dep_list_contains(pkg.deps.view_of(), "http".clone())
+                    || g_dep_list_contains(pkg.test_deps.view_of(), "http".clone()))
+            {
+                used = true
+                break
+            }
+        }
+        if !used {
+            errors.push("http_allowed_packages entry '${pattern}' is unused by any package.blood depending on 'http'")
+        }
+    }
+    match g_read_workspace_grant_vias(root_abs, mut errors) {
+        .None => {}
+        .Some(vias) => {
+            for grant in rules.allowed_workspace_grants.view_of() {
+                let used: bool = false
+                for seen in vias.view_of() {
+                    if gp_same_strings(seen.view_of(), grant.via.view_of()) {
+                        used = true
+                        break
+                    }
+                }
+                if !used {
+                    errors.push("allowed_workspace_grants entry ${gp_list_repr(grant.via.view_of())} is unused by workspace.blood")
                 }
             }
         }

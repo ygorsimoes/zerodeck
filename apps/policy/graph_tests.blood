@@ -680,6 +680,47 @@ test "policy matrix hygiene flags unused allowed_deps and cap ceilings" {
     }
 }
 
+test "policy matrix hygiene flags unused exception, capability, http and grant entries" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-policy-matrix-hygiene-ext")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path().clone()
+        gt_write_file(
+            root.clone(),
+            "packages/lifecycle/host_fs/package.blood".clone(),
+            "Package {\n    name: \"host_fs\"\n    version: \"0.1.7\"\n    caps: []\n    deps: [\n        Dep { name: \"storage\", caps: [], allow_ffi: false }\n    ]\n}\n".clone(),
+        )
+        gt_write_file(
+            root.clone(),
+            "packages/runtime/gateway_http/package.blood".clone(),
+            "Package {\n    name: \"gateway_http\"\n    version: \"0.1.7\"\n    caps: []\n    deps: []\n}\n".clone(),
+        )
+        gt_write_file(
+            root.clone(),
+            "workspace.blood".clone(),
+            "Workspace {\n    toolchain: \"0.0.28\"\n    members: [\"apps/*\", \"packages/**\", \"tools/dto-gen\", \"bench\"]\n    grants: [\n        Grant { source: .Blood, via: [\"http\", \"schedule\"], caps: [.Clock] }\n    ]\n}\n".clone(),
+        )
+        let errors: Vec<str> = check_matrix_hygiene(root)
+        assert gt_errors_contain(
+            errors.view_of(),
+            "packages/lifecycle/host_fs allow_ffi_exceptions entry 'storage' is unused by any package.blood allow_ffi dep".clone(),
+        )
+        assert gt_errors_contain(
+            errors.view_of(),
+            "packages/runtime/gateway_http tls_capability_packages entry is unused (package does not depend on 'tls')".clone(),
+        )
+        assert gt_errors_contain(
+            errors.view_of(),
+            "http_allowed_packages entry 'bench' is unused by any package.blood depending on 'http'".clone(),
+        )
+        let tls_io_name: str = std.text.concat("tls", ".io")
+        assert gt_errors_contain(
+            errors.view_of(),
+            "allowed_workspace_grants entry ['http', '${tls_io_name}'] is unused by workspace.blood".clone(),
+        )
+    }
+}
+
 test "real repository policy matrix has no unused allowed_deps or cap ceilings" {
     provide { std.sys.SystemFs } {
         let errors: Vec<str> = check_matrix_hygiene(".".clone())

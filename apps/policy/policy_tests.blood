@@ -90,6 +90,10 @@ test "cli parses symbol-floor, sysroot-sync, test-gate and fuzz-gate subcommands
     assert parse_cli(["symbol-floor", "--help"]) is .Ok(.SubcommandHelp { command: "symbol-floor" })
     assert parse_cli(["symbol-floor", "--max-glibc"]) is .Err(_)
     assert parse_cli(["symbol-floor", "--nope"]) is .Err(_)
+    match parse_cli(["symbol-floor", "a", "--bogus"]) {
+        .Err(err) => assert std.text.contains(err.message, "bogus"),
+        .Ok(_) => std.test.fail_msg("expected unknown flag after positional target to fail with usage error"),
+    }
 
     match parse_cli(["sysroot-sync", "/ws"]) {
         .Ok(.SysrootSync { opts }) => assert opts.root == "/ws",

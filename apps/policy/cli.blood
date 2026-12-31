@@ -159,7 +159,6 @@ priv fn policy_spec() -> cli.Spec {
     let _ = cli.arg(mut s, symbol_floor, "targets", .Many, cli.Attrs {
         role: .Positional { value_name: "BINARY" },
         help: "ELF binaries to inspect",
-        opts: cli.ArgOptions { allow_hyphen_values: true },
     })
     let sysroot_sync = cli.sub(mut s, cli.ROOT_CMD, "sysroot-sync", "Verify glibc-sysroot setup stays synchronized")
     let _ = cli.arg(mut s, sysroot_sync, "root", .Maybe, cli.Attrs {
@@ -204,11 +203,7 @@ priv fn nonempty_opt(
 
 priv fn map_parse_error(err: cli.ParseError) -> CliError {
     match err {
-        .UnknownFlag { flag, .. } => {
-            let suffix = if flag.starts_with("--") { " for subcommand" } else { "" }
-            let _ = suffix
-            usage_err("unknown flag '${flag}'")
-        }
+        .UnknownFlag { flag, .. } => usage_err("unknown flag '${flag}'"),
         .UnknownSubcommand { name, .. } => usage_err("unknown subcommand '${name}' (expected 'graph', 'license', 'symbol-floor', 'sysroot-sync', 'test-gate' or 'fuzz-gate')"),
         .UnexpectedArgument { token, .. } => usage_err("unexpected argument '${token}'"),
         .UnexpectedValue { flag, value, .. } => usage_err("unexpected value '${value}' for '${flag}'"),

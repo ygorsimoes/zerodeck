@@ -644,8 +644,8 @@ test "real repository package graph passes" {
     provide { std.sys.SystemFs } {
         let report: GraphReport = check_graph_files(".".clone())
         assert report.is_ok()
-        assert report.packages == 45u64
-        assert format_graph_human_ok(report.packages) == "check-graph: ok (45 packages)"
+        assert report.packages == 44u64
+        assert format_graph_human_ok(report.packages) == "check-graph: ok (44 packages)"
     }
 }
 

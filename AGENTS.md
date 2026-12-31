@@ -19,7 +19,7 @@ apps/controller (zerodeckctl), apps/installer (zerodeck-install), apps/recover (
 apps/release (zerodeck-release, offline release tooling), apps/signer (zerodeck-signer, offline signing helper)
 apps/policy (zerodeck-policy, Blood package graph and license policy verifier)
 packages/contracts ── no dependencies, caps: [] (wire DTOs, routes, limits, error codes)
-packages/lifecycle/* ── pure decisions (caps: []); host_fs/journal_fs/boot_fs are adapters
+packages/lifecycle/* ── pure decisions (caps: []); host_fs/boot_fs are adapters
 packages/platform/* ── storage, archives, network policy, notify, processes, hash, native TLS/DNS
 packages/runtime/* ── replay, ws_session, steam, steam_bundle, cef_cdp, plugins, inventory, gateway_*, http_policy
 tools/dto-gen ── contracts/dto/*.json → frontend/src/protocol/generated/*.ts
@@ -29,7 +29,7 @@ bench ── non-shipped benchmark suite (contracts version dep only; never link
 - `bench` is a non-shipped root workspace package for development benchmarking; it depends only on `contracts`, is admitted by `zerodeck-policy graph` with minimal `caps`/`test_caps` ceilings, and must never enter the runtime image or release archives.
 - `packages/contracts` MUST have **zero** internal dependencies and `caps: []`.
 - Pure domain packages (`packages/contracts`, `packages/lifecycle/*` decision packages including `lifecycle/state`, `packages/runtime/replay`, `ws_session`, `steam`, `steam_bundle`, `plugins`, `inventory`, `http_policy`, `packages/platform/storage/pure`, `platform/network/policy`, `platform/hash`, and `packages/terminal`) declare `caps: []` and no service `needs`.
-- `apps/recover` MUST depend only on `packages/lifecycle/recover_reader` (never the controller, `journal_fs`, or `contracts`) so controller regressions cannot break recovery.
+- `apps/recover` MUST depend only on `packages/lifecycle/recover_reader` (never the controller, `journal`, or `contracts`) so controller regressions cannot break recovery.
 - `packages/platform/*` and the audited `packages/lifecycle/trust_crypto` boundary are the only packages with `ffi`; `ffi.symbols` lists every imported symbol and `spawn.c`/`safe_open.c`/`tls_native.c`/`dns_native.c`/`sodium_ed25519.c` are the only C shims. `pkg/tls`, `pkg/jwt`, `pkg/bls`, `pkg/secp256k1` and `std.crypto` are blocked across the entire graph (no exceptions); `zerodeck-policy graph` enforces this.
 - The terminal dashboard is a UI leaf and never linked into the daemon.
 - Keep `hosts/python` (`zerodeck-py-host`) free of third-party runtime dependencies (`dependencies = []` in `hosts/python/pyproject.toml`).
@@ -50,7 +50,7 @@ bench ── non-shipped benchmark suite (contracts version dep only; never link
 
 Never weaken or bypass these invariants:
 - **Path-jail canonicalization:** All plugin static/asset/data routes and file operations must validate paths through `SafePath`/`SafePathSet` (`packages/platform/storage`).
-- **Atomic writes:** Config/state persistence must use durable temp file + `sync_all()` + `rename()` (`std.sys.Fs.write_durable`/`write_private_atomic`, `packages/lifecycle/journal_fs`).
+- **Atomic writes:** Config/state persistence must use durable temp file + `sync_all()` + `rename()` (`std.sys.Fs.write_durable`/`write_private_atomic`, `packages/lifecycle/host_fs`).
 - **Archive & binary safety:** Enforce `packages/platform/archives` path-guard, Zip-Slip/TAR checks, `0755` (never `0777`) permissions, and fail-closed SHA-256 verification on remote downloads unless explicitly overridden by developer opt-in.
 - **Bootstrap & Steam Deck safety:** Never recommend or invoke `steamos-readonly disable`, `pacman -S`, or `apt install` as contributor paths; user-space bootstrap (`./scripts/dev`, `./scripts/dev bootstrap`) lives strictly under XDG user directories and verifies pinned SHA-256 digests fail-closed before execution. Never stop or modify Decky Loader automatically on port `1337`; detect and report conflicts only.
 - **Privilege & IPC isolation:** Drop `uid`/`gid` to the unprivileged host user for plugins without the `"root"` flag; use inherited Unix `socketpair()` FDs or per-plugin `0700` directories (never predictable `/tmp` socket paths). Long-lived workers spawn only through `packages/platform/processes` (`spawn_c`).

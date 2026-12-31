@@ -1,6 +1,6 @@
 /// Independent recovery execution engine for `zerodeck-recover` and `recover-boot`.
 ///
-/// Deliberately depends ONLY on `recover_reader` (never on `journal`, `journal_fs`, `boot_fs`,
+/// Deliberately depends ONLY on `recover_reader` (never on `journal`, `boot_fs`,
 /// `controller`, or `UpdateState`).
 ///
 /// Journal size limit:

@@ -1,13 +1,20 @@
-/// Relative Markdown link and local anchor checker.
+/// Relative Markdown link and local anchor checker backed by `pkg/md`.
 ///
-/// The checker ignores fenced code, inline code, HTML comments, absolute URLs and bare anchors,
-/// validates that every relative destination exists under the tree, and validates fragments
-/// against headings in local Markdown targets.
+/// Parses documents with `md.EventStream` (GFM) so fenced/indented code, inline code,
+/// inline/reference links, images, tables, raw HTML blocks and headings are tokenized natively.
+/// Also scans non-code, non-comment lines for unused reference definitions and extracts
+/// `href`/`src`/`srcset` attributes from raw HTML blocks and inline HTML tokens.
 namespace release
 
 /// Outcome of a docs-links check: one failure string per broken link or missing required path.
 pub struct DocsLinksReport {
     pub failures: Vec<str>,
+}
+
+/// One link-like destination extracted from Markdown with its 1-based source line.
+pub struct DocsReference {
+    pub line: u64,
+    pub raw: str,
 }
 
 priv fn dl_find_sub(haystack: str, needle: str, from: u64) -> Option<u64> {
@@ -51,8 +58,7 @@ priv fn dl_starts_with_at(text: str, at: u64, prefix: str) -> bool {
     true
 }
 
-priv fn dl_bytes_to_str(bytes: std.bytes.Bytes) -> str {
-    let raw = bytes.view_of()
+priv fn dl_slice_to_str(raw: [u8]) -> str {
     try {
         std.bytes.to_str(raw)?
     } catch {
@@ -60,98 +66,32 @@ priv fn dl_bytes_to_str(bytes: std.bytes.Bytes) -> str {
     }
 }
 
-priv fn dl_strip_lines_block(text: str, marker: str) -> str {
-    // Remove fenced code blocks delimited by lines whose first non-space (<= 3 spaces) is ```.
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len)
-    let in_fence: bool = false
-    let start: u64 = 0u64
-    let i: u64 = 0u64
-    while i <= text.len {
-        if i == text.len || text.byte(i) == 10u8 {
-            let end: u64 = i
-            let line: str = text[start..end].clone()
-            let spaces: u64 = 0u64
-            while spaces < line.len && spaces < 4u64 && line.byte(spaces) == 32u8 {
-                spaces += 1u64
-            }
-            let is_fence: bool = spaces <= 3u64 && dl_starts_with_at(line, spaces, marker)
-            if is_fence {
-                in_fence = !in_fence
-            } else if !in_fence {
-                out.push_str(line.clone())
-                if i < text.len {
-                    out.push_byte(10u8)
-                }
-            }
-            start = i + 1u64
-        }
-        i += 1u64
-    }
-    dl_bytes_to_str(out)
+priv fn dl_bytes_to_str(bytes: std.bytes.Bytes) -> str {
+    dl_slice_to_str(bytes.view_of())
 }
 
-priv fn dl_strip_comments(text: str) -> str {
+/// Replaces non-newline bytes inside HTML comments (`<!-- ... -->`) with spaces so comment
+/// contents are ignored while byte offsets and 1-based line numbers stay exact.
+priv fn dl_mask_comments(text: str) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len)
     let i: u64 = 0u64
-    let start: u64 = 0u64
     while i < text.len {
-        if dl_starts_with_at(text, i, "<!--".clone()) {
-            out.push_str(text[start..i].clone())
-            match dl_find_sub(text, "-->".clone(), i + 4u64) {
-                .Some(close) => {
-                    i = close + 3u64
-                    start = i
-                }
-                .None => {
-                    start = text.len
-                    i = text.len
-                }
+        if dl_starts_with_at(text, i, "<!--") {
+            let end: u64 = match dl_find_sub(text, "-->", i + 4u64) {
+                .Some(close) => close + 3u64,
+                .None => text.len,
+            }
+            while i < end {
+                let b: u8 = text.byte(i)
+                out.push_byte(if b == 10u8 { 10u8 } else { 32u8 })
+                i += 1u64
             }
             continue
-        }
-        i += 1u64
-    }
-    if start < text.len {
-        out.push_str(text[start..text.len].clone())
-    }
-    dl_bytes_to_str(out)
-}
-
-priv fn dl_strip_inline_code(text: str) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len)
-    let i: u64 = 0u64
-    while i < text.len {
-        if text.byte(i) == 96u8 {
-            let j: u64 = i + 1u64
-            let found: u64 = text.len
-            while j < text.len && text.byte(j) != 10u8 {
-                if text.byte(j) == 96u8 {
-                    found = j
-                    break
-                }
-                j += 1u64
-            }
-            if found < text.len {
-                i = found + 1u64
-                continue
-            }
         }
         out.push_byte(text.byte(i))
         i += 1u64
     }
     dl_bytes_to_str(out)
-}
-
-priv fn dl_strip_non_content(text: str) -> str {
-    let no_fences: str = dl_strip_lines_block(text.clone(), "```".clone())
-    let no_comments: str = dl_strip_comments(no_fences)
-    dl_strip_inline_code(no_comments)
-}
-
-/// One link-like destination extracted from Markdown with its 1-based source line.
-pub struct DocsReference {
-    pub line: u64,
-    pub raw: str,
 }
 
 priv fn dl_line_number(text: str, pos: u64) -> u64 {
@@ -166,135 +106,97 @@ priv fn dl_line_number(text: str, pos: u64) -> u64 {
     line
 }
 
-
-priv fn dl_extract_markdown_links(stripped: str, mut refs: Vec<DocsReference>) {
-    let i: u64 = 0u64
-    while i + 1u64 < stripped.len {
-        if stripped.byte(i) == 93u8 && stripped.byte(i + 1u64) == 40u8 {
-            let mut_pos: u64 = i + 2u64
-            while mut_pos < stripped.len && (stripped.byte(mut_pos) == 32u8 || stripped.byte(mut_pos) == 9u8 || stripped.byte(mut_pos) == 10u8) {
-                mut_pos += 1u64
+priv fn dl_line_number_in(text: str, span: md.Span, needle: str, mut cursor: u64) -> u64 {
+    let search_from: u64 = if cursor >= span.start && cursor < span.end { cursor } else { span.start }
+    let limit: u64 = if span.end <= text.len { span.end } else { text.len }
+    if needle.len > 0u64 && search_from < limit {
+        match dl_find_sub(text[0u64..limit], needle, search_from) {
+            .Some(pos) => {
+                cursor = pos + needle.len
+                return dl_line_number(text, pos)
             }
-            if mut_pos < stripped.len && stripped.byte(mut_pos) == 60u8 {
-                mut_pos += 1u64
-            }
-            let start: u64 = mut_pos
-            while mut_pos < stripped.len {
-                let b: u8 = stripped.byte(mut_pos)
-                if b == 41u8 || b == 32u8 || b == 9u8 || b == 10u8 || b == 62u8 {
-                    break
-                }
-                mut_pos += 1u64
-            }
-            if mut_pos > start {
-                // Require a closing ')' somewhere on the same logical link before a blank line.
-                let close_pos: u64 = mut_pos
-                let has_close: bool = false
-                while close_pos < stripped.len {
-                    let b: u8 = stripped.byte(close_pos)
-                    if b == 41u8 {
-                        has_close = true
-                        break
+            .None => {
+                if search_from > span.start {
+                    match dl_find_sub(text[0u64..limit], needle, span.start) {
+                        .Some(pos) => return dl_line_number(text, pos),
+                        .None => {}
                     }
-                    if b == 10u8 && close_pos + 1u64 < stripped.len && stripped.byte(close_pos + 1u64) == 10u8 {
-                        break
-                    }
-                    close_pos += 1u64
-                }
-                if has_close {
-                    let raw: str = stripped[start..mut_pos].clone()
-                    refs.push(DocsReference { line: dl_line_number(stripped, start), raw })
                 }
             }
-            i = mut_pos
-            continue
         }
-        i += 1u64
     }
-}
-
-priv fn dl_extract_reference_defs(stripped: str, mut refs: Vec<DocsReference>) {
-    // Reference definitions at line start: up to 3 spaces, [label]: <destination>.
-    let start: u64 = 0u64
-    let i: u64 = 0u64
-    while i <= stripped.len {
-        if i == stripped.len || stripped.byte(i) == 10u8 {
-            let line: str = stripped[start..i].clone()
-            let spaces: u64 = 0u64
-            while spaces < line.len && spaces < 4u64 && line.byte(spaces) == 32u8 {
-                spaces += 1u64
-            }
-            if spaces <= 3u64 && spaces < line.len && line.byte(spaces) == 91u8 {
-                let p: u64 = spaces + 1u64
-                while p < line.len && line.byte(p) != 93u8 {
-                    p += 1u64
-                }
-                if p < line.len && p + 1u64 < line.len && line.byte(p + 1u64) == 58u8 {
-                    let q: u64 = p + 2u64
-                    while q < line.len && (line.byte(q) == 32u8 || line.byte(q) == 9u8) {
-                        q += 1u64
-                    }
-                    if q < line.len && line.byte(q) == 60u8 {
-                        q += 1u64
-                    }
-                    let dstart: u64 = q
-                    while q < line.len && line.byte(q) != 32u8 && line.byte(q) != 9u8 && line.byte(q) != 62u8 {
-                        q += 1u64
-                    }
-                    if q > dstart {
-                        let raw: str = line[dstart..q].clone()
-                        refs.push(DocsReference { line: dl_line_number(stripped, start + dstart), raw })
-                    }
-                }
-            }
-            start = i + 1u64
-        }
-        i += 1u64
-    }
+    dl_line_number(text, span.start)
 }
 
 priv fn dl_is_word_byte(b: u8) -> bool {
     (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
 }
 
-priv fn dl_extract_html_attrs(stripped: str, mut refs: Vec<DocsReference>) {
+priv fn dl_index_of_str(items: [str], target: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < items.len {
+        if items[i] == target {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn dl_in_ranges(ranges: [md.Span], pos: u64) -> bool {
+    for r in ranges {
+        if pos >= r.start && pos < r.end {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dl_extract_html_attrs(
+    fragment: str,
+    full_text: str,
+    ev_src: md.Span,
+    base_offset: Option<u64>,
+    mut cursor: u64,
+    mut refs: Vec<DocsReference>,
+) {
+    let masked: str = dl_mask_comments(fragment)
     let attrs: [str; 3] = ["href".clone(), "src".clone(), "srcset".clone()]
     for attr in attrs {
         let search_from: u64 = 0u64
         loop {
-            let .Some(pos) = dl_find_sub(stripped, attr, search_from) else { break }
+            let .Some(pos) = dl_find_sub(masked, attr.clone(), search_from) else { break }
             search_from = pos + attr.len
-            if pos > 0u64 && dl_is_word_byte(stripped.byte(pos - 1u64)) {
+            if pos > 0u64 && dl_is_word_byte(masked.byte(pos - 1u64)) {
                 continue
             }
             let after_attr: u64 = pos + attr.len
-            if after_attr < stripped.len && dl_is_word_byte(stripped.byte(after_attr)) {
+            if after_attr < masked.len && dl_is_word_byte(masked.byte(after_attr)) {
                 continue
             }
             let p: u64 = after_attr
-            while p < stripped.len && (stripped.byte(p) == 32u8 || stripped.byte(p) == 9u8) {
+            while p < masked.len && (masked.byte(p) == 32u8 || masked.byte(p) == 9u8) {
                 p += 1u64
             }
-            if p >= stripped.len || stripped.byte(p) != 61u8 {
+            if p >= masked.len || masked.byte(p) != 61u8 {
                 continue
             }
             p += 1u64
-            while p < stripped.len && (stripped.byte(p) == 32u8 || stripped.byte(p) == 9u8) {
+            while p < masked.len && (masked.byte(p) == 32u8 || masked.byte(p) == 9u8) {
                 p += 1u64
             }
-            if p >= stripped.len || stripped.byte(p) != 34u8 {
+            if p >= masked.len || masked.byte(p) != 34u8 {
                 continue
             }
             p += 1u64
             let start: u64 = p
-            while p < stripped.len && stripped.byte(p) != 34u8 {
+            while p < masked.len && masked.byte(p) != 34u8 {
                 p += 1u64
             }
             if p <= start {
                 continue
             }
-            let value_raw: str = stripped[start..p].clone()
-            let value: str = value_raw.trim().clone()
+            let value: str = masked[start..p].trim().clone()
             // srcset and multi-token values: only the first candidate is checked.
             let cut: u64 = value.len
             let k: u64 = 0u64
@@ -310,29 +212,170 @@ priv fn dl_extract_html_attrs(stripped: str, mut refs: Vec<DocsReference>) {
                 value = value[0u64..cut].clone()
             }
             if value.len > 0u64 {
-                refs.push(DocsReference { line: dl_line_number(stripped, start), raw: value })
+                let line: u64 = match base_offset {
+                    .Some(off) => dl_line_number(full_text, off + start),
+                    .None => dl_line_number_in(full_text, ev_src, value.clone(), mut cursor),
+                }
+                refs.push(DocsReference { line, raw: value })
             }
         }
     }
 }
 
-priv fn dl_strip_non_content_keep_inline(text: str) -> str {
-    let no_fences: str = dl_strip_lines_block(text.clone(), "```".clone())
-    dl_strip_comments(no_fences)
+/// Scans non-code, non-comment lines for reference link definitions `[label]: destination`
+/// so unused broken definitions are still caught alongside `pkg/md`'s resolved link events.
+priv fn dl_extract_reference_defs(
+    masked: str,
+    code_ranges: [md.Span],
+    emitted_dests: [str],
+    mut refs: Vec<DocsReference>,
+) {
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= masked.len {
+        if i == masked.len || masked.byte(i) == 10u8 {
+            if !dl_in_ranges(code_ranges, start) {
+                let line: str = masked[start..i].clone()
+                let spaces: u64 = 0u64
+                while spaces < line.len && spaces < 4u64 && line.byte(spaces) == 32u8 {
+                    spaces += 1u64
+                }
+                if spaces <= 3u64 && spaces < line.len && line.byte(spaces) == 91u8 {
+                    let p: u64 = spaces + 1u64
+                    while p < line.len && line.byte(p) != 93u8 {
+                        p += 1u64
+                    }
+                    if p < line.len && p + 1u64 < line.len && line.byte(p + 1u64) == 58u8 {
+                        let q: u64 = p + 2u64
+                        while q < line.len && (line.byte(q) == 32u8 || line.byte(q) == 9u8) {
+                            q += 1u64
+                        }
+                        if q < line.len && line.byte(q) == 60u8 {
+                            q += 1u64
+                        }
+                        let dstart: u64 = q
+                        while q < line.len && line.byte(q) != 32u8 && line.byte(q) != 9u8 && line.byte(q) != 62u8 {
+                            q += 1u64
+                        }
+                        if q > dstart {
+                            let raw: str = line[dstart..q].clone()
+                            if dl_index_of_str(emitted_dests, raw.clone()) is .None {
+                                refs.push(DocsReference { line: dl_line_number(masked, start + dstart), raw })
+                            }
+                        }
+                    }
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn dl_collect_inline_refs(
+    inl: md.Inline,
+    full_text: str,
+    ev_src: md.Span,
+    mut cursor: u64,
+    mut emitted_dests: Vec<str>,
+    mut refs: Vec<DocsReference>,
+) {
+    match inl {
+        .Link { dest, .. } | .Image { dest, .. } => {
+            if dest.len > 0u64 {
+                let raw: str = dl_slice_to_str(dest)
+                let line: u64 = dl_line_number_in(full_text, ev_src, raw.clone(), mut cursor)
+                emitted_dests.push(raw.clone())
+                refs.push(DocsReference { line, raw })
+            }
+        }
+        .Html { text } => {
+            let html: str = dl_slice_to_str(text)
+            dl_extract_html_attrs(html, full_text, ev_src, .None, mut cursor, mut refs)
+        }
+        _ => {}
+    }
+}
+
+priv fn dl_handle_batch(
+    batch: md.Batch,
+    mut inlines: md.Inlines,
+    full_text: str,
+    mut code_ranges: Vec<md.Span>,
+    mut emitted_dests: Vec<str>,
+    mut refs: Vec<DocsReference>,
+) {
+    let idx: u64 = 0u64
+    while idx < batch.events.len {
+        let ev_src: md.Span = batch.sources[idx]
+        let cursor: u64 = ev_src.start
+        match batch.events[idx] {
+            .Code { .. } => code_ranges.push(ev_src),
+            .Raw { .. } => {
+                let limit: u64 = if ev_src.end <= full_text.len { ev_src.end } else { full_text.len }
+                if ev_src.start < limit {
+                    let raw_block: str = full_text[ev_src.start..limit].clone()
+                    dl_extract_html_attrs(raw_block, full_text, ev_src, .Some(ev_src.start), mut cursor, mut refs)
+                }
+            }
+            .Para { text, .. } | .Heading { text, .. } => {
+                inlines.parse(text.slice(batch.text), |inl| {
+                    dl_collect_inline_refs(inl, full_text, ev_src, mut cursor, mut emitted_dests, mut refs)
+                })
+            }
+            .Table { text, layout } => {
+                let tbl: [u8] = text.slice(batch.text)
+                for c in layout.start..layout.end {
+                    let col: md.TableColumn = batch.columns[c]
+                    inlines.parse_cell(col.cell.slice(tbl), |inl| {
+                        dl_collect_inline_refs(inl, full_text, ev_src, mut cursor, mut emitted_dests, mut refs)
+                    })
+                }
+                let at: u64 = layout.body
+                let cells: Vec<md.Span> = []
+                while at < tbl.len {
+                    let nl: u64 = std.bytes.find_byte(tbl, at, tbl.len, 10u8)
+                    let row: [u8] = tbl[at..nl]
+                    md.split_table_row(row, mut cells)
+                    for k in 0u64..cells.len() {
+                        inlines.parse_cell(cells[k].slice(row), |inl| {
+                            dl_collect_inline_refs(inl, full_text, ev_src, mut cursor, mut emitted_dests, mut refs)
+                        })
+                    }
+                    at = if nl < tbl.len { nl + 1u64 } else { tbl.len }
+                }
+            }
+            _ => {}
+        }
+        idx += 1u64
+    }
+}
+
+priv fn dl_extract_references(text: str) -> Vec<DocsReference> {
+    let refs: Vec<DocsReference> = []
+    let code_ranges: Vec<md.Span> = []
+    let emitted_dests: Vec<str> = []
+    let stream: md.EventStream = md.EventStream.new(.Gfm)
+    let raw_bytes: [u8] = text
+    stream.feed(raw_bytes, |batch, mut inlines| {
+        dl_handle_batch(batch, mut inlines, text, mut code_ranges, mut emitted_dests, mut refs)
+    })
+    stream.finish(|batch, mut inlines| {
+        dl_handle_batch(batch, mut inlines, text, mut code_ranges, mut emitted_dests, mut refs)
+    })
+    let masked: str = dl_mask_comments(text)
+    dl_extract_reference_defs(masked, code_ranges.view_of(), emitted_dests.view_of(), mut refs)
+    refs
 }
 
 priv fn dl_slugify(heading: str) -> str {
-    // Remove HTML tags, backticks, trim, lowercase, drop non [a-z0-9_\s-], spaces -> '-'.
-    let no_tags: str = dl_strip_html_tags(heading)
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(no_tags.len)
+    // Trim, lowercase, drop non [a-z0-9_\s-], map whitespace -> '-'.
+    // Repeated dashes are preserved to match GitHub's heading slugger.
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(heading.len)
+    let trimmed: str = heading.trim().clone()
     let i: u64 = 0u64
-    let trimmed: str = no_tags.trim().clone()
     while i < trimmed.len {
         let b: u8 = trimmed.byte(i)
-        if b == 96u8 {
-            i += 1u64
-            continue
-        }
         let lower: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
         let word: bool = (lower >= 48u8 && lower <= 57u8) || (lower >= 97u8 && lower <= 122u8) || lower == 95u8 || lower == 45u8
         let space: bool = lower == 32u8 || lower == 9u8 || lower == 10u8
@@ -343,91 +386,61 @@ priv fn dl_slugify(heading: str) -> str {
         }
         i += 1u64
     }
-    // Do not collapse repeated dashes: GitHub's slugger turns each whitespace character into
-    // its own '-', so anchor fragments must match that behavior.
     dl_bytes_to_str(out)
 }
 
-priv fn dl_strip_html_tags(text: str) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len)
-    let i: u64 = 0u64
-    while i < text.len {
-        if text.byte(i) == 60u8 {
-            match dl_find_sub(text, ">".clone(), i + 1u64) {
-                .Some(close) => {
-                    i = close + 1u64
-                    continue
-                }
-                .None => {}
-            }
-        }
-        out.push_byte(text.byte(i))
-        i += 1u64
-    }
-    dl_bytes_to_str(out)
-}
-
-priv fn dl_index_of_str(items: [str], target: str) -> Option<u64> {
-    let i: u64 = 0u64
-    while i < items.len {
-        if items[i] == target {
-            return .Some(i)
-        }
-        i += 1u64
-    }
-    .None
-}
-
-priv fn dl_collect_anchors(prepared: str) -> Vec<str> {
-    let base_slugs: Vec<str> = []
-    let counts: Vec<u64> = []
-    let found: Vec<str> = []
-    let start: u64 = 0u64
-    let i: u64 = 0u64
-    while i <= prepared.len {
-        if i == prepared.len || prepared.byte(i) == 10u8 {
-            let line: str = prepared[start..i].clone()
-            if line.starts_with("#") {
-                let hashes: u64 = 0u64
-                while hashes < line.len && hashes < 7u64 && line.byte(hashes) == 35u8 {
-                    hashes += 1u64
-                }
-                if hashes >= 1u64 && hashes <= 6u64 && hashes < line.len && line.byte(hashes) == 32u8 {
-                    let content: str = line[hashes..line.len].trim().clone()
-                    let without_closing: str = dl_trim_closing_hashes(content)
-                    let with_code: str = without_closing.replace("`", "")
-                    let slug: str = dl_slugify(with_code)
-                    match dl_index_of_str(base_slugs.view_of(), slug.clone()) {
-                        .Some(idx) => {
-                            let occurrence: u64 = counts[idx]
-                            counts[idx] = occurrence + 1u64
-                            found.push("${slug}-${occurrence}")
+priv fn dl_collect_heading_anchors(
+    batch: md.Batch,
+    mut inlines: md.Inlines,
+    mut base_slugs: Vec<str>,
+    mut counts: Vec<u64>,
+    mut found: Vec<str>,
+) {
+    for ev in batch.events {
+        match ev {
+            .Heading { text, .. } => {
+                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+                inlines.parse(text.slice(batch.text), |inl| {
+                    match inl {
+                        .Text { text: t } | .Code { text: t } | .Autolink { text: t, .. } => {
+                            buf.push_bytes(t)
                         }
-                        .None => {
-                            base_slugs.push(slug.clone())
-                            counts.push(1u64)
-                            found.push(slug)
-                        }
+                        .Break { .. } => buf.push_byte(32u8),
+                        _ => {}
+                    }
+                })
+                let slug: str = dl_slugify(dl_bytes_to_str(buf))
+                match dl_index_of_str(base_slugs.view_of(), slug.clone()) {
+                    .Some(idx) => {
+                        let occurrence: u64 = counts[idx]
+                        counts[idx] = occurrence + 1u64
+                        found.push("${slug}-${occurrence}")
+                    }
+                    .None => {
+                        base_slugs.push(slug.clone())
+                        counts.push(1u64)
+                        found.push(slug)
                     }
                 }
             }
-            start = i + 1u64
+            _ => {}
         }
-        i += 1u64
     }
-    found
 }
 
-priv fn dl_trim_closing_hashes(content_in: str) -> str {
-    let end: u64 = content_in.len
-    while end > 0u64 && content_in.byte(end - 1u64) == 35u8 {
-        end -= 1u64
-    }
-    if end < content_in.len {
-        content_in[0u64..end].trim().clone()
-    } else {
-        content_in
-    }
+priv fn dl_anchors_from_file_text(text: str) -> Vec<str> {
+    let base_slugs: Vec<str> = []
+    let counts: Vec<u64> = []
+    let found: Vec<str> = []
+    let stream: md.EventStream = md.EventStream.new(.Gfm)
+    let raw_bytes: [u8] = text
+    stream.feed(raw_bytes, |batch, mut inlines| {
+        dl_collect_heading_anchors(batch, mut inlines, mut base_slugs, mut counts, mut found)
+    })
+    stream.finish(|batch, mut inlines| {
+        dl_collect_heading_anchors(batch, mut inlines, mut base_slugs, mut counts, mut found)
+    })
+    found
 }
 
 priv fn dl_anchors_for_file(path: str) -> Vec<str> needs { std.sys.Fs } {
@@ -437,44 +450,6 @@ priv fn dl_anchors_for_file(path: str) -> Vec<str> needs { std.sys.Fs } {
         _ => return Vec.new<str>(),
     }
     dl_anchors_from_file_text(text)
-}
-
-priv fn dl_anchors_from_file_text(text: str) -> Vec<str> {
-    let no_fences: str = dl_strip_lines_block(text.clone(), "```".clone())
-    let no_comments: str = dl_strip_comments(no_fences)
-    // Inline code in headings contributes its inner text; for heading collection keep the content.
-    let prepared: str = dl_replace_inline_code_with_inner(no_comments)
-    dl_collect_anchors(prepared)
-}
-
-priv fn dl_replace_inline_code_with_inner(text: str) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len)
-    let i: u64 = 0u64
-    while i < text.len {
-        if text.byte(i) == 96u8 {
-            let j: u64 = i + 1u64
-            let found: u64 = text.len
-            while j < text.len && text.byte(j) != 10u8 {
-                if text.byte(j) == 96u8 {
-                    found = j
-                    break
-                }
-                j += 1u64
-            }
-            if found < text.len {
-                i += 1u64
-                while i < found {
-                    out.push_byte(text.byte(i))
-                    i += 1u64
-                }
-                i = found + 1u64
-                continue
-            }
-        }
-        out.push_byte(text.byte(i))
-        i += 1u64
-    }
-    dl_bytes_to_str(out)
 }
 
 priv fn dl_percent_decode(value: str) -> str {
@@ -726,11 +701,7 @@ pub fn check_docs_links(root_in: str, required: [str]) -> Result<DocsLinksReport
                 continue
             }
         }
-        let stripped: str = dl_strip_non_content(text)
-        let refs: Vec<DocsReference> = []
-        dl_extract_markdown_links(stripped.clone(), mut refs)
-        dl_extract_reference_defs(stripped.clone(), mut refs)
-        dl_extract_html_attrs(stripped.clone(), mut refs)
+        let refs: Vec<DocsReference> = dl_extract_references(text)
         for reference in refs {
             let parsed = dl_split_url(reference.raw.clone())
             let absolute: bool = parsed.0

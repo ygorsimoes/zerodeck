@@ -717,7 +717,7 @@ _bench-baseline profile label: _bench-build
         "controller.main:zerodeckctl" \
         "release.main:zerodeck-release" \
         "installer.main:zerodeck-install" \
-        "cli.main:zerodeck" \
+        "zerodeck_cli.main:zerodeck" \
         "recover.main:zerodeck-recover" \
         "signer.main:zerodeck-signer"; do
         entry="${pair%%:*}"

@@ -148,7 +148,7 @@ priv fn pt_make_upgrade_fixture(root: str) -> str needs { std.sys.Fs, std.test.A
     pt_write(root.clone(), "Dockerfile", "# Blood ${PT_OLD_VERSION} comment\nRUN echo ${PT_OLD_VERSION}\n")
     pt_write(root.clone(), "apps/policy/graph_tests.blood", "toolchain: \"${PT_OLD_VERSION}\"\n")
     pt_write(root.clone(), "apps/policy/policy_tests.blood", "refs/tags/v${PT_OLD_VERSION}\n")
-    pt_write(root.clone(), "bench/tests/report_tests.blood", "blood ${PT_OLD_VERSION}\n")
+    pt_write(root.clone(), "bench/report_tests.blood", "blood ${PT_OLD_VERSION}\n")
     pt_write(root.clone(), "packages/runtime/replay/dedup_key.blood", "Blood ${PT_OLD_VERSION}\n")
     pt_write(root.clone(), "notes/audit.md", "Blood ${PT_OLD_VERSION}\n")
     pt_write(root.clone(), "package.lock", "ref: \"refs/tags/v${PT_OLD_VERSION}\"\n")
@@ -747,7 +747,7 @@ test "pin upgrade: rewrites pin workspace and allowlist only" {
         let deny_rels: [str; 5] = [
             "apps/policy/graph_tests.blood",
             "apps/policy/policy_tests.blood",
-            "bench/tests/report_tests.blood",
+            "bench/report_tests.blood",
             "packages/runtime/replay/dedup_key.blood",
             "notes/audit.md",
         ]

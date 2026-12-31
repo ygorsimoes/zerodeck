@@ -1,6 +1,6 @@
-/// Native Blood port of `bench/tests/fake_daemon.py` (EXT-10).
+/// Native Blood port of the former Python fake daemon (EXT-10).
 ///
-/// Tiny loopback listener used by `bench/tests/lifecycle_tests.blood` instead of the real daemon.
+/// Tiny loopback listener used by `bench/lifecycle_tests.blood` instead of the real daemon.
 /// Mirrors the observable contract the lifecycle harness relies on: printing
 /// `zerodeckd listening on http://<host>:<port>` after binding a real LISTEN socket.
 ///

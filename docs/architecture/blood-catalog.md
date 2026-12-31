@@ -25,7 +25,7 @@ Every `pkg/*` addition requires a `package.lock` entry (pinned via `blood pkg lo
 | Terminal / TUI | `packages/terminal/*` (`caps: []`) | `pkg/terminal`, `pkg/tui`, `pkg/ansi` | `pkg/terminal`/`pkg/tui` require `[Env, ffi]`; `packages/terminal` must stay `caps: []` | **Keep custom** ([ADR 0025](adr/0025-kept-custom-codecs-and-boundaries.md), `EXT-40`); `pkg/ansi` is locked only transitively via `pkg/md` |
 | Regex | None (explicit fail-closed parsers) | `pkg/regex` (no `std.regex`) | Not in `allowed_deps` or `package.lock` | **Not needed** |
 | OS / FS / Process / Time | Pervasive `std.sys.{Fs, Net, Clock, Process, Env, Stdio}`, `std.os`, `std.path`, `std.time` | Same | Allowed (`std`) | **Adopted**; exceptions documented in ADRs `0023`–`0025` |
-| Testing & properties | `*_tests.blood`, `*_property_tests.blood`, `bench/tests/*` | `std.test`, `pkg/verify` (`test_only: true`), `--fuzz`/`--seeds` | Allowed (`verify` is test-only in `package.lock`) | **Adopted** |
+| Testing & properties | `*_tests.blood`, `*_property_tests.blood` at package root ([ADR 0027](adr/0027-test-placement.md)) | `std.test`, `pkg/verify` (`test_only: true`), `--fuzz`/`--seeds` | Allowed (`verify` is test-only in `package.lock`) | **Adopted** |
 | HTTP server/client | `packages/runtime/gateway_http`, `gateway_fetch`, `bench` | `pkg/http` | Restricted to `bench` and `packages/runtime/gateway*` | **Adopted**; `pkg/otel` is not in `allowed_deps`/`package.lock` |
 | Crypto / TLS / hashing | `packages/platform/tls_native`, `packages/lifecycle/trust_crypto`, `packages/platform/hash` | `std.crypto`, `pkg/crypto`, `pkg/bls`, `pkg/jwt`, `pkg/secp256k1`, `pkg/tls*` | **`std.crypto`, `pkg/crypto`, `pkg/bls`, `pkg/jwt`, `pkg/secp256k1`, `tls.io`, `tls.awslc` banned**; only `tls.Tls` / `tls.Disabled` allowed in `gateway_http` and `apps/daemon` | **Keep external OpenSSL 3 + libsodium** ([ADR 0023](adr/0023-tls-and-crypto-boundary.md)); duplicate SHA-256/SHA-1 consolidated into `packages/platform/hash` (`8044f9c`) |
 | Non-crypto hashing | CRC-32 in `zip_reader.blood` and checksum tests | `std.hash` (`crc32*`, `blake3`, `xxh64`, FNV, WyHash) | Allowed (`std`) | **Adopted** for CRC-32; SHA-256 stays local because `std.crypto` is banned |
@@ -73,7 +73,7 @@ and `bench/`):
 | `pub struct` / bare `struct` | 438 / 88 | 488 / 19 | Most internal structs are now explicitly `pub` or `priv`. |
 | `const` declarations | 695 | 881 | Limits and wire constants centralized in `packages/contracts/limits.blood`. |
 | `while` / `for` loops | 999 / 1,405 | 1,044 / 1,979 | `for` loops increased relative to index-based `while` loops. |
-| Test files / `test "…"` cases | 125 / 1,002 | 139 / 1,156 | Includes `*_tests.blood` and `*/tests/*.blood` files (line scan; does not execute tests). |
+| Test files / `test "…"` cases | 125 / 1,002 | 139 / 1,156 | Includes `*_tests.blood` files at package roots (line scan; does not execute tests). |
 | Attributes (`@target`, `@repr`, `@timeout`, `@overflow`, `@inline`, `@example`, `@name`) | 6 / 3 / 1 / 7 / 3 / 0 / 2 | 6 / 3 / 1 / 1 / 0 / 0 / 0 | Non-comment declarations; `@overflow` dropped after SHA-256/SHA-1 consolidation into `packages/platform/hash`. |
 
 Takeaway: ZeroDeck intentionally stays conservative with traits and `impl` blocks, relying on

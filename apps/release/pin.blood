@@ -104,7 +104,7 @@ priv const DOCKERFILES: [str; 2] = ["Dockerfile", "tools/blood/Dockerfile"]
 priv const DENY_FILES: [str; 4] = [
     "apps/policy/graph_tests.blood",
     "apps/policy/policy_tests.blood",
-    "bench/tests/report_tests.blood",
+    "bench/report_tests.blood",
     "packages/runtime/replay/dedup_key.blood",
 ]
 

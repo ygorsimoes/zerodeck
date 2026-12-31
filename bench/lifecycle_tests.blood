@@ -693,22 +693,22 @@ test "stop_target refuses to signal a target whose starttime identity changed" {
 }
 
 test "path resolution helpers walk cwd then executable ancestors deterministically (F7)" {
-    assert path_parent_str("/workspace/bench/tests".clone()) == .Some("/workspace/bench")
+    assert path_parent_str("/workspace/bench/src".clone()) == .Some("/workspace/bench")
     assert path_parent_str("/workspace".clone()) == .Some("/")
     assert path_parent_str("/".clone()) is .None
     assert path_parent_str("relative".clone()) is .None
 
-    let cwd_anc: Vec<str> = ancestor_paths("/workspace/bench/tests", 12u64)
+    let cwd_anc: Vec<str> = ancestor_paths("/workspace/bench/src", 12u64)
     assert cwd_anc.len() >= 3u64
-    assert cwd_anc[0u64] == "/workspace/bench/tests"
+    assert cwd_anc[0u64] == "/workspace/bench/src"
     assert cwd_anc[1u64] == "/workspace/bench"
     assert cwd_anc[2u64] == "/workspace"
 
     let roots: Vec<str> = bench_root_search_roots(
-        "/workspace/bench/tests".clone(),
+        "/workspace/bench/src".clone(),
         "/workspace/.blood/bin/zerodeck-bench".clone(),
     )
-    assert roots[0u64] == "/workspace/bench/tests"
+    assert roots[0u64] == "/workspace/bench/src"
     let has_workspace: bool = false
     let has_exe_dir: bool = false
     let i: u64 = 0u64
@@ -726,7 +726,7 @@ test "path resolution helpers walk cwd then executable ancestors deterministical
 
     // A directory already present from the cwd walk is not duplicated from the exe walk.
     let roots2: Vec<str> = bench_root_search_roots(
-        "/srv/zd/bench/tests".clone(),
+        "/srv/zd/bench/src".clone(),
         "/srv/zd/.blood/bin/zerodeck-bench".clone(),
     )
     let matches: u64 = 0u64

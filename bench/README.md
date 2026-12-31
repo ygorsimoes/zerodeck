@@ -61,7 +61,7 @@ zerodeck-bench --list-targets
   Chrome/Chromium over CDP (`bench/browser_smoke.blood`). Chromium stays external; exits `77` when
   absent (or `1` when `ZERODECK_BROWSER_REQUIRED=1`).
 - `fake-daemon [--mode <mode>] [--host <host>] [--port <port>]`: tiny loopback listener fixture
-  used by `bench/tests/lifecycle_tests.blood` (`bench/fake_daemon.blood`). Modes: `graceful`
+  used by `bench/lifecycle_tests.blood` (`bench/fake_daemon.blood`). Modes: `graceful`
   (default), `ignore-term`, `orphan-leader`, `exit-early`, `no-listen`, and `sleep` (internal
   grandchild helper). `lifecycle_tests.blood` uses `ZERODECK_BENCH_BIN` or
   `.blood/bin/zerodeck-bench` when present and otherwise builds `bench.main` with
@@ -329,7 +329,7 @@ executes third-party binaries automatically and refuses unqualified targets at p
 | `bench/report.blood` | Environment capture, JSON/Markdown renderers, comparison helpers, atomic writes |
 | `bench/run.sh` | Thin bootstrap locating `.blood/bin/zerodeck-bench` or `$ZERODECK_BENCH_BIN` |
 | `bench/fixtures/echo/` | Cross-loader echo plugin fixture template |
-| `bench/tests/` | Native tests for CLI, defaults, registry, lifecycle, RPC, metrics, scenarios and reports |
+| `bench/*_tests.blood` | Native tests for CLI, defaults, registry, lifecycle, RPC, metrics, scenarios and reports |
 | `bench/results/.gitignore` | Ignores generated runs while keeping the directory tracked |
 
 ## Testing and building

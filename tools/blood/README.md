@@ -282,7 +282,7 @@ just blood-pin-check              # verify consumers (also runs in `just lint-in
   `tools/blood/README.md`, `frontend/src/protocol/README.md`, `website/src/**/*.{astro,ts,tsx}`,
   `.github/**` templates/actions/workflows and `Dockerfile` comments), prints per-file replacement
   counts, and lists leftovers to review; fixture tests (`apps/policy/*_tests.blood`,
-  `bench/tests/report_tests.blood`, `packages/runtime/replay/dedup_key.blood`, `tools/test-*.py`)
+  `bench/report_tests.blood`, `packages/runtime/replay/dedup_key.blood`, `tools/test-*.py`)
   and `notes/` are never touched, and measured-version prose in
   `docs/architecture/performance-budget.md` is never rewritten (it is reported for manual review);
 - supports `--dry-run` to print the plan without writing.

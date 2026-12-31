@@ -34,7 +34,7 @@ just check-release-scripts       # release entrypoint, local-install, git-cliff 
 just check-release-versions      # declared version markers (zerodeck-release versions check)
 just docs-links                  # relative links, local anchors and required documentation
 just check-policy                # package graph, lock license policy, version markers and badge
-just test-lifecycle              # native suites: apps/installer, apps/recover, 13/14 packages/lifecycle/* (omits state)
+just test-lifecycle              # native suites: apps/installer, apps/recover, all packages/lifecycle/*
 just test-recovery               # recovery journal and independent binary
 just test-qualification          # packaged qualification harness on exact archives
 ```

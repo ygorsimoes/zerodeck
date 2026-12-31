@@ -129,8 +129,8 @@ blood build daemon.main -o .blood/bin/zerodeckd  # build the daemon binary
 blood pkg fetch                               # populate the package cache when missing
 just check-policy                             # zerodeck-policy graph/license, versions check, symbol-floor tests, badge check
 just check-release-versions                   # declared version markers (zerodeck-release versions check)
-just check-protocol                           # regenerate 44 TS DTO files and diff against committed goldens
-just test-lifecycle                           # native suites: apps/installer, apps/recover, 13/14 packages/lifecycle/* (omits state)
+just check-protocol                           # regenerate TS DTO files and diff against committed goldens
+just test-lifecycle                           # native suites: apps/installer, apps/recover, all packages/lifecycle/*
 just test-recovery                            # independent journal and zerodeck-recover tests
 just test-qualification                       # exact release archives; linux/x86_64 only
 just test-privileged                          # root-only tests (privilege drop, worker reaping, root plugin ownership)
@@ -202,7 +202,7 @@ for branch protection, with the `blood` job running the Blood verification.
 | `frontend` | `just check-frontend` | ✅ |
 | `docker` | runtime image build, `just build-browser-harness`, `just check-runtime <tag>`, exports the `ci-package` artifact | ✅ |
 | `website` | `ZERODECK_NATIVE=1 just check-website` | |
-| `lifecycle` (after `docker`) | `just test-lifecycle` (native suites: `apps/installer`, `apps/recover`, 13/14 `packages/lifecycle/*`), `just test-recovery`, and `just test-qualification` on the `ci-package` artifact (extra preview requirement, not a required `main` check) | |
+| `lifecycle` (after `docker`) | `just test-lifecycle` (native suites: `apps/installer`, `apps/recover`, all `packages/lifecycle/*`), `just test-recovery`, and `just test-qualification` on the `ci-package` artifact (extra preview requirement, not a required `main` check) | |
 | `privileged` | `just test-privileged` | |
 
 ### Other workflows
@@ -224,7 +224,7 @@ must fail with its own exception. Daemon logs are printed when it fails. Archive
 qualification and the release / preview / channel publishing jobs are wired to `apps/release`.
 The CI `docker` job exports the packaged archives as the `ci-package` artifact; the `lifecycle`
 job downloads it, verifies `SHA256SUMS.txt`, and runs `just test-lifecycle` (unit/integration
-suites on `apps/installer`, `apps/recover`, and 13/14 `packages/lifecycle/*`, omitting `state`),
+suites on `apps/installer`, `apps/recover`, and all `packages/lifecycle/*`),
 `just test-recovery`, and `just test-qualification` (the packaged harness consuming `ci-package`). Packaged qualification also runs in `qualify-release.yml` on the
 candidate archives. The online `install.sh` channel/exact/preview selection is active and verifies
 signed metadata and bounded downloads before the host transaction.

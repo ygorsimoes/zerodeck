@@ -52,9 +52,9 @@ their recorded commit, binary digest and host fields.
 | QAM tab patch | **one owned wrapper per renderer**, idempotent by tab id | adapter tests |
 | QAM closed | **no visual polling**; heartbeat and inventory events only; status reads root state without spawning a controller process | app/panel tests, controller status path |
 | QAM open | the plugin tab polls CEF + system status; health/update are only fetched on the system tab | `QamApp` poll effect |
-| Admin call deadlines | check 180 s, plan 120 s, apply 30 s, status 15 s; controller operations never race the 30 s default | `wsrouter` route deadlines, controller timeouts |
-| Operation lease | a live operation blocks new plans for 15 min, then becomes a terminal failure instead of polling forever; `status` and `operation(id)` apply the same reconciliation | `AdminOperationStore::active` |
-| Admin transaction | plan creation and claim/operation reservation share one execution lock; no second controller subprocess is spawned by status polling | `lock_admin_execution` |
+| Admin call deadlines | check 180 s, plan 120 s (page grace +5 s), other admin routes 65 s page budget; controller command subprocesses cap at 10 s | `DEFAULT_ROUTE_TIMEOUTS_MS` (`frontend/src/wsrouter.ts:375-389`), `ADMIN_COMMAND_DEADLINE_NS` (`apps/daemon/admin_runtime.blood:783`) |
+| Operation lease | a live operation blocks new plans for 15 min, then becomes a terminal failure instead of polling forever; `status` and `operation(id)` apply the same reconciliation | `admin.is_active` (`packages/lifecycle/admin/decision.blood:51`), `admin.window` (`packages/lifecycle/admin/window.blood:100`), `admin_reconciled_operation` (`apps/daemon/admin_runtime.blood:573`) |
+| Admin transaction | plan creation and claim/operation reservation coordinate via persisted state; status polling reads state without spawning a controller subprocess | `admin_status_json` (`apps/daemon/admin_runtime.blood:683`), `admin_start_apply_job` (`apps/daemon/admin_runtime.blood:1130`); note: `maintenance.lock` is acquired in `host_acquire_lock` (`apps/installer/host_install.blood:124`) |
 | QAM reinjections | **no duplicate roots, tabs, listeners or patches** | regression/adapter tests |
 
 Steam startup, plugin import time and the device's thermal state are external to these budgets.

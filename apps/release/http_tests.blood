@@ -253,7 +253,7 @@ priv fn r13h_query_name(target: str) -> str {
     if parts.len() < 2u64 { return "".clone() }
     let query: str = parts[1].clone()
     for pair in query.split("&") {
-        if pair.starts_with(marker.clone()) {
+        if pair.starts_with(marker) {
             return pair[marker.len..pair.len].clone()
         }
     }
@@ -312,7 +312,7 @@ priv fn r13h_serve_publish(listener: std.os.Fd, count: u64, port: u16) needs { s
             let mut_resp_type: str = "application/json".clone()
             let mut_resp_body: Vec<u8> = Vec.new<u8>()
             if req.method == "GET" && path == "/repos/o/r/releases/1" {
-                let text: str = r13h_release_json(id, draft, prerelease, immutable, body_text.clone(), upload_url.clone(), assets.view_of())
+                let text: str = r13h_release_json(id, draft, prerelease, immutable, body_text.clone(), upload_url, assets.view_of())
                 let b: [u8] = text
                 mut_resp_body = Vec.new<u8>()
                 let bb = std.bytes.Bytes.with_capacity(b.len)
@@ -341,7 +341,7 @@ priv fn r13h_serve_publish(listener: std.os.Fd, count: u64, port: u16) needs { s
                         .Some(v) => prerelease = v,
                         .None => {}
                     }
-                    let text: str = r13h_release_json(id, draft, prerelease, immutable, body_text.clone(), upload_url.clone(), assets.view_of())
+                    let text: str = r13h_release_json(id, draft, prerelease, immutable, body_text.clone(), upload_url, assets.view_of())
                     let bb = std.bytes.Bytes.with_capacity(text.len)
                     bb.push_str(text)
                     mut_resp_body = bb.into_vec()
@@ -410,7 +410,7 @@ priv fn r13h_seed_complete_dist(dist: str, tag: str, release_id: u64) needs { st
     for name in names.clone() {
         if name == CANDIDATE { continue }
         if name == SUMS { continue }
-        r13_write_text(path_join(dist.clone(), name.clone()), "fixture-${name}")
+        r13_write_text(path_join(dist, name.clone()), "fixture-${name}")
     }
     let install_digest: str = sha256_hex(std.bytes.of_str("fixture-${INSTALL}").view_of())
     r13_write_text(path_join(dist.clone(), INSTALL.clone()), "fixture-${INSTALL}")
@@ -420,7 +420,7 @@ priv fn r13h_seed_complete_dist(dist: str, tag: str, release_id: u64) needs { st
     let checksum_names: Vec<str> = checksum_assets(tag.clone(), "x86_64".clone())
     let digests: Vec<str> = []
     for name in checksum_names.clone() {
-        let p: str = path_join(dist.clone(), name.clone())
+        let p: str = path_join(dist, name.clone())
         let d: str = match sha256_file(p) {
             .Ok(v) => v,
             .Err(err) => {

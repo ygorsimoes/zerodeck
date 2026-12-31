@@ -173,13 +173,13 @@ test "async remote install job streams and stages remote_binary asynchronously" 
         let deadline = std.sys.Clock.now() + 5_000_000_000u64
         let http_port = 0u16
         while http_port == 0u16 && std.sys.Clock.now() < deadline {
-            let port_ready = match (try std.sys.Fs.exists(port_file.clone())) {
+            let port_ready = match (try std.sys.Fs.exists(port_file)) {
                 .Ok(true) => true,
                 _ => false,
             }
             if port_ready {
                 let text_opt: Option<str> = try {
-                    .Some(std.sys.Fs.read_text(port_file.clone())?.trim().clone())
+                    .Some(std.sys.Fs.read_text(port_file)?.trim().clone())
                 } catch {
                     _ => .None,
                 }

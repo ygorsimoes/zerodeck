@@ -660,7 +660,7 @@ priv fn w4_frame_has(frames: std.json.Value, wanted: str) -> bool {
                     .Str(s) => s.clone(),
                     _ => "".clone(),
                 }
-                if text.contains(wanted.clone()) {
+                if text.contains(wanted) {
                     return true
                 }
             }
@@ -722,7 +722,7 @@ test "W4 P1-02 concurrent WS reply is lost while legacy HTTP RPC completes" {
         let failures = ""
         let names: [str; 3] = ["ws_first".clone(), "both".clone(), "http_first".clone()]
         for name in names {
-            let one = w4_json_get(scenarios.clone(), name.clone())
+            let one = w4_json_get(scenarios, name.clone())
             let err = w4r_json_str(one.clone(), "error")
             if err.len() > 0u64 {
                 failures = "${failures} ${name}=start_error:${err};"
@@ -733,7 +733,7 @@ test "W4 P1-02 concurrent WS reply is lost while legacy HTTP RPC completes" {
             let expected_id = if name == "ws_first" { 100u64 } else if name == "both" { 101u64 } else { 102u64 }
             let found = false
             for i in 0u64..frames_len {
-                let frame = w4_json_arr_item(one.clone(), "frames", i)
+                let frame = w4_json_arr_item(one, "frames", i)
                 let frame_text = match frame {
                     .Str(s) => s.clone(),
                     _ => "".clone(),
@@ -813,7 +813,7 @@ test "W4 P1-03 worker in_flight_calls stays at 16 after coordinator timeout and 
             let act = coord.handle_call_with(
                 t0,
                 7u64,
-                scope.clone(),
+                scope,
                 replay.WS_CODE_CALL,
                 ParsedCall {
                     id: i,
@@ -939,7 +939,7 @@ test "W4 P1-08 plugin upgrade drops the DISCARD frame of a pending call" {
         let discard_seen = w4_frame_has(frames.clone(), "\"id\":10")
         let summary = ""
         for i in 0u64..frames_len {
-            let f = w4_json_arr_item(parsed.clone(), "frames", i)
+            let f = w4_json_arr_item(parsed, "frames", i)
             let ftext = match f {
                 .Str(s) => s.clone(),
                 _ => "".clone(),
@@ -977,7 +977,7 @@ test "W4 P1-08 disable, uninstall and reload leave pending calls hanging without
         let summary = ""
         let failures = ""
         for name in names {
-            let one = w4_json_get(scenarios.clone(), name.clone())
+            let one = w4_json_get(scenarios, name.clone())
             let err = w4r_json_str(one.clone(), "error")
             if err.len() > 0u64 {
                 failures = "${failures} ${name}=start_error:${err};"
@@ -987,7 +987,7 @@ test "W4 P1-08 disable, uninstall and reload leave pending calls hanging without
             let frames_len = w4_json_arr_len(one.clone(), "frames")
             let discard = false
             for i in 0u64..frames_len {
-                let frame = w4_json_arr_item(one.clone(), "frames", i)
+                let frame = w4_json_arr_item(one, "frames", i)
                 let ft = match frame {
                     .Str(s) => s.clone(),
                     _ => "".clone(),
@@ -1027,7 +1027,7 @@ test "W4 §5.4 CallCoordinator promotes 240 waiting calls FIFO with indexed O(1)
             let act = coord.handle_call_with(
                 t0,
                 1u64,
-                scope.clone(),
+                scope,
                 replay.WS_CODE_CALL,
                 ParsedCall {
                     id: i,

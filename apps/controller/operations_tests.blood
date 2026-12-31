@@ -104,7 +104,7 @@ fn ot_serve_reset(listener: std.os.Fd, token: str, reset_body: str, token_body_o
                 let req = ot_http_read(conn)
                 let first = std.text.split(req.clone(), "\n")[0u64].trim().clone()
                 if std.text.contains(first.clone(), " /auth/token ") {
-                    let body = match token_body_override.clone() { .Some(v) => v, .None => token.clone() }
+                    let body = match token_body_override { .Some(v) => v, .None => token }
                     ot_http_respond(conn, "200 OK".clone(), body)
                 } else if std.text.contains(first.clone(), "POST /cef/reset ") {
                     let header = "X-Decky-Auth: ${token}"
@@ -139,7 +139,7 @@ fn ot_serve_readyz(
                 let req = ot_http_read(conn)
                 let first = std.text.split(req.clone(), "\n")[0u64].trim().clone()
                 if std.text.contains(first.clone(), " /auth/token ") {
-                    ot_http_respond(conn, "200 OK".clone(), token.clone())
+                    ot_http_respond(conn, "200 OK".clone(), token)
                 } else if std.text.contains(first.clone(), " /readyz ") {
                     if std.text.contains(req.clone(), "X-Decky-Auth: ${token}") {
                         let body = "{\"version\":\"${version}\",\"build_id\":\"${build_id}\",\"python_host_ready\":true,\"safe_mode\":false,\"invocation_id\":\"${invocation}\"}"
@@ -599,13 +599,13 @@ test "logs redacts credentials and CDP endpoints while forwarding unit arguments
         let text = op_logs(false, 10u16, false)
         assert text.exit_code == 0u8
         for secret in ["deadbeef", "abc123", "supersecret", "127.0.0.1:8080"] {
-            assert !std.text.contains(text.stdout.clone(), secret)
+            assert !std.text.contains(text.stdout, secret)
         }
         assert std.text.contains(text.stdout.clone(), "/cef/status")
         assert std.text.contains(text.stdout.clone(), "<cdp-endpoint>")
         let args = std.sys.Fs.read_text(log.clone())?
         for unit in ["zerodeck.service", "zerodeck-apply.service", "zerodeck-admin.service", "zerodeck-recovery.service"] {
-            assert std.text.contains(args.clone(), "--unit ${unit}")
+            assert std.text.contains(args, "--unit ${unit}")
         }
         assert std.text.contains(args.clone(), "--lines 10")
 
@@ -1120,7 +1120,7 @@ test "backup and restore roundtrip over 10000 entries" {
         let created = 0u64
         while created < total_files {
             let bucket = created / 100u64
-            let bdir = host.path_join(data_dir.clone(), "b${bucket}")
+            let bdir = host.path_join(data_dir, "b${bucket}")
             if created % 100u64 == 0u64 {
                 std.sys.Fs.create_dir(bdir.clone())?
             }
@@ -1258,8 +1258,8 @@ fn ot_uninstall_fixture(base: str, apply_active: bool, service_active: bool) -> 
     ot_write(host.path_join(root.clone(), "current"), "${a.as_str()}\n", 0o600u32)
     let units = host.managed_units()
     for unit in units {
-        ot_write(host.path_join(systemd.clone(), unit.clone()), "[Unit]\n", 0o644u32)
-        ot_mkdir(host.path_join(systemd.clone(), "${unit}.d"))
+        ot_write(host.path_join(systemd, unit.clone()), "[Unit]\n", 0o644u32)
+        ot_mkdir(host.path_join(systemd, "${unit}.d"))
     }
     ot_write(host.path_join(config.clone(), "trusted-root.json"), "{}", 0o644u32)
     ot_write(polkit.clone(), "<policyconfig/>\n", 0o644u32)
@@ -1297,8 +1297,8 @@ test "uninstall removes managed artifacts, retains root, preserves data and is i
         assert !std.sys.Fs.exists(f.keep.clone())?
         assert !std.sys.Fs.exists(f.polkit.clone())?
         for unit in host.managed_units() {
-            assert !std.sys.Fs.exists(host.path_join(f.systemd.clone(), unit.clone()))?
-            assert !std.sys.Fs.exists(host.path_join(f.systemd.clone(), "${unit}.d"))?
+            assert !std.sys.Fs.exists(host.path_join(f.systemd, unit.clone()))?
+            assert !std.sys.Fs.exists(host.path_join(f.systemd, "${unit}.d"))?
         }
         assert std.sys.Fs.read_text(host.path_join(f.homebrew.clone(), "plugin.py"))? == "print('keep')\n"
         let sidecar = host.uninstall_sidecar_path(f.root.clone())

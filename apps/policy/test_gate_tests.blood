@@ -9,7 +9,7 @@ priv const TG_UNKNOWN_SAMPLE: str = "query-v2 test scope=reaching\ndemo.mystery 
 
 priv fn tg_has_line(lines: [str], needle: str) -> bool {
     for line in lines {
-        if std.text.contains(line.clone(), needle.clone()) {
+        if std.text.contains(line.clone(), needle) {
             return true
         }
     }

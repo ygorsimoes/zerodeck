@@ -91,7 +91,7 @@ priv fn d1_extract_archive(archive_path: str, dest: str) needs { std.sys.Fs, std
         }
     }
     for m in members {
-        let out: str = path_join(dest.clone(), m.name.clone())
+        let out: str = path_join(dest, m.name.clone())
         if m.is_dir {
             try {
                 std.sys.Fs.make_dir_all(out)?
@@ -312,7 +312,7 @@ test "D1 assets table structure and mutation detection" {
             if name == CANDIDATE || name == SUMS {
                 continue
             }
-            d1_write_text(path_join(dist.clone(), name.clone()), "fixture-${name}")
+            d1_write_text(path_join(dist, name.clone()), "fixture-${name}")
         }
         let install_digest: str = sha256_hex(std.bytes.of_str("fixture-install.sh".clone()).view_of())
         d1_write_text(path_join(dist.clone(), INSTALL.clone()), "fixture-install.sh")
@@ -1073,12 +1073,12 @@ priv fn d1_serve_cut(
                 let body: [u8] = "{\"ref\":\"refs/tags/v0.1.8\"}"
                 r13h_respond(conn, 200u16, "application/json".clone(), body)
             } else if req.method == "POST" && path == "/repos/o/r/releases" {
-                d1_write_text(create_capture.clone(), body_info)
+                d1_write_text(create_capture, body_info)
                 let release: str = d1_release_json(42u64, "v0.1.8".clone(), true, false, false, "".clone(), "[]".clone())
                 let body: [u8] = release
                 r13h_respond(conn, 201u16, "application/json".clone(), body)
             } else if req.method == "POST" && path.contains("/actions/workflows/release-pipeline.yml/dispatches".clone()) {
-                d1_write_text(dispatch_capture.clone(), body_info)
+                d1_write_text(dispatch_capture, body_info)
                 let body: [u8] = "{\"workflow_run_id\":99,\"html_url\":\"https://example.invalid/run/99\"}"
                 r13h_respond(conn, 200u16, "application/json".clone(), body)
             } else {
@@ -1295,16 +1295,16 @@ priv fn d1_serve_verify_release(
             let req = r13h_read_request(conn)
             let path: str = d1_path_only(req.target.clone())
             if path.contains("/contents/stable.json.sig".clone()) {
-                let body: [u8] = d1_read(sig_path.clone())
+                let body: [u8] = d1_read(sig_path)
                 r13h_respond(conn, 200u16, "application/octet-stream".clone(), body)
             } else if path.contains("/contents/stable-install.json.sig".clone()) {
-                let body: [u8] = d1_read(install_sig_path.clone())
+                let body: [u8] = d1_read(install_sig_path)
                 r13h_respond(conn, 200u16, "application/octet-stream".clone(), body)
             } else if path.contains("/contents/stable-install.json".clone()) {
-                let body: [u8] = d1_read(install_path.clone())
+                let body: [u8] = d1_read(install_path)
                 r13h_respond(conn, 200u16, "application/json".clone(), body)
             } else if path.contains("/contents/".clone()) {
-                let body: [u8] = d1_read(doc_path.clone())
+                let body: [u8] = d1_read(doc_path)
                 r13h_respond(conn, 200u16, "application/json".clone(), body)
             } else {
                 let body: [u8] = release_json

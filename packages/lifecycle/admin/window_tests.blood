@@ -86,7 +86,7 @@ test "operation lease expires at exact 899/900/901 second boundaries" {
     assert live_op.phase == .Applying
 
     for seconds in 900u64..=901u64 {
-        let expired = window(.Some(op.clone()), markers.clone(), T0 + seconds * NS_S)
+        let expired = window(.Some(op.clone()), markers, T0 + seconds * NS_S)
         assert !expired.live
         assert expired.action == .PersistFailed
         let .Some(failed_op) = expired.operation else {

@@ -75,7 +75,7 @@ fn on_serve(listener: std.os.Fd, routes: Vec<OnlineRoute>, count: u64) needs { s
                 let first = std.text.split(req.clone(), "\r\n")[0u64].trim().clone()
                 let parts = first.split(" ")
                 let target: str = if parts.len() > 1u64 { parts[1u64].clone() } else { "".clone() }
-                match on_find_route(routes.clone(), target.trim().clone()) {
+                match on_find_route(routes, target.trim().clone()) {
                     .Some(route) => on_respond(conn, route),
                     .None => it_http_respond(conn, "404 Not Found".clone(), "not found".clone()),
                 }
@@ -692,7 +692,7 @@ fn on_run_cmd(program: str, args: [str]) -> i32 needs { std.sys.Process } {
 fn on_wait_port(path: str, attempts: u64) -> Option<u16> needs { std.sys.Fs, std.sys.Clock } {
     let i = 0u64
     while i < attempts {
-        let text_opt: Option<str> = try std.sys.Fs.read_text(path.clone())
+        let text_opt: Option<str> = try std.sys.Fs.read_text(path)
         if text_opt is .Some(raw) {
             let p_opt: Option<u64> = try std.num.parse_u64(raw.trim())
             if p_opt is .Some(p) {

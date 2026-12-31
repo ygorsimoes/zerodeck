@@ -340,7 +340,7 @@ test "all 25 WS routes dispatch cleanly without panic" {
         let act = coord.handle_call(
             1000u64,
             1u64,
-            scope.clone(),
+            scope,
             replay.WS_CODE_CALL,
             ParsedCall { id, route: r.name.clone(), args_json: "[]" },
             "[]",

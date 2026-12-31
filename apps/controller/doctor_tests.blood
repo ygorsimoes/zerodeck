@@ -133,7 +133,7 @@ fn dt_seed(base: str, write_integrity: bool) -> DtFixture needs { std.sys.Fs } {
         .Err(_) => assert false,
     }
     for unit in EXPECTED_UNITS {
-        dt_write_file(host.path_join(systemd_dir.clone(), unit), "[Unit]\n", 0o644u32)
+        dt_write_file(host.path_join(systemd_dir, unit), "[Unit]\n", 0o644u32)
     }
     dt_write_file(host.path_join(steam_root, ".cef-enable-remote-debugging"), "", 0o644u32)
     let systemctl = dt_fake_systemctl(base)

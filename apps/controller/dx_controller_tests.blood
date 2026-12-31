@@ -488,13 +488,13 @@ test "logs --follow --json flushes a parseable line before an interrupted child 
                         saw_first = true
                     }
                     if pid == 0u64 {
-                        let exists = match (try std.sys.Fs.exists(pidfile.clone())) {
+                        let exists = match (try std.sys.Fs.exists(pidfile)) {
                             .Ok(v) => v,
                             .Err(_) => false,
                         }
                         if exists {
                             let text: str = try {
-                                std.sys.Fs.read_text(pidfile.clone())?
+                                std.sys.Fs.read_text(pidfile)?
                             } catch {
                                 _ => "".clone(),
                             }

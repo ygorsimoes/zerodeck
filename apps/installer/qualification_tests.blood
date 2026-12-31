@@ -195,7 +195,7 @@ fn qt_repack_walk(mut out: std.bytes.Bytes, base: str, rel: str) needs { std.sys
     }
     for entry in entries {
         let child_rel: str = if rel.len == 0u64 { entry.name.clone() } else { "${rel}/${entry.name}" }
-        let full: str = host.path_join(base.clone(), child_rel.clone())
+        let full: str = host.path_join(base, child_rel.clone())
         let st = try {
             std.sys.Fs.lstat(full.clone())?
         } catch {
@@ -203,7 +203,7 @@ fn qt_repack_walk(mut out: std.bytes.Bytes, base: str, rel: str) needs { std.sys
         }
         if st.kind is .Dir {
             qt_append_tar_entry(mut out, "${child_rel}/".clone(), true, 0o755u32, Vec.new<u8>())
-            qt_repack_walk(mut out, base.clone(), child_rel)
+            qt_repack_walk(mut out, base, child_rel)
         } else if st.kind is .File {
             let data: Vec<u8> = try {
                 std.sys.Fs.read(full.clone())?

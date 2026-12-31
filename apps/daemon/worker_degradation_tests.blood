@@ -172,7 +172,7 @@ test "F12 hung worker becomes degraded after threshold while healthy worker keep
         let hung_ids = Vec.new<str>()
         let i = 1u64
         while i <= 16u64 {
-            let ipc_id = match wd_issue_call(mut workers, mut coord, t0, 7u64, scope.clone(), i, "HangPlug".clone(), "hang".clone()) {
+            let ipc_id = match wd_issue_call(mut workers, mut coord, t0, 7u64, scope, i, "HangPlug".clone(), "hang".clone()) {
                 .Ok(id) => id,
                 .Err(msg) => {
                     std.test.fail_msg("hung call ${i} failed to dispatch: ${msg}")

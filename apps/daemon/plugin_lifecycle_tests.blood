@@ -584,7 +584,7 @@ test "W3-2.9 repeated worker crashes trip backoff or crash-loop circuit breaker"
             // Force reconciliation every iteration to model a crash immediately followed by a
             // lifecycle turn; the breaker/backoff must still stop runaway spawn attempts.
             coord.plugin_mutation_dirty = true
-            reconcile_plugin_workers(mut coord, mut workers, cfg.clone())
+            reconcile_plugin_workers(mut coord, mut workers, cfg)
             i = i + 1u64
         }
 

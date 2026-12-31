@@ -98,7 +98,7 @@ priv fn w4_read_text_or(path: str, fallback: str) -> str needs { std.sys.Fs } {
 priv fn w4_wait_file(path: str, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
     while std.sys.Clock.now() < deadline {
-        match (try std.sys.Fs.exists(path.clone())) {
+        match (try std.sys.Fs.exists(path)) {
             .Ok(true) => return true,
             _ => {}
         }

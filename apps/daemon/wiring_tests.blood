@@ -275,8 +275,8 @@ priv fn w_pump(
             .Err(_) => {}
         }
         poll_workers(mut workers, mut coord, mut ws_loop, now_ns)
-        reconcile_plugin_workers(mut coord, mut workers, cfg.clone())
-        persist_settings_if_dirty(mut coord, cfg.settings_dir.clone(), mut settings_persist_retry, now_ns)
+        reconcile_plugin_workers(mut coord, mut workers, cfg)
+        persist_settings_if_dirty(mut coord, cfg.settings_dir, mut settings_persist_retry, now_ns)
         t = t + 1u64
     }
 }
@@ -313,7 +313,7 @@ priv fn w_upgrade(
     let _ = w_send_nb(mut client, data.view_of())
     let deadline = std.sys.Clock.now() + W_WAIT_NS
     while std.sys.Clock.now() < deadline {
-        w_pump(mut server, mut ws_loop, queue, mut workers, mut coord, cfg.clone(), 1u64)
+        w_pump(mut server, mut ws_loop, queue, mut workers, mut coord, cfg, 1u64)
         let _ = w_recv(mut client, 65536u64)
         if w_find_header_end(client.rx.view_of()) is .Some(_) {
             break
@@ -361,7 +361,7 @@ priv fn w_roundtrip(
     let received = Vec.new<str>()
     let deadline = std.sys.Clock.now() + W_WAIT_NS
     while received.len() == 0u64 && std.sys.Clock.now() < deadline {
-        w_pump(mut server, mut ws_loop, queue, mut workers, mut coord, cfg.clone(), 1u64)
+        w_pump(mut server, mut ws_loop, queue, mut workers, mut coord, cfg, 1u64)
         let _ = w_recv(mut client, 65536u64)
         let frame = w_next_frame(mut client)
         if frame is .Some(t) {
@@ -777,7 +777,7 @@ priv fn w_parse_port(raw: str) -> Option<u16> {
 priv fn w_wait_port_file(path: str, attempts: u64) -> Option<u16> needs { std.sys.Fs, std.sys.Clock } {
     let i = 0u64
     while i < attempts {
-        let text_opt: Option<str> = try std.sys.Fs.read_text(path.clone())
+        let text_opt: Option<str> = try std.sys.Fs.read_text(path)
         if text_opt is .Some(text) {
             if w_parse_port(text.clone()) is .Some(p) {
                 return .Some(p)
@@ -834,7 +834,7 @@ test "live daemon WS cef confirm/heartbeat driven by cef_cdp against loopback fa
             let context = ""
             let attempt = ""
             while attempts < 400u64 && attempt.len() == 0u64 {
-                w_pump(mut server, mut ws_loop, queue, mut workers, mut coord, cfg.clone(), 1u64)
+                w_pump(mut server, mut ws_loop, queue, mut workers, mut coord, cfg, 1u64)
                 let now_ns = std.sys.Clock.now()
                 match coord.cef_machine.clone() {
                     .Some(machine) => {

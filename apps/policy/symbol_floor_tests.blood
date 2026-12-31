@@ -148,7 +148,7 @@ priv fn sf_check(label: str, names: [str], include: bool, has_relr: bool, floors
 
 priv fn sf_has_error(out: SymbolFloorOutcome, needle: str) -> bool {
     for e in out.errors {
-        if std.text.contains(e.clone(), needle.clone()) {
+        if std.text.contains(e.clone(), needle) {
             return true
         }
     }

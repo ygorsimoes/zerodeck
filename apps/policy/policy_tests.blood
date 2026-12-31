@@ -15,7 +15,7 @@ priv fn valid_meta() -> str {
 
 priv fn errors_contain(errors: [str], needle: str) -> bool {
     for e in errors {
-        if std.text.contains(e, needle.clone()) {
+        if std.text.contains(e, needle) {
             return true
         }
     }

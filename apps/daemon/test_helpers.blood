@@ -346,7 +346,7 @@ fn serve_static_http(port_file: str, directory: str, stop: std.sync.WaitFlag)
     while !std.sync.WaitFlag.is_set(stop) {
         match (try std.sys.Net.accept(listener)) {
             .Ok(conn) => {
-                fixture_handle_static(conn, directory.clone())
+                fixture_handle_static(conn, directory)
                 std.sys.Net.close_quiet(move conn)
             },
             .Err(err) => {

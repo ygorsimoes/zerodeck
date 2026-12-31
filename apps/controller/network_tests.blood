@@ -97,7 +97,7 @@ fn nt_serve(listener: std.os.Fd, responses: Vec<NtResponse>, count: u64) needs {
         if (try std.sys.Net.accept(listener)) is .Ok(conn) {
             let line = nt_read_line(conn)
             let path = nt_request_path(line)
-            match nt_find_response(responses.clone(), path) {
+            match nt_find_response(responses, path) {
                 .Some(resp) => {
                     if resp.delay_ms > 0u64 {
                         std.sys.Clock.sleep(std.time.Duration { ns: (resp.delay_ms * 1_000_000u64).to_i64() })

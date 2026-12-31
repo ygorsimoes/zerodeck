@@ -220,7 +220,7 @@ priv fn wv_log_dir_contains(root: str, marker: str) -> bool needs { std.sys.Fs }
                                         _ => .None
                                     }
                                     if child_text is .Some(text) {
-                                        if text.contains(marker.clone()) { return true }
+                                        if text.contains(marker) { return true }
                                     }
                                 }
                             }
@@ -234,7 +234,7 @@ priv fn wv_log_dir_contains(root: str, marker: str) -> bool needs { std.sys.Fs }
                         _ => .None
                     }
                     if text_opt is .Some(text) {
-                        if text.contains(marker.clone()) { return true }
+                        if text.contains(marker) { return true }
                     }
                 }
             }
@@ -803,7 +803,7 @@ test "W3-2.8 enqueue_call bounds queued caller IPC bytes to 8MiB per plugin" {
         let rejected = false
         let calls = 0u64
         while calls < 12u64 {
-            if !w.enqueue_call("call-${calls}", "echo", one_mb_args.clone()) {
+            if !w.enqueue_call("call-${calls}", "echo", one_mb_args) {
                 rejected = true
                 break
             }

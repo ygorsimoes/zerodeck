@@ -691,7 +691,7 @@ fn it_serve_readyz(
                 let req = it_http_read(conn)
                 let first = std.text.split(req.clone(), "\n")[0u64].trim().clone()
                 if std.text.contains(first.clone(), " /auth/token ") {
-                    it_http_respond(conn, "200 OK".clone(), token.clone())
+                    it_http_respond(conn, "200 OK".clone(), token)
                 } else if std.text.contains(first.clone(), " /readyz ") {
                     if std.text.contains(req.clone(), "x-decky-auth: ${token}") || std.text.contains(req.clone(), "X-Decky-Auth: ${token}") {
                         let body = "{\"version\":\"${version}\",\"build_id\":\"${build_id}\",\"python_host_ready\":true,\"safe_mode\":false,\"invocation_id\":\"${invocation}\"}"

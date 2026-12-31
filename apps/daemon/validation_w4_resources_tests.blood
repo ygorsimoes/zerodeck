@@ -85,7 +85,7 @@ test "P1-10 admin command timeout must terminate the detached child process" {
         let pid: i32 = -1i32
         let wait_deadline = std.sys.Clock.now() + 5_000_000_000u64
         while std.sys.Clock.now() < wait_deadline {
-            let text_opt: Option<str> = try std.sys.Fs.read_text(pid_file.clone())
+            let text_opt: Option<str> = try std.sys.Fs.read_text(pid_file)
             if text_opt is .Some(t) {
                 let parsed = w4_parse_pid(t)
                 if parsed > 0i32 {

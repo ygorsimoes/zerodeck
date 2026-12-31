@@ -100,14 +100,14 @@ test "W3-1.2 run_host must not extract swapped managed archive after sha256_file
             let iter_dir = td.join("run-${attempt}")?
             let root = host.path_join(iter_dir.clone(), "root")
             let cli = match parse_host_args(
-                manual.clone(), manual_sha.clone(), target_path.clone(), good_sha.clone(),
+                manual, manual_sha, target_path, good_sha,
                 root.clone(),
                 host.path_join(iter_dir.clone(), "controller"),
                 host.path_join(iter_dir.clone(), "systemd"),
                 host.path_join(iter_dir.clone(), "config"),
                 host.path_join(iter_dir.clone(), "keep"),
                 host.path_join(iter_dir.clone(), "data"),
-                fake.clone(), false, .None, .None,
+                fake, false, .None, .None,
             ) {
                 .Ok(c) => c,
                 .Err(_) => {
@@ -116,7 +116,7 @@ test "W3-1.2 run_host must not extract swapped managed archive after sha256_file
                 }
             }
             if run_host(cli) is .Ok(_) {
-                let installed_bin = host.path_join(host.path_join(host.path_join(root.clone(), "generations"), good_sha.clone()), "bin/zerodeckd")
+                let installed_bin = host.path_join(host.path_join(host.path_join(root.clone(), "generations"), good_sha), "bin/zerodeckd")
                 let text_opt: Option<str> = try {
                     .Some(std.sys.Fs.read_text(installed_bin)?)
                 } catch {

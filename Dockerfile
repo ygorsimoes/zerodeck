@@ -314,14 +314,14 @@ RUN --mount=type=cache,target=/root/.cache/blood \
     blood pkg fetch
 RUN --mount=type=cache,target=/root/.cache/blood \
     mkdir -p /app/out \
-    && blood build --release daemon.main -o /app/out/zerodeckd \
-    && blood build --release zerodeck_cli.main -o /app/out/zerodeck \
-    && blood build --release controller.main -o /app/out/zerodeckctl \
-    && blood build --release installer.main -o /app/out/zerodeck-install \
-    && blood build --release recover.main -o /app/out/zerodeck-recover \
-    && blood build --release release.main -o /app/out/zerodeck-release \
-    && blood build --release signer.main -o /app/out/zerodeck-signer \
-    && blood build --release policy.main -o /app/out/zerodeck-policy \
+    && blood build --release --opt z daemon.main -o /app/out/zerodeckd \
+    && blood build --release --opt z zerodeck_cli.main -o /app/out/zerodeck \
+    && blood build --release --opt z controller.main -o /app/out/zerodeckctl \
+    && blood build --release --opt z installer.main -o /app/out/zerodeck-install \
+    && blood build --release --opt z recover.main -o /app/out/zerodeck-recover \
+    && blood build --release --opt z release.main -o /app/out/zerodeck-release \
+    && blood build --release --opt z signer.main -o /app/out/zerodeck-signer \
+    && blood build --release --opt z policy.main -o /app/out/zerodeck-policy \
     && /app/out/zerodeck-policy symbol-floor \
         /app/out/zerodeckd \
         /app/out/zerodeck \

@@ -38,6 +38,13 @@ Important notes:
 
 - Both Blood Docker images (`zerodeck-dev:local` and `zerodeck-blood-dev:0.0.28`) are `linux/amd64`
   only and link against a pinned Debian bookworm glibc 2.36 sysroot.
+- Blood `0.0.28` stores its workspace cache under `v1/ws/<key>/f47/` (the `CACHE_FORMAT` 43 -> 47
+  bump landed in `0.0.27`). Moving from a `0.0.26` cache ignores the old `f43/` entries, so the first
+  `blood check`, `blood test`, or release build after the upgrade is a cold rebuild: on the
+  2-vCPU benchmark host a cold `daemon.main` release build took 44.7 s and the warm rebuild 1.2 s
+  (0.0.26 cold baseline: 45.8 s; see [performance budgets](../architecture/performance-budget.md)).
+  Subsequent builds reuse `f47/`; delete stale `f43/` directories to reclaim disk once the new
+  toolchain is validated.
 - Blood `0.0.28` rejects a cache inside the checkout and refuses a cache owned by another UID.
   `./scripts/dev` honors `ZERODECK_BLOOD_CACHE`, then `${XDG_CACHE_HOME:-$HOME/.cache}/blood`,
   and takes a `flock` lock beside the cache (`${base}/zerodeck-dev.lock`) so concurrent dev builds
@@ -216,6 +223,9 @@ Run `just` with no arguments to list every recipe. The most common contributor c
 | `just fuzz [target] [sec]` | Run a Blood VM `--fuzz` campaign on one target (default `packages/runtime/ws_session` `60`) via `zerodeck-policy fuzz-gate` (fails on `executed=0`, `failed>0`, or `refused>0`) |
 | `just fuzz-all [sec]` | Independently run `packages/platform/archives` (`--seeds 1:8` and `--fuzz <sec>s`) and `packages/runtime/ws_session` (`--fuzz <sec>s`), failing if any lane executes 0 tests, refuses, or fails |
 | `just perf` / `perf-workload` | Compatibility aliases that run the native `zerodeck-bench` smoke profile (`all` / `rpc`); `just bench-baseline` captures commit, binary digest and host metadata under `bench/results/` |
+| `just bench-profile [entry] [args...]` | Non-gating `blood profile --release --alloc` over a Blood entry (default `bench.main -- --version`); extra args forward to `blood profile` (use `--sample` where `perf` is installed) |
+| `just bench-save [name]` | Non-gating `blood bench --save <name>` baseline over the pure `bench_*` microbenchmarks (default name `baseline`) |
+| `just bench-compare [baseline]` | Non-gating `blood bench --compare <baseline>` comparison against a saved microbenchmark baseline |
 | `just docs-links` | Check Markdown relative links, local fragments, and required pages |
 | `just clean` | Stop dev daemon, remove `.dev-home/`, compose services/volumes, `.blood/`, and `.dev-homebrew/` |
 
@@ -238,6 +248,13 @@ independently, using `zerodeck-policy fuzz-gate` to fail closed if any lane exit
 For benchmarks, the `blood` CI job runs `just bench-smoke`, appends the latest `report.md` (when
 present) to the GitHub step summary, and uploads `bench/results/**` as the `bench-smoke-results`
 artifact (`if: always()`, 14-day retention) with no performance thresholds; see `bench/README.md`.
+The pure-function microbenchmark lane is separate and also non-gating: `just bench-save baseline`
+records a `blood bench` baseline for the `bench_*` functions in `bench/benchmarks.blood`, and
+`just bench-compare baseline` re-runs them against it (pass extra `blood bench` flags such as
+`--samples` or `-k` after the baseline name). `just bench-profile` wraps `blood profile` with
+`--release --alloc` on a Blood entry (default `bench.main -- --version`); pass another entry plus
+`-- <program args>` to profile it, or add `--sample`/`--lines` in an environment that provides
+`perf` (the pinned image has no `perf` or `libprof.so`, so the default uses static/alloc analysis).
 
 ## Policy and version tools (Blood binaries)
 

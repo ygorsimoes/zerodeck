@@ -126,6 +126,12 @@ Typical local container run: `just bench-smoke` or `just bench quick zerodeck al
 and `just perf-workload` are compatibility aliases for `just bench smoke zerodeck all` and
 `just bench smoke zerodeck rpc`.
 
+Pure-function microbenchmarks live in `bench/benchmarks.blood` (`bench_*` entries for the `/ws`
+client parser) and use Blood's own `blood bench` lane: `just bench-save [name]` records a baseline
+and `just bench-compare [baseline]` compares against it; `just bench-profile` wraps
+`blood profile --release --alloc` over a Blood entry. These lanes are non-gating and separate
+from the v1 end-to-end suite and its comparability rules.
+
 ## Environment knobs
 
 | Variable | Purpose |

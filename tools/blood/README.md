@@ -142,6 +142,11 @@ the container UID owns the mounted cache. If the host user has a different UID/G
 cannot rebuild, pass `--user "$(id -u):$(id -g)"` and keep `HOME=/home/dev` and
 `BLOOD_CACHE_DIR=/home/dev/.cache/blood` with a cache directory owned by that host UID.
 
+Non-gating performance recipes live beside the benchmark suite: `just bench-save` /
+`just bench-compare` wrap `blood bench --save` / `--compare` over the pure `bench_*` functions in
+`bench/benchmarks.blood`, and `just bench-profile` wraps `blood profile --release --alloc` over a
+Blood entry; see [`docs/guides/development.md`](../../docs/guides/development.md#focused-checks-and-just-recipes).
+
 ### Privileged tests / root-owned checkouts
 
 The image runs as `dev` by default. Pass `--user 0:0` for privileged tests (or when running inside a
@@ -193,6 +198,19 @@ separate `ZERODECK_BLOOD_CACHE` per parallel job, or serialize shared runs (`scr
 Run `blood pkg fetch` once inside the container (online) to populate `v1/pkgs/` for the locked
 packages; afterwards `BLOOD_OFFLINE=1 blood pkg fetch`, `blood check` and the native suite work from
 the mounted cache.
+
+### Cold rebuild after the `0.0.26` -> `0.0.27`/`0.0.28` cache-format bump
+
+Blood `0.0.27` bumped `CACHE_FORMAT` from 43 to 47 and `0.0.28` keeps `f47`. The old
+`v1/ws/<key>/f43/` workspace entries are not reused, so the first `blood check`, `blood test`, or
+release build after moving from a `0.0.26` cache is a full cold rebuild. Measured in
+`zerodeck-blood-dev:0.0.28` on a 2-vCPU Linux x86_64 host, fresh cache (only `v1/pkgs`/`git`/`toolchain`
+populated) at commit `f324d22`: `blood build --release --opt z daemon.main` took **44.7 s** cold and
+**1.2 s** warm (rebuilt bytes identical; cache 307 MiB); the same daemon cold build under
+`zerodeck-blood-dev:0.0.26` took 45.8 s. After the first build, `f47` objects are reused; delete old
+`f43/` directories to reclaim disk once the new toolchain is validated. The 0.0.27 2-/4-shard
+`Release` tiers and compiler/store speedups plus the 0.0.28 store/test-selection changes (#12426,
+#12427) improve build/test turnaround, not runtime output.
 
 ## Policy checks
 

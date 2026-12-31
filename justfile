@@ -526,6 +526,21 @@ dist-managed tag image="zerodeck:runtime":
 bench-baseline profile="quick" label="":
     just _bench-baseline "{{ profile }}" "{{ label }}"
 
+# Profile a Blood entry with `blood profile` (non-gating; default: bench.main -- --version)
+[group('release')]
+bench-profile entry="bench.main" *args:
+    {{ blood }} blood profile --release --alloc "{{ entry }}" {{ if args == "" { "-- --version" } else { args } }}
+
+# Save a `blood bench` microbenchmark baseline (non-gating; default name: baseline)
+[group('release')]
+bench-save name="baseline" *args:
+    {{ blood }} blood bench --save "{{ name }}" {{ args }} bench/benchmarks.blood
+
+# Compare `blood bench` microbenchmarks against a saved baseline (non-gating)
+[group('release')]
+bench-compare baseline="baseline" *args:
+    {{ blood }} blood bench --compare "{{ baseline }}" {{ args }} bench/benchmarks.blood
+
 # Smoke the packaged runtime image and validate the release archives built from that same image
 [group('release')]
 check-runtime tag image="zerodeck:runtime": _blood-build-policy _blood-build-bench
@@ -630,8 +645,8 @@ _perf:
 _bench-build:
     {{ blood }} blood pkg fetch
     {{ blood }} mkdir -p .blood/bin
-    {{ blood }} blood build --release bench.main -o .blood/bin/zerodeck-bench
-    {{ blood }} blood build --release daemon.main -o .blood/bin/zerodeckd
+    {{ blood }} blood build --release --opt z bench.main -o .blood/bin/zerodeck-bench
+    {{ blood }} blood build --release --opt z daemon.main -o .blood/bin/zerodeckd
 
 [private]
 _bench profile targets scenario out="bench/results": _bench-build
@@ -696,7 +711,7 @@ _bench-baseline profile label: _bench-build
     sizes="${out}/binary-sizes.txt"
     : > "${sizes}"
     mkdir -p .blood/bin
-    {{ blood }} blood build --release "dev.main" -o ".blood/bin/zerodeck-dev" >/dev/null
+    {{ blood }} blood build --release --opt z "dev.main" -o ".blood/bin/zerodeck-dev" >/dev/null
     for pair in \
         "daemon.main:zerodeckd" \
         "controller.main:zerodeckctl" \
@@ -707,7 +722,7 @@ _bench-baseline profile label: _bench-build
         "signer.main:zerodeck-signer"; do
         entry="${pair%%:*}"
         name="${pair##*:}"
-        {{ blood }} blood build --release "${entry}" -o ".blood/bin/${name}" >/dev/null
+        {{ blood }} blood build --release --opt z "${entry}" -o ".blood/bin/${name}" >/dev/null
         bytes="$(wc -c < ".blood/bin/${name}" | tr -d ' ')"
         digest="$(".blood/bin/zerodeck-dev" sha256 ".blood/bin/${name}")"
         printf '%s\t%s\t%s\n' "${name}" "${bytes}" "${digest}" >> "${sizes}"
@@ -929,7 +944,7 @@ _blood-build-release:
 _blood-build-bench:
     {{ blood }} blood pkg fetch
     {{ blood }} mkdir -p .blood/bin
-    {{ blood }} blood build --release bench.main -o .blood/bin/zerodeck-bench
+    {{ blood }} blood build --release --opt z bench.main -o .blood/bin/zerodeck-bench
 
 [private]
 _blood-build-dev:

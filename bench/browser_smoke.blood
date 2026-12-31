@@ -1,0 +1,661 @@
+/// Native Blood port of `deploy/update/tests/browser-smoke.mjs` (EXT-18).
+///
+/// Loads the packaged frontend in headless Chrome/Chromium, connects over CDP using `bench/rpc.blood`
+/// (`pkg/http` framing + WebSocket client), opens the panel, opens the `CI Echo UI` fixture and
+/// asserts that its backend call rendered and that close/reopen keeps a single host and panel.
+///
+/// Chromium stays external. Exit codes match the former script: 0 pass, 1 failure (or missing
+/// Chrome when `ZERODECK_BROWSER_REQUIRED=1`), 2 usage error, 77 skipped when Chrome is absent.
+namespace bench
+
+/// Maximum time waiting for Chrome to print its DevTools listening port (30 s).
+pub const BROWSER_SMOKE_PORT_TIMEOUT_MS: u64 = 30_000u64
+
+/// Overall deadline waiting for the E2E page target to appear in `/json/list` (60 s).
+pub const BROWSER_SMOKE_DEADLINE_MS: u64 = 60_000u64
+
+/// Per-assertion DOM wait timeout (45 s).
+pub const BROWSER_SMOKE_WAIT_MS: u64 = 45_000u64
+
+/// Per-HTTP / CDP exchange timeout (10 s).
+pub const BROWSER_SMOKE_IO_TIMEOUT_MS: u64 = 10_000u64
+
+/// Polling delay between checks (200 ms).
+pub const BROWSER_SMOKE_POLL_MS: i64 = 200i64
+
+/// Validated arguments for `zerodeck-bench browser-smoke`.
+@derive(Eq)
+pub struct BrowserSmokeArgs {
+    pub base_url: str,
+    pub chrome_override: Option<str>,
+}
+
+/// Parsed loopback CDP WebSocket endpoint from `/json/list`.
+@derive(Eq)
+pub struct CdpEndpoint {
+    pub port: u16,
+    pub path: str,
+}
+
+/// Parses `<base-url> [chrome-path]` (excluding the `browser-smoke` token).
+pub fn parse_browser_smoke_args(args: [str]) -> Result<BrowserSmokeArgs, str> {
+    if args.len() < 1u64 || args.len() > 2u64 {
+        return .Err("usage: browser-smoke <base-url> [chrome-path]".clone())
+    }
+    let raw_base: str = strip_trailing_slash(args[0u64].clone())
+    if raw_base.len() == 0u64 {
+        return .Err("usage: browser-smoke <base-url> [chrome-path]".clone())
+    }
+    let chrome_override: Option<str> = if args.len() == 2u64 && args[1u64].len() > 0u64 {
+        .Some(args[1u64].clone())
+    } else {
+        .None
+    }
+    .Ok(BrowserSmokeArgs {
+        base_url: raw_base,
+        chrome_override,
+    })
+}
+
+/// Builds the ordered Chrome/Chromium candidate list matching the former script.
+pub fn chrome_candidates(explicit: Option<str>, env_chrome: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if explicit is .Some(p) {
+        if p.len() > 0u64 {
+            out.push(p.clone())
+        }
+    }
+    if env_chrome is .Some(p) {
+        if p.len() > 0u64 {
+            out.push(p.clone())
+        }
+    }
+    out.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".clone())
+    out.push("/usr/bin/google-chrome".clone())
+    out.push("/usr/bin/google-chrome-stable".clone())
+    out.push("/usr/bin/chromium".clone())
+    out.push("/usr/bin/chromium-browser".clone())
+    out
+}
+
+priv fn find_chrome_binary(candidates: [str]) -> Option<str> needs { std.sys.Fs } {
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        let candidate: str = candidates[i].clone()
+        match (try std.sys.Fs.exists(candidate.clone())) {
+            .Ok(true) => return .Some(candidate),
+            _ => {}
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Extracts `<port>` from Chrome's `DevTools listening on ws://127.0.0.1:<port>/` stderr line.
+pub fn parse_devtools_port(stderr: str) -> Option<u16> {
+    let marker: str = "DevTools listening on ws://127.0.0.1:"
+    let at: u64 = try {
+        stderr.find(marker)?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    let start: u64 = at + marker.len()
+    let end: u64 = start
+    while end < stderr.len() {
+        let b: u8 = stderr.byte(end)
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        end = end + 1u64
+    }
+    if end == start || end >= stderr.len() || stderr.byte(end) != 47u8 {
+        return .None
+    }
+    let raw: str = stderr[start..end].clone()
+    parse_u16_decimal(raw)
+}
+
+priv fn parse_u16_decimal(raw: str) -> Option<u16> {
+    if raw.len() == 0u64 || raw.len() > 5u64 {
+        return .None
+    }
+    let acc: u32 = 0u32
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = acc * 10u32 + (b - 48u8).to_u32()
+        if acc > 65535u32 {
+            return .None
+        }
+        i = i + 1u64
+    }
+    if acc == 0u32 {
+        return .None
+    }
+    .Some(acc.to_u16())
+}
+
+/// Parses `ws://127.0.0.1:<port><path>` into a loopback `CdpEndpoint`.
+pub fn parse_cdp_ws_url(ws_url: str) -> Option<CdpEndpoint> {
+    let prefix: str = "ws://127.0.0.1:"
+    if !ws_url.starts_with(prefix) {
+        return .None
+    }
+    let rest: str = ws_url[prefix.len()..ws_url.len()].clone()
+    let slash: u64 = try {
+        rest.find("/")?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    let port: u16 = parse_u16_decimal(rest[0u64..slash].clone())?
+    let path: str = rest[slash..rest.len()].clone()
+    if path.len() == 0u64 {
+        return .None
+    }
+    .Some(CdpEndpoint { port, path })
+}
+
+/// Finds the first `page` target in `/json/list` whose `url` starts with `page_url`.
+pub fn find_cdp_page_ws(json_body: str, page_url: str) -> Option<CdpEndpoint> {
+    let parsed: std.json.Value = match (try std.json.Value.parse(json_body)) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let items = match parsed {
+        .List(list) => list.clone(),
+        _ => return .None,
+    }
+    let i: u64 = 0u64
+    while i < items.len() {
+        let item = items[i].clone()
+        let is_page: bool = match item.get_view("type") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => s == "page",
+                .None => false,
+            },
+            .None => false,
+        }
+        let url_ok: bool = match item.get_view("url") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => s.starts_with(page_url),
+                .None => false,
+            },
+            .None => false,
+        }
+        if is_page && url_ok {
+            if item.get_view("webSocketDebuggerUrl") is .Some(ws_val) {
+                if ws_val.as_str() is .Some(ws_url) {
+                    if parse_cdp_ws_url(ws_url.clone()) is .Some(ep) {
+                        return .Some(ep)
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn browser_random_hex(nbytes: u64) -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = match (try std.sys.Random.bytes(nbytes)) {
+        .Ok(v) => v,
+        .Err(_) => return "fallback".clone(),
+    }
+    let digits: str = "0123456789abcdef"
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        let hi: u64 = ((b >> 4u8) & 0x0fu8).to_u64()
+        let lo: u64 = (b & 0x0fu8).to_u64()
+        out = "${out}${digits[hi..(hi + 1u64)]}${digits[lo..(lo + 1u64)]}"
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn format_console_event(frame: std.json.Value) -> Option<str> {
+    let method: str = match frame.get_view("method") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    if method == "Runtime.consoleAPICalled" {
+        let params = match frame.get_view("params") {
+            .Some(p) => p.clone(),
+            .None => return .None,
+        }
+        let level: str = match params.get_view("type") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => s.clone(),
+                .None => "log".clone(),
+            },
+            .None => "log".clone(),
+        }
+        let joined: str = ""
+        match params.get_view("args") {
+            .Some(.List(list)) => {
+                let items = list.view_of()
+                let i: u64 = 0u64
+                while i < items.len() {
+                    let arg = items[i].clone()
+                    let part: str = match arg.get_view("value") {
+                        .Some(v) => match v.as_str() {
+                            .Some(s) => s.clone(),
+                            .None => v.to_owned().encode(),
+                        },
+                        .None => match arg.get_view("description") {
+                            .Some(v) => match v.as_str() {
+                                .Some(s) => s.clone(),
+                                .None => "".clone(),
+                            },
+                            .None => "".clone(),
+                        },
+                    }
+                    if i > 0u64 {
+                        joined = "${joined} ${part}"
+                    } else {
+                        joined = part
+                    }
+                    i = i + 1u64
+                }
+            }
+            _ => {}
+        }
+        return .Some("console.${level}: ${joined}")
+    }
+    if method == "Log.entryAdded" {
+        let entry = match frame.get_view("params") {
+            .Some(p) => match p.get_view("entry") {
+                .Some(e) => e.clone(),
+                .None => return .None,
+            },
+            .None => return .None,
+        }
+        let level: str = match entry.get_view("level") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => s.clone(),
+                .None => "info".clone(),
+            },
+            .None => "info".clone(),
+        }
+        let text: str = match entry.get_view("text") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => s.clone(),
+                .None => "".clone(),
+            },
+            .None => "".clone(),
+        }
+        return .Some("log.${level}: ${text}")
+    }
+    .None
+}
+
+priv fn cdp_send(
+    mut session: RpcSession,
+    mut next_id: u64,
+    method: str,
+    params_json: str,
+    mut logs: Vec<str>,
+) -> Result<std.json.Value, str> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let id: u64 = next_id
+    next_id = next_id + 1u64
+    let req: str = "{\"id\":${id},\"method\":${std.json.encode(method)},\"params\":${params_json}}"
+    let deadline_ns: u64 = deadline_after_ms(BROWSER_SMOKE_IO_TIMEOUT_MS)
+    match session_send_text(mut session, req, deadline_ns) {
+        .Ok(_) => {}
+        .Err(err) => return .Err("CDP send failed: ${err.message}".clone()),
+    }
+    loop {
+        let text: str = match session_recv_text(mut session, deadline_ns) {
+            .Ok(t) => t,
+            .Err(err) => return .Err("CDP receive failed: ${err.message}".clone()),
+        }
+        let frame: std.json.Value = match (try std.json.Value.parse(text)) {
+            .Ok(v) => v,
+            .Err(_) => return .Err("CDP returned invalid JSON".clone()),
+        }
+        if format_console_event(frame.clone()) is .Some(line) {
+            logs.push(line)
+            continue
+        }
+        let frame_id: u64 = match frame.get_view("id") {
+            .Some(v) => match v.as_u64() {
+                .Some(fid) => fid,
+                .None => continue,
+            },
+            .None => continue,
+        }
+        if frame_id != id {
+            continue
+        }
+        if frame.get_view("error") is .Some(err_val) {
+            return .Err(err_val.to_owned().encode())
+        }
+        return match frame.get_view("result") {
+            .Some(r) => .Ok(r.to_owned()),
+            .None => .Ok(std.json.Value.Null),
+        }
+    }
+    .Err("CDP response missing".clone())
+}
+
+priv fn cdp_eval(
+    mut session: RpcSession,
+    mut next_id: u64,
+    expression: str,
+    mut logs: Vec<str>,
+) -> Result<std.json.Value, str> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let params: str = "{\"expression\":${std.json.encode(expression)},\"returnByValue\":true,\"awaitPromise\":true}"
+    let outcome: std.json.Value = cdp_send(mut session, mut next_id, "Runtime.evaluate".clone(), params, mut logs)?
+    if outcome.get_view("exceptionDetails") is .Some(exc) {
+        return .Err("page evaluation failed: ${exc.to_owned().encode()}")
+    }
+    match outcome.get_view("result") {
+        .Some(r) => match r.get_view("value") {
+            .Some(v) => .Ok(v.to_owned()),
+            .None => .Ok(std.json.Value.Null),
+        },
+        .None => .Ok(std.json.Value.Null),
+    }
+}
+
+priv fn cdp_eval_truthy(val: std.json.Value) -> bool {
+    match val {
+        .Bool(b) => b,
+        .Null => false,
+        .Number(_) => match val.as_f64() {
+            .Some(f) => f != 0.0,
+            .None => false,
+        },
+        .Str(s) => s.len() > 0u64,
+        _ => true,
+    }
+}
+
+priv fn tail_logs(logs: [str], limit: u64) -> str {
+    let start: u64 = if logs.len() > limit { logs.len() - limit } else { 0u64 }
+    let out: str = ""
+    let i: u64 = start
+    while i < logs.len() {
+        if i > start {
+            out = "${out} | ${logs[i]}"
+        } else {
+            out = logs[i].clone()
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn cdp_wait_for(
+    mut session: RpcSession,
+    mut next_id: u64,
+    expression: str,
+    description: str,
+    mut logs: Vec<str>,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let deadline_ns: u64 = deadline_after_ms(BROWSER_SMOKE_WAIT_MS)
+    while std.perf.now_ns() < deadline_ns {
+        let val: std.json.Value = cdp_eval(mut session, mut next_id, expression.clone(), mut logs)?
+        if cdp_eval_truthy(val) {
+            return .Ok(())
+        }
+        std.sys.Clock.sleep(std.time.millis(BROWSER_SMOKE_POLL_MS))
+    }
+    let page_text: str = match cdp_eval(
+        mut session,
+        mut next_id,
+        "document.body?.innerText?.slice(0, 3000) || ''".clone(),
+        mut logs,
+    ) {
+        .Ok(.Str(s)) => s,
+        _ => "".clone(),
+    }
+    .Err("timed out waiting for ${description}; page text: ${page_text}; browser log: ${tail_logs(logs.view_of(), 15u64)}")
+}
+
+priv fn stop_chrome_and_cleanup(
+    move child: std.sys.IoChild,
+    profile_dir: str,
+) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let pid: u32 = std.sys.IoChild.pid(child)
+    if pid > 0u32 {
+        let _ = try std.sys.Process.kill(pid.to_u64(), 15i32)
+    }
+    let deadline_ns: u64 = deadline_after_ms(2_000u64)
+    while std.perf.now_ns() < deadline_ns {
+        if pid == 0u32 {
+            break
+        }
+        if (try std.sys.Process.kill(pid.to_u64(), 0i32)) is .Err(_) {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(50i64))
+    }
+    std.sys.IoChild.abort(move child)
+    let _ = try std.sys.Fs.remove_tree(profile_dir)
+}
+
+priv fn run_cdp_assertions(
+    mut session: RpcSession,
+) -> Result<str, str> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let next_id: u64 = 1u64
+    let logs: Vec<str> = []
+    let _ = cdp_send(mut session, mut next_id, "Runtime.enable".clone(), "{}".clone(), mut logs)?
+    let _ = cdp_send(mut session, mut next_id, "Log.enable".clone(), "{}".clone(), mut logs)?
+
+    cdp_wait_for(
+        mut session,
+        mut next_id,
+        "document.readyState === 'complete' && !!document.querySelector('[data-testid=\"zerodeck-qam-toggle\"]')".clone(),
+        "the ZeroDeck toggle".clone(),
+        mut logs,
+    )?
+    let _ = cdp_eval(
+        mut session,
+        mut next_id,
+        "document.querySelector('[data-testid=\"zerodeck-qam-toggle\"]').click()".clone(),
+        mut logs,
+    )?
+    cdp_wait_for(
+        mut session,
+        mut next_id,
+        "!!document.querySelector('[data-testid=\"zerodeck-qam-panel\"]')".clone(),
+        "the ZeroDeck panel".clone(),
+        mut logs,
+    )?
+    cdp_wait_for(
+        mut session,
+        mut next_id,
+        "!![...document.querySelectorAll('[data-testid=\"zerodeck-plugin-list\"] button')].find((button) => (button.getAttribute('aria-label') || '').includes('CI Echo UI'))".clone(),
+        "the CI Echo UI plugin row".clone(),
+        mut logs,
+    )?
+    let _ = cdp_eval(
+        mut session,
+        mut next_id,
+        "[...document.querySelectorAll('[data-testid=\"zerodeck-plugin-list\"] button')].find((button) => (button.getAttribute('aria-label') || '').includes('CI Echo UI'))?.click()".clone(),
+        mut logs,
+    )?
+    cdp_wait_for(
+        mut session,
+        mut next_id,
+        "(document.querySelector('[data-testid=\"ci-echo-result\"]')?.textContent || '').includes('hello')".clone(),
+        "the fixture backend reply".clone(),
+        mut logs,
+    )?
+
+    // Close and reopen: a page overlay must stay a single host and a single panel.
+    let _ = cdp_eval(
+        mut session,
+        mut next_id,
+        "document.querySelector('[data-testid=\"zerodeck-qam-panel\"] button')?.click()".clone(),
+        mut logs,
+    )?
+    cdp_wait_for(
+        mut session,
+        mut next_id,
+        "!!document.querySelector('[data-testid=\"zerodeck-qam-toggle\"]')".clone(),
+        "the toggle after closing".clone(),
+        mut logs,
+    )?
+    let _ = cdp_eval(
+        mut session,
+        mut next_id,
+        "document.querySelector('[data-testid=\"zerodeck-qam-toggle\"]').click()".clone(),
+        mut logs,
+    )?
+    cdp_wait_for(
+        mut session,
+        mut next_id,
+        "!!document.querySelector('[data-testid=\"zerodeck-qam-panel\"]')".clone(),
+        "the panel after reopening".clone(),
+        mut logs,
+    )?
+    let hosts_val: std.json.Value = cdp_eval(
+        mut session,
+        mut next_id,
+        "document.querySelectorAll('#zerodeck-qam-host').length".clone(),
+        mut logs,
+    )?
+    let panels_val: std.json.Value = cdp_eval(
+        mut session,
+        mut next_id,
+        "document.querySelectorAll('[data-testid=\"zerodeck-qam-panel\"]').length".clone(),
+        mut logs,
+    )?
+    let hosts: i64 = hosts_val.as_i64() ?? -1i64
+    let panels: i64 = panels_val.as_i64() ?? -1i64
+    if hosts != 1i64 || panels != 1i64 {
+        return .Err("duplicate mount: ${hosts} hosts, ${panels} panels".clone())
+    }
+    .Ok("browser smoke passed: panel rendered and the fixture backend replied over WebSocket".clone())
+}
+
+/// Executes the headless Chrome/Chromium browser smoke check against a live daemon.
+///
+/// Returns `(exit_code, is_stderr, message)` matching the former `browser-smoke.mjs` contract.
+pub fn run_browser_smoke(args: BrowserSmokeArgs) -> (u8, bool, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let env_chrome: Option<str> = std.sys.Env.var("CHROME_PATH")
+    let candidates: Vec<str> = chrome_candidates(args.chrome_override, env_chrome)
+    let chrome: str = match find_chrome_binary(candidates.view_of()) {
+        .Some(p) => p,
+        .None => {
+            let required: bool = match std.sys.Env.var("ZERODECK_BROWSER_REQUIRED") {
+                .Some(v) => v == "1",
+                .None => false,
+            }
+            if required {
+                return (1u8, true, "error: no Chrome/Chromium found; the required browser gate cannot run".clone())
+            }
+            return (77u8, false, "skipped: no Chrome/Chromium found (set CHROME_PATH)".clone())
+        }
+    }
+
+    let tmp_root: str = match std.sys.Env.var("TMPDIR") {
+        .Some(t) => if t.len() > 0u64 { strip_trailing_slash(t) } else { "/tmp".clone() },
+        .None => "/tmp".clone(),
+    }
+    let profile: str = "${tmp_root}/zerodeck-e2e-${browser_random_hex(6u64)}"
+    match (try std.sys.Fs.make_dir_all(profile.clone())) {
+        .Ok(()) => {}
+        .Err(err) => return (1u8, true, "failed to create Chrome profile dir: ${err.kind}"),
+    }
+    let stderr_log: str = "${profile}/chrome.stderr"
+    let page_url: str = "${args.base_url}/frontend/e2e.html"
+
+    let cmd = std.sys.command(chrome)
+    std.sys.arg(mut cmd, "--headless=new".clone())
+    std.sys.arg(mut cmd, "--remote-debugging-port=0".clone())
+    std.sys.arg(mut cmd, "--user-data-dir=${profile}")
+    std.sys.arg(mut cmd, "--no-first-run".clone())
+    std.sys.arg(mut cmd, "--no-default-browser-check".clone())
+    std.sys.arg(mut cmd, "--disable-gpu".clone())
+    std.sys.arg(mut cmd, "--disable-dev-shm-usage".clone())
+    std.sys.arg(mut cmd, "--disable-extensions".clone())
+    std.sys.arg(mut cmd, page_url.clone())
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.File { path: stderr_log.clone(), append: false },
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child: std.sys.IoChild = match (try std.sys.spawn_io(cmd, opts)) {
+        .Ok(c) => c,
+        .Err(err) => {
+            let _ = try std.sys.Fs.remove_tree(profile)
+            return (1u8, true, "failed to launch Chrome: ${err.kind}")
+        }
+    }
+    let chrome_pid: u32 = std.sys.IoChild.pid(child)
+
+    let port_deadline_ns: u64 = deadline_after_ms(BROWSER_SMOKE_PORT_TIMEOUT_MS)
+    let cdp_port: Option<u16> = .None
+    let last_stderr: str = "".clone()
+    while std.perf.now_ns() < port_deadline_ns {
+        let stderr_opt: Option<str> = try std.sys.Fs.read_text(stderr_log.clone())
+        if stderr_opt is .Some(text) {
+            last_stderr = text.clone()
+            if parse_devtools_port(text) is .Some(p) {
+                cdp_port = .Some(p)
+                break
+            }
+        }
+        if chrome_pid > 0u32 && (try std.sys.Process.kill(chrome_pid.to_u64(), 0i32)) is .Err(_) {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(100i64))
+    }
+    let port: u16 = match cdp_port {
+        .Some(p) => p,
+        .None => {
+            stop_chrome_and_cleanup(move child, profile)
+            return (1u8, true, "Chrome did not expose a debugger port:\n${last_stderr}")
+        }
+    }
+
+    let deadline_ns: u64 = deadline_after_ms(BROWSER_SMOKE_DEADLINE_MS)
+    let endpoint: Option<CdpEndpoint> = .None
+    while std.perf.now_ns() < deadline_ns {
+        if http_get_with_auth(port, "/json/list".clone(), .None, BROWSER_SMOKE_IO_TIMEOUT_MS) is .Ok(resp) {
+            if resp.status >= 200u16 && resp.status < 300u16 {
+                if find_cdp_page_ws(resp.body, page_url.clone()) is .Some(ep) {
+                    endpoint = .Some(ep)
+                    break
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(BROWSER_SMOKE_POLL_MS))
+    }
+    let ep: CdpEndpoint = match endpoint {
+        .Some(e) => e,
+        .None => {
+            stop_chrome_and_cleanup(move child, profile)
+            return (1u8, true, "the E2E page never appeared in Chrome".clone())
+        }
+    }
+
+    let session: RpcSession = match session_open_path(ep.port, ep.path, "".clone(), BROWSER_SMOKE_IO_TIMEOUT_MS) {
+        .Ok(s) => s,
+        .Err(err) => {
+            stop_chrome_and_cleanup(move child, profile)
+            return (1u8, true, "CDP socket failed: ${err.message}")
+        }
+    }
+    let outcome: Result<str, str> = run_cdp_assertions(mut session)
+    close_session(move session)
+    stop_chrome_and_cleanup(move child, profile)
+    match outcome {
+        .Ok(msg) => (0u8, false, msg),
+        .Err(msg) => (1u8, true, msg),
+    }
+}

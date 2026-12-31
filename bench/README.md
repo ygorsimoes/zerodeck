@@ -47,12 +47,26 @@ now forward to this suite. `--scenario scale`,
 ```sh
 zerodeck-bench run [--profile <smoke|quick>] [--targets <list>] \
     [--scenario <startup|idle|rpc|all>] [--output <dir>]
+zerodeck-bench runtime-smoke <base-url> <build-id> [ok|fail]
+zerodeck-bench browser-smoke <base-url> [chrome-path]
+zerodeck-bench fake-daemon [--mode <MODE>] [--host <HOST>] [--port <PORT>]
 zerodeck-bench --help
 zerodeck-bench --version
 zerodeck-bench --list-targets
 ```
 
-- `run` is the only subcommand and must be explicit; omitting it is a usage error (exit `2`).
+- `runtime-smoke <base-url> <build-id> [ok|fail]`: exercises a packaged daemon over loopback HTTP
+  and WebSocket (`bench/runtime_smoke.blood`).
+- `browser-smoke <base-url> [chrome-path]`: drives the packaged frontend E2E harness in headless
+  Chrome/Chromium over CDP (`bench/browser_smoke.blood`). Chromium stays external; exits `77` when
+  absent (or `1` when `ZERODECK_BROWSER_REQUIRED=1`).
+- `fake-daemon [--mode <mode>] [--host <host>] [--port <port>]`: tiny loopback listener fixture
+  used by `bench/tests/lifecycle_tests.blood` (`bench/fake_daemon.blood`). Modes: `graceful`
+  (default), `ignore-term`, `orphan-leader`, `exit-early`, `no-listen`, and `sleep` (internal
+  grandchild helper). `lifecycle_tests.blood` uses `ZERODECK_BENCH_BIN` or
+  `.blood/bin/zerodeck-bench` when present and otherwise builds `bench.main` with
+  `blood build --offline`.
+- `run` is the default benchmark subcommand and must be explicit; omitting it is a usage error (exit `2`).
 - `--profile`: `smoke` or `quick`; default `quick`.
 - `--targets`: comma-separated ids `zerodeck`, `decky`, `decky-rust`; default `zerodeck`.
   Unqualified targets are refused during preflight with exit `2` before any directory is created.

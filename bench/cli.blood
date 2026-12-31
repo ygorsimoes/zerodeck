@@ -14,6 +14,8 @@ pub enum BenchCommand {
     ListTargets,
     Run(Config),
     RuntimeSmoke(SmokeArgs),
+    BrowserSmoke(BrowserSmokeArgs),
+    FakeDaemon(FakeDaemonArgs),
 }
 
 priv fn usage(message: str) -> BenchError {
@@ -36,7 +38,7 @@ pub fn default_config() -> Config {
 /// Returns the `--help` text documenting commands, options, defaults, deferred v1 features and
 /// exit codes.
 pub fn help_text() -> str {
-    "zerodeck-bench - ZeroDeck benchmark suite v1 (startup, idle, rpc)\n\nUsage: zerodeck-bench run [OPTIONS]\n       zerodeck-bench runtime-smoke <base-url> <build-id> [ok|fail]\n       zerodeck-bench --help | --version | --list-targets\n\nCommands:\n  run                     Run the selected benchmark scenarios (explicit 'run' required)\n  runtime-smoke           Exercise a packaged daemon over HTTP and WebSocket\n\nOptions:\n      --profile <PROFILE>    smoke or quick [default: quick]\n      --targets <LIST>       Comma-separated ids: zerodeck, decky, decky-rust [default: zerodeck]\n      --scenario <SCENARIO>  startup, idle, rpc or all [default: all]\n      --output <DIR>         Results directory [default: bench/results]\n      --list-targets         Print the target registry and qualification status\n  -h, --help                 Print help\n  -V, --version              Print version\n\nV1 profiles: smoke, quick. Deferred: scale, soak, full profile and third-party qualification.\nExit codes: 0 ok/help/version/list, 1 runtime/not-implemented, 2 usage/preflight refusal."
+    "zerodeck-bench - ZeroDeck benchmark suite v1 (startup, idle, rpc)\n\nUsage: zerodeck-bench run [OPTIONS]\n       zerodeck-bench runtime-smoke <base-url> <build-id> [ok|fail]\n       zerodeck-bench browser-smoke <base-url> [chrome-path]\n       zerodeck-bench fake-daemon [--mode <MODE>] [--host <HOST>] [--port <PORT>]\n       zerodeck-bench --help | --version | --list-targets\n\nCommands:\n  run                     Run the selected benchmark scenarios (explicit 'run' required)\n  runtime-smoke           Exercise a packaged daemon over HTTP and WebSocket\n  browser-smoke           Drive the packaged frontend E2E harness over CDP in Chrome/Chromium\n  fake-daemon             Run the loopback test fixture daemon for lifecycle tests\n\nOptions:\n      --profile <PROFILE>    smoke or quick [default: quick]\n      --targets <LIST>       Comma-separated ids: zerodeck, decky, decky-rust [default: zerodeck]\n      --scenario <SCENARIO>  startup, idle, rpc or all [default: all]\n      --output <DIR>         Results directory [default: bench/results]\n      --list-targets         Print the target registry and qualification status\n  -h, --help                 Print help\n  -V, --version              Print version\n\nV1 profiles: smoke, quick. Deferred: scale, soak, full profile and third-party qualification.\nExit codes: 0 ok/help/version/list, 1 runtime/not-implemented, 2 usage/preflight refusal, 77 browser-smoke skipped."
 }
 
 /// Returns the `--version` line embedding the workspace `contracts.version.DECLARED_VERSION`.
@@ -286,6 +288,30 @@ pub fn parse_args(args: [str]) -> Result<BenchCommand, BenchError> {
         }
         return match parse_smoke_args(rest.view_of()) {
             .Ok(smoke) => .Ok(.RuntimeSmoke(smoke)),
+            .Err(msg) => .Err(usage(msg)),
+        }
+    }
+    if first == "browser-smoke" {
+        let rest = Vec.with_capacity<str>(args.len() - 1u64)
+        let ri: u64 = 1u64
+        while ri < args.len() {
+            rest.push(args[ri].clone())
+            ri = ri + 1u64
+        }
+        return match parse_browser_smoke_args(rest.view_of()) {
+            .Ok(bs_args) => .Ok(.BrowserSmoke(bs_args)),
+            .Err(msg) => .Err(usage(msg)),
+        }
+    }
+    if first == "fake-daemon" {
+        let rest = Vec.with_capacity<str>(args.len() - 1u64)
+        let ri: u64 = 1u64
+        while ri < args.len() {
+            rest.push(args[ri].clone())
+            ri = ri + 1u64
+        }
+        return match parse_fake_daemon_args(rest.view_of()) {
+            .Ok(fd_args) => .Ok(.FakeDaemon(fd_args)),
             .Err(msg) => .Err(usage(msg)),
         }
     }

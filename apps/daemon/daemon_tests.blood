@@ -892,3 +892,72 @@ test "health RSS cache reuses a sample within TTL and refreshes after it" {
         dispose_serializer_workers(move workers)
     }
 }
+
+test "R1-07 cached SafePath jails recover after the plugin root inode is replaced" {
+    provide { TestHostSafeFs, gateway_fetch.DisabledFetchTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-daemon-jail-refresh")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let plugins_dir = "${root}/plugins"
+        let data_dir = "${root}/data"
+        std.sys.Fs.create_dir(plugins_dir.clone())?
+        std.sys.Fs.create_dir(data_dir.clone())?
+        std.sys.Fs.create_dir("${plugins_dir}/dir-alpha")?
+        std.sys.Fs.create_dir("${plugins_dir}/dir-alpha/dist")?
+        std.sys.Fs.write("${plugins_dir}/dir-alpha/plugin.json", std.bytes.of_str("{\"name\":\"Alpha\"}"))?
+        std.sys.Fs.write("${plugins_dir}/dir-alpha/dist/index.js", std.bytes.of_str("v1"))?
+        let cache = PluginDirCache.new(plugins_dir.clone())
+        defer cache.release()
+        let cond = gateway_http.AssetCondition {
+            no_store: false,
+            if_none_match: .None,
+            if_modified_since_ns: .None,
+            now_secs: 0u64,
+        }
+        let first = fetch_plugin_scope_file_cached(
+            cache,
+            data_dir.clone(),
+            "Alpha".clone(),
+            .Dist,
+            "index.js".clone(),
+            cond.clone(),
+        )
+        match first {
+            .Some(.Body { body }) => {
+                let text = std.bytes.to_str(body.body.view_of()) ?? ""
+                assert text == "v1"
+            },
+            _ => {
+                std.test.fail_msg("initial cached fetch failed")
+                return
+            }
+        }
+
+        // Replace the plugins root with a new directory inode and updated content.
+        std.sys.Fs.rename(plugins_dir.clone(), "${root}/plugins-old")?
+        std.sys.Fs.create_dir(plugins_dir.clone())?
+        std.sys.Fs.create_dir("${plugins_dir}/dir-alpha")?
+        std.sys.Fs.create_dir("${plugins_dir}/dir-alpha/dist")?
+        std.sys.Fs.write("${plugins_dir}/dir-alpha/plugin.json", std.bytes.of_str("{\"name\":\"Alpha\"}"))?
+        std.sys.Fs.write("${plugins_dir}/dir-alpha/dist/index.js", std.bytes.of_str("v2"))?
+
+        let second = fetch_plugin_scope_file_cached(
+            cache,
+            data_dir,
+            "Alpha".clone(),
+            .Dist,
+            "index.js".clone(),
+            cond,
+        )
+        match second {
+            .Some(.Body { body }) => {
+                let text = std.bytes.to_str(body.body.view_of()) ?? ""
+                assert text == "v2"
+            },
+            _ => {
+                std.test.fail_msg("cached SafePath jail stayed stale after root replacement")
+                return
+            }
+        }
+    }
+}

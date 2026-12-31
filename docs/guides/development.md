@@ -190,7 +190,7 @@ Run `just` with no arguments to list every recipe. The most common contributor c
 | `just dev [args]` | Calls `./scripts/dev run [args]` (e.g. `just dev --port 1400`) |
 | `just dev-smoke` | Runs `scripts/tests/dev-smoke.sh` (verifies build-only outputs, `/healthz`, `/readyz`, `/frontend/index.js`, `zd status`/`doctor`, graceful `SIGTERM`) |
 | `just check-blood` | `_blood-lint` (`zerodeck-policy graph`, `zerodeck-policy license`, `zerodeck-release versions check`, `tools/test-check-symbol-floor.py`, `blood check`), `_blood-test` (native + `BLOOD_TEST_VM=1` harness), `_dto-check`, `_blood-build` (all 7 shipped app binaries; `apps/policy` is built in `_policy-check`), `_release-security-check` |
-| `just check-policy` | `_policy-check` + `node website/scripts/generate-badge.mjs --check` |
+| `just check-policy` | `_policy-check` + `zerodeck-release website badge --check` |
 | `just check-python` | `ruff`, strict `pyright`, and `unittest` for `hosts/python` |
 | `just py-test-on 3.10` | Python host unit tests in `python:3.10-slim-bookworm` |
 | `just py-matrix` | Python host unit tests on `3.10`, `3.11`, `3.12`, and `3.13` |

@@ -1047,7 +1047,7 @@ _policy-check: _blood-build-release _blood-build-policy
 
 [private]
 _check-policy: _policy-check
-    node website/scripts/generate-badge.mjs --check
+    {{ blood }} ./.blood/bin/zerodeck-release website badge --check
 
 [private]
 [positional-arguments]

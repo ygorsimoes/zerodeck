@@ -1,0 +1,113 @@
+/// Unit tests for `apps/release/website.blood` (`badge`, `sync-docs`, `check-dist`) (EXT-16).
+namespace release
+
+priv fn ws_test_write(root: str, rel: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let abs: str = ws_join_path(root, rel)
+    std.sys.Fs.make_dir_all(ws_path_parent(abs.clone()))?
+    std.sys.Fs.write(abs, std.bytes.of_str(content))?
+}
+
+test "render_blood_badge matches committed docs/assets/badge-blood.svg byte for byte" {
+    provide { std.sys.SystemFs } {
+        let ws_text: str = std.sys.Fs.read_text("workspace.blood")?
+        let .Some(version) = pin_workspace_toolchain_value(ws_text) else {
+            assert false
+            return
+        }
+        let committed: str = std.sys.Fs.read_text("docs/assets/badge-blood.svg")?
+        assert render_blood_badge(version) == committed
+    }
+}
+
+test "website_update_badge detects stale badge in check mode and rewrites otherwise" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-website-badge")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path()
+        ws_test_write(root.clone(), "workspace.blood", "Workspace {\n    toolchain: \"1.2.3\"\n    members: []\n}\n")?
+        ws_test_write(root.clone(), "docs/assets/badge-blood.svg", "<svg>stale</svg>\n")?
+
+        let stale = match website_update_badge(root.clone(), true) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert !stale.up_to_date
+        assert !stale.wrote
+        assert std.sys.Fs.read_text("${root}/docs/assets/badge-blood.svg")? == "<svg>stale</svg>\n"
+
+        let written = match website_update_badge(root.clone(), false) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert !written.up_to_date
+        assert written.wrote
+        assert std.sys.Fs.read_text("${root}/docs/assets/badge-blood.svg")? == render_blood_badge("1.2.3")
+
+        let fresh = match website_update_badge(root.clone(), true) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert fresh.up_to_date
+        assert !fresh.wrote
+    }
+}
+
+test "website_sync_docs mirrors allowlist, strips wrapped H1, skips blockquotes and writes manifest" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-website-sync")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path()
+        ws_test_write(root.clone(), "docs/README.md", "# Docs\n\n[Guide](guides/steamdeck.md)\n")?
+        ws_test_write(root.clone(), "docs/meta.json", "{\"title\":\"Documentation\"}\n")?
+        ws_test_write(root.clone(), "docs/guides/quickstart.md", "# Quickstart\n\nStart here.\n")?
+        ws_test_write(root.clone(), "docs/guides/development.md", "# Development\n\nContributor guide.\n")?
+        ws_test_write(root.clone(), "docs/guides/troubleshooting.md", "# Troubleshooting\n\nFixes.\n")?
+        ws_test_write(root.clone(), "docs/guides/steamdeck.md", "# Steam Deck\n\nBody.\n")?
+        ws_test_write(root.clone(), "docs/guides/meta.json", "{\"title\":\"Guides\"}\n")?
+        ws_test_write(root.clone(), "docs/architecture/adr/README.md", "# ADRs\n\n> **Note:** skip me.\n\nReal summary.\n")?
+        ws_test_write(root.clone(), "docs/architecture/wrapped.md", "<div align=\"center\">\n\n# Wrapped title\n\n**Pick a path.**\n\n</div>\n")?
+        ws_test_write(root.clone(), "docs/assets/logo.svg", "<svg>logo</svg>")?
+        ws_test_write(root.clone(), "SECURITY.md", "# Security\n\nSec.\n")?
+        ws_test_write(root.clone(), "CONTRIBUTING.md", "# Contributing\n\nContrib.\n")?
+        ws_test_write(root.clone(), "deploy/update/RELEASE.md", "# Release\n\nRel.\n")?
+        ws_test_write(root.clone(), "website/.generated/content/docs/stale.md", "stale")?
+
+        let res = match website_sync_docs(root.clone(), .None, .None, .None, .None) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert !(std.sys.Fs.exists("${root}/website/.generated/content/docs/stale.md")? is true)
+        let adr: str = std.sys.Fs.read_text("${root}/website/.generated/content/docs/architecture/adr/index.md")?
+        assert adr.starts_with("---\ntitle: \"ADRs\"\ndescription: \"Real summary.\"\n---\n\n")
+        let wrapped: str = std.sys.Fs.read_text("${root}/website/.generated/content/docs/architecture/wrapped.md")?
+        assert wrapped.starts_with("---\ntitle: \"Wrapped title\"\ndescription: \"Pick a path.\"\n---\n\n")
+        assert !wrapped.contains("# Wrapped title")
+        assert std.sys.Fs.read_text("${root}/website/public/docs/assets/logo.svg")? == "<svg>logo</svg>"
+        let manifest: str = std.sys.Fs.read_text(res.manifest_path)?
+        assert manifest.contains("\"docs/architecture/adr/README.md\"")
+        assert manifest.contains("\"generated\": \"architecture/adr/index.md\"")
+    }
+}
+
+test "website_collect_dist_issues checks prefixes, resolution and HTML fragments" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zc-website-dist")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dist: str = td.path()
+        ws_test_write(dist.clone(), "index.html", "<a href=\"#start\">S</a><a href=\"#%E2%82%AC\">E</a><a href=\"https://example.com/#x\">X</a><a href=\"/zerodeck/docs/#a&amp;b\">C</a><section id=\"start\"></section><section id=\"€\"></section>")?
+        ws_test_write(dist.clone(), "docs/index.html", "<h2 id=\"a&amp;b\"></h2>")?
+
+        let ok_issues = match website_collect_dist_issues(dist.clone()) {
+            .Ok(list) => list,
+            .Err(_) => { assert false; return }
+        }
+        assert ok_issues.len() == 0u64
+
+        ws_test_write(dist.clone(), "bad.html", "<a href=\"#missing\">M</a><a href=\"/wrong/\">W</a><a href=\"relative.html\">R</a><a href=\"/zerodeck/docs/#nope\">C</a><a href=\"/zerodeck/missing/\">N</a>")?
+        let bad_issues = match website_collect_dist_issues(dist) {
+            .Ok(list) => list,
+            .Err(_) => { assert false; return }
+        }
+        assert bad_issues.len() == 5u64
+    }
+}

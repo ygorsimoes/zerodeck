@@ -116,6 +116,8 @@ priv fn main_run() needs {
     } else if cmd == "verify-channel" || cmd == "sign-channel" || cmd == "update-channels"
         || cmd == "docs-links" {
         run_channels_command(cmd, globals, token, args.view_of())
+    } else if cmd == "website" {
+        run_website_command(globals, args.view_of())
     } else if cmd == "preview-prepare" || cmd == "preview-publish" || cmd == "preview-revoke"
         || cmd == "sign-preview-index" || cmd == "verify-preview-index" {
         run_preview_command(cmd, globals, token, args.view_of())

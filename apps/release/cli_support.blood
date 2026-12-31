@@ -230,7 +230,7 @@ priv fn read_body_file(path: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.
 }
 
 /// Declarative subcommand flag matrix: command name plus space-separated allowed long flags.
-priv const RELEASE_COMMAND_FLAGS: [[str; 2]; 29] = [
+priv const RELEASE_COMMAND_FLAGS: [[str; 2]; 30] = [
     ["versions", ""],
     ["pin", "--repo-root --sha256-amd64 --sha256-arm64 --commit --sums-file --dry-run --force-hashes"],
     ["archive", "--current"],
@@ -248,6 +248,7 @@ priv const RELEASE_COMMAND_FLAGS: [[str; 2]; 29] = [
     ["cut", "--channel --operation --sha --version --tag --offline"],
     ["promote-image-aliases", "--tag --digest --image-version"],
     ["docs-links", "--require"],
+    ["website", "--repo-root --check --out-dir --manifest --public-assets --assets-src --quiet --dist"],
     ["qualify", "--dist --tag --profile --source-sha --source-ref --release-id --run-id --run-attempt --harness-sha --expected-manual-sha256 --expected-managed-sha256 --scenarios-file --scenario --completed-at --output"],
     ["verify-predicate", "--input"],
     ["provenance", "--file --tag --source-sha --source-ref --profile"],
@@ -294,9 +295,10 @@ priv fn release_command_allows_flag(cmd: str, name: str) -> bool {
 }
 
 /// Long flags that act as presence switches instead of taking a separate value.
-priv const RELEASE_BOOLEAN_FLAGS: [str; 11] = [
+priv const RELEASE_BOOLEAN_FLAGS: [str; 13] = [
     "--current", "--verify", "--no-draft", "--prerelease", "--publish",
     "--from-draft", "--offline", "--remote", "--json", "--dry-run", "--force-hashes",
+    "--check", "--quiet",
 ]
 
 priv fn release_flag_takes_value(name: str) -> bool {

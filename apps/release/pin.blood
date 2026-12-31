@@ -1208,7 +1208,7 @@ priv fn pin_read_dev_shell(root: str) -> str needs { std.sys.Fs } {
     pin_bytes_str(out)
 }
 
-priv fn pin_workspace_toolchain_value(text: str) -> Option<str> {
+pub fn pin_workspace_toolchain_value(text: str) -> Option<str> {
     for line in pin_split_lines(text) {
         let body: str = line
         let mut_i: u64 = 0u64

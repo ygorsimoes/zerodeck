@@ -1,0 +1,353 @@
+/// Native Blood port of `tests/fixtures/plugins/fake_admin_controller.py` (EXT-11).
+///
+/// Mirrors the exact CLI contract, JSON payloads, state files, stdout/stderr messages and exit
+/// codes expected by `apps/daemon/wiring_tests.blood` without requiring Python.
+namespace fake_admin_controller
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    try {
+        std.sys.Stdio.write_out(b.view_of())?
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+priv fn die(msg: str) needs { std.sys.Stdio, std.sys.Process } {
+    std.sys.Stdio.eprintln(msg)
+    std.sys.Process.exit(1u8)
+}
+
+priv fn now_secs() -> i64 needs { std.sys.Clock } {
+    let ns: i64 = std.time.wall_ns()
+    if ns <= 0i64 { 0i64 } else { ns / 1_000_000_000i64 }
+}
+
+priv fn repeat_char(ch: str, count: u64) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < count {
+        out = "${out}${ch}"
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn slice_contains(items: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == needle {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn flag_value(items: [str], flag: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == flag {
+            if i + 1u64 < items.len() {
+                return .Some(items[i + 1u64].clone())
+            }
+            return .None
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn json_str_or_empty(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(f) => match f.as_str() {
+            .Some(s) => s.clone(),
+            .None => "".clone(),
+        },
+        .None => "".clone(),
+    }
+}
+
+priv fn json_is_null(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(.Null) => true,
+        .None => true,
+        _ => false,
+    }
+}
+
+priv fn json_bool_or_false(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(f) => f.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+priv fn json_i64_or_zero(v: std.json.Value, key: str) -> i64 {
+    match v.get_view(key) {
+        .Some(f) => f.as_i64() ?? 0i64,
+        .None => 0i64,
+    }
+}
+
+priv fn read_plan_json(plan_path: str) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let exists: bool = match (try std.sys.Fs.exists(plan_path.clone())) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    if !exists {
+        die("no admin plan is stored")
+    }
+    let text_opt: Option<str> = try std.sys.Fs.read_text(plan_path)
+    let text: str = match text_opt {
+        .Some(t) => t,
+        .None => {
+            die("no admin plan is stored")
+            ""
+        }
+    }
+    match (try std.json.Value.parse(text)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            die("invalid admin plan JSON")
+            std.json.Value.Null
+        }
+    }
+}
+
+priv fn write_text_file(path: str, text: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    match (try std.sys.Fs.write(path, bytes)) {
+        .Ok(()) => {}
+        .Err(err) => die("failed to write file: ${err.kind}"),
+    }
+}
+
+priv fn encode_plan_with_authorized_at(plan: std.json.Value, auth_ts: i64) -> str {
+    let id_json: str = std.json.encode(json_str_or_empty(plan.clone(), "id"))
+    let op_json: str = std.json.encode(json_str_or_empty(plan.clone(), "operation_id"))
+    let action_json: str = match plan.get_view("action") {
+        .Some(v) => v.to_owned().encode(),
+        .None => "null".clone(),
+    }
+    let from_json: str = match plan.get_view("from") {
+        .Some(v) => v.to_owned().encode(),
+        .None => "null".clone(),
+    }
+    let target_json: str = match plan.get_view("target") {
+        .Some(v) => v.to_owned().encode(),
+        .None => "null".clone(),
+    }
+    let src_gen_json: str = match plan.get_view("source_generation") {
+        .Some(v) => v.to_owned().encode(),
+        .None => "null".clone(),
+    }
+    let src_anchor_json: str = match plan.get_view("source_anchor") {
+        .Some(v) => v.to_owned().encode(),
+        .None => "null".clone(),
+    }
+    let auth_mode: str = std.json.encode(json_str_or_empty(plan.clone(), "authorization"))
+    let created: i64 = json_i64_or_zero(plan.clone(), "created_at")
+    let expires: i64 = json_i64_or_zero(plan.clone(), "expires_at")
+    let consumed: str = if json_bool_or_false(plan, "consumed") { "true" } else { "false" }
+    "{\"schema\":1,\"id\":${id_json},\"operation_id\":${op_json},\"action\":${action_json},\"from\":${from_json},\"target\":${target_json},\"source_generation\":${src_gen_json},\"source_anchor\":${src_anchor_json},\"authorization\":${auth_mode},\"created_at\":${created},\"expires_at\":${expires},\"authorized_at\":${auth_ts},\"consumed\":${consumed}}"
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let raw_args: Vec<str> = std.os.args()
+    let args: Vec<str> = []
+    let root_opt: Option<str> = .None
+    let i: u64 = 0u64
+    while i < raw_args.len() {
+        let tok: str = raw_args[i].clone()
+        if tok == "--root" && i + 1u64 < raw_args.len() {
+            root_opt = .Some(raw_args[i + 1u64].clone())
+            i = i + 2u64
+            continue
+        }
+        args.push(tok)
+        i = i + 1u64
+    }
+    let root: str = match root_opt {
+        .Some(r) => r,
+        .None => match std.sys.Env.var("ZERODECK_UPDATE_ROOT") {
+            .Some(e) => if e.len() > 0u64 { e } else { "/home/.zerodeck".clone() },
+            .None => "/home/.zerodeck".clone(),
+        },
+    }
+    let state: str = "${root}/state"
+    let plan_path: str = "${state}/admin-plan.json"
+
+    if args.len() == 0u64 {
+        die("missing command")
+        return
+    }
+    if args[0u64] == "update" {
+        if slice_contains(args.view_of(), "--check-only") {
+            write_stdout("{}")
+            return
+        }
+        die("unsupported update")
+        return
+    }
+    if args[0u64] != "admin" {
+        die("unsupported command")
+        return
+    }
+    if args.len() < 2u64 {
+        die("missing admin action")
+        return
+    }
+    let action: str = args[1u64].clone()
+
+    if action == "capabilities" {
+        write_stdout("{\"schema\":1,\"admin\":true,\"version\":\"0.1.7\",\"commands\":[\"plan\",\"authorize\",\"apply\",\"apply-env\",\"verify\",\"operation\",\"cancel\",\"status\",\"check\"]}")
+        return
+    }
+
+    if action == "plan" {
+        if args.len() < 3u64 {
+            die("missing plan action")
+            return
+        }
+        let kind: str = args[2u64].clone()
+        let digest_b: str = repeat_char("b", 64u64)
+        let src_gen_json: str = "null".clone()
+        let action_json: str = "null".clone()
+        let target_json: str = "null".clone()
+        if kind == "switch" {
+            if args.len() < 4u64 {
+                die("missing switch target")
+                return
+            }
+            let tgt: str = args[3u64].clone()
+            if tgt == "stable" || tgt == "beta" {
+                let ver: str = if tgt == "stable" { "0.2.0" } else { "0.2.1" }
+                action_json = "{\"kind\":\"switch\",\"target\":{\"kind\":${std.json.encode(tgt.clone())}}}"
+                target_json = "{\"version\":${std.json.encode(ver.clone())},\"channel\":${std.json.encode(tgt)},\"digest\":\"${digest_b}\",\"host_digest\":null,\"preview\":null}"
+            } else {
+                let clean: str = if tgt.starts_with("v") { tgt[1u64..tgt.len()].clone() } else { tgt }
+                action_json = "{\"kind\":\"switch\",\"target\":{\"kind\":\"exact_version\",\"version\":${std.json.encode(clean.clone())}}}"
+                target_json = "{\"version\":${std.json.encode(clean)},\"channel\":null,\"digest\":\"${digest_b}\",\"host_digest\":null,\"preview\":null}"
+            }
+        } else if kind == "upgrade" {
+            let chan_json: str = if args.len() > 3u64 && !args[3u64].starts_with("--") {
+                std.json.encode(args[3u64].clone())
+            } else {
+                "null".clone()
+            }
+            action_json = "{\"kind\":\"upgrade\",\"channel\":${chan_json}}"
+            target_json = "{\"version\":\"0.2.0\",\"channel\":\"stable\",\"digest\":\"${digest_b}\",\"host_digest\":null,\"preview\":null}"
+        } else if kind == "rollback" {
+            action_json = "{\"kind\":\"rollback\"}".clone()
+            src_gen_json = "\"${repeat_char("a", 64u64)}\""
+        } else if kind == "uninstall" {
+            action_json = "{\"kind\":\"uninstall\"}".clone()
+        } else {
+            die("unsupported admin plan action")
+            return
+        }
+        let now: i64 = now_secs()
+        let expires: i64 = now + 300i64
+        let out: str = "{\"schema\":1,\"id\":\"11111111-1111-4111-8111-111111111111\",\"operation_id\":\"22222222-2222-4222-8222-222222222222\",\"action\":${action_json},\"from\":null,\"target\":${target_json},\"source_generation\":${src_gen_json},\"source_anchor\":null,\"authorization\":\"cli-only\",\"created_at\":${now},\"expires_at\":${expires},\"authorized_at\":null,\"consumed\":false}"
+        match (try std.sys.Fs.make_dir_all(state)) {
+            .Ok(()) => {}
+            .Err(err) => die("failed to create state dir: ${err.kind}"),
+        }
+        write_text_file(plan_path, out.clone())
+        write_stdout(out)
+        return
+    }
+
+    if action == "check" {
+        write_stdout("{\"update\":{\"schema\":1,\"checked_at\":1700000000,\"channel\":\"stable\",\"outcome\":\"never\"},\"operation\":null}")
+        return
+    }
+
+    if action == "verify" {
+        let pid: str = match flag_value(args.view_of(), "--plan") {
+            .Some(v) => v,
+            .None => {
+                die("missing --plan")
+                return
+            }
+        }
+        let plan: std.json.Value = read_plan_json(plan_path.clone())
+        if json_str_or_empty(plan.clone(), "id") != pid {
+            die("stored plan mismatch")
+            return
+        }
+        if slice_contains(args.view_of(), "--require-authorization") && json_is_null(plan.clone(), "authorized_at") {
+            die("authorization required")
+            return
+        }
+        let now: i64 = now_secs()
+        if json_bool_or_false(plan.clone(), "consumed") || now >= json_i64_or_zero(plan.clone(), "expires_at") {
+            die("admin plan expired or consumed")
+            return
+        }
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(plan_path)
+        let raw: str = match raw_opt {
+            .Some(t) => t,
+            .None => plan.encode(),
+        }
+        write_stdout(raw)
+        return
+    }
+
+    if action == "authorize" {
+        let pid: str = match flag_value(args.view_of(), "--plan") {
+            .Some(v) => v,
+            .None => {
+                die("missing --plan")
+                return
+            }
+        }
+        let plan: std.json.Value = read_plan_json(plan_path.clone())
+        if json_str_or_empty(plan.clone(), "id") != pid {
+            die("stored plan mismatch")
+            return
+        }
+        let out: str = if json_is_null(plan.clone(), "authorized_at") {
+            let updated: str = encode_plan_with_authorized_at(plan, now_secs())
+            write_text_file(plan_path, updated.clone())
+            updated
+        } else {
+            let existing_opt: Option<str> = try std.sys.Fs.read_text(plan_path)
+            match existing_opt {
+                .Some(t) => t,
+                .None => plan.encode(),
+            }
+        }
+        write_stdout(out)
+        return
+    }
+
+    if action == "cancel" {
+        if args.len() < 3u64 {
+            die("missing plan id")
+            return
+        }
+        let pid: str = args[2u64].clone()
+        let cancelled: bool = false
+        let exists: bool = match (try std.sys.Fs.exists(plan_path.clone())) {
+            .Ok(b) => b,
+            .Err(_) => false,
+        }
+        if exists {
+            let plan: std.json.Value = read_plan_json(plan_path.clone())
+            if json_str_or_empty(plan.clone(), "id") == pid && !json_bool_or_false(plan, "consumed") {
+                match (try std.sys.Fs.remove(plan_path)) {
+                    .Ok(()) => cancelled = true,
+                    .Err(err) => die("failed to remove plan: ${err.kind}"),
+                }
+            }
+        }
+        let flag: str = if cancelled { "true" } else { "false" }
+        write_stdout("{\"cancelled\":${flag},\"plan\":${std.json.encode(pid)}}")
+        return
+    }
+
+    die("unsupported admin action ${action}")
+}

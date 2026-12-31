@@ -1,0 +1,8 @@
+/// Standalone Blood test fixture stub replacing `fake_admin_controller.py` (EXT-11).
+/// Not part of the 44-package workspace graph; built on demand by `apps/daemon/wiring_tests.blood`.
+Package {
+    name: "fake_admin_controller"
+    version: "0.1.0"
+    entry: "fake_admin_controller.main"
+    caps: [.Fs, .Stdio, .Env, .Clock, .Process]
+}

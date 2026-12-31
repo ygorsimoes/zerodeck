@@ -1,0 +1,8 @@
+/// Standalone Blood test fixture stub replacing `fake_systemctl.py` (EXT-11).
+/// Not part of the 44-package workspace graph; built on demand by `apps/daemon/wiring_tests.blood`.
+Package {
+    name: "fake_systemctl"
+    version: "0.1.0"
+    entry: "fake_systemctl.main"
+    caps: [.Fs, .Stdio, .Env, .Clock, .Process]
+}

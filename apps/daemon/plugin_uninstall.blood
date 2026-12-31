@@ -144,6 +144,7 @@ pub fn uninstall_plugin_managed(
         }
     }
     let prepared = prepare_strip_plugin_settings(coord, plugin.name.clone())
+    let persisted_settings = prepared.valid_root
     if prepared.valid_root {
         match write_loader_settings_json(coord.settings_dir.clone(), prepared.settings_json.clone()) {
             .Ok(()) => {}
@@ -151,6 +152,9 @@ pub fn uninstall_plugin_managed(
         }
     }
     commit_prepared_strip(mut coord, prepared)
+    if persisted_settings {
+        coord.complete_pending_settings_acks(now_ns, coord.settings_revision, true, "".clone())
+    }
     remove_plugin_entry(mut coord, dir_name.clone())
     // In-flight RPCs are cancelled only after the durable purge, settings persistence, and catalog
     // removal committed so a partial purge failure leaves the plugin installed and responsive.

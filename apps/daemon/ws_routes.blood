@@ -348,7 +348,7 @@ pub fn dispatch_route(
             .Err(msg) => return .Err(("ValueError", msg)),
         }
         if coord.plugin_manager_ready {
-            match set_plugin_order_managed(mut coord, order) {
+            match set_plugin_order_managed(mut coord, order, now_ns) {
                 .Ok(result) => return .Ok(result),
                 .Err(err) => return .Err(err),
             }

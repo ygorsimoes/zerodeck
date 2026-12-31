@@ -18,26 +18,100 @@ never gate a merge or a channel.
 | Launch to first `/healthz` reply | **62 ms p95** | pre-Blood baseline, p95 over 20 runs, empty plugin directory |
 | Idle memory (RSS) | **9.4 MiB** | pre-Blood baseline, no plugin workers, CEF disabled for isolation |
 
-## Current release binary sizes (Blood 0.0.28, Linux x86_64)
+## Release build flags and binary sizes (Blood 0.0.28, Linux x86_64)
+
+Release builds use `blood build --release --opt z` in `Dockerfile` and the release lanes of
+`justfile`. The flag matrix below selected `--opt z` (`--release` alone is `--opt 3`): it shrinks
+the seven shipped binaries by 30.4% and idle PSS by 14% with no reproducible benchmark
+regression, while LTO and PGO did not prove a win in this toolchain/image.
 
 All seven release binaries built inside `zerodeck-blood-dev:0.0.28` with
-`blood build --release <entry> -o <out>` (unstripped, matching `Dockerfile`) at commit
-`7d9749e0f362e85aaae315f41aa2c8997e887351` (previous Blood 0.0.26 measurements shown for reference):
+`blood build --release --opt z <entry> -o <out>` at commit
+`f324d22cb938a060604a3b84cdd12497cda7b5e5` on 2026-12-31 (Linux x86_64, Ubuntu 26.04.1,
+kernel `7.0.0-48-generic`, 2 vCPU, 8,126,108 KiB RAM; unstripped, matching `Dockerfile`):
 
-| Binary | Blood 0.0.28 | Bytes | Blood 0.0.26 (prior) |
-|---|---:|---:|---:|
-| `zerodeckd` | **3.04 MiB** | `3,192,112` | 3.02 MiB |
-| `zerodeckctl` | **3.04 MiB** | `3,185,168` | 2.62 MiB |
-| `zerodeck-release` | **3.70 MiB** | `3,876,128` | 2.39 MiB |
-| `zerodeck-install` | **2.12 MiB** | `2,223,832` | 1.63 MiB |
-| `zerodeck` | **1.30 MiB** | `1,359,672` | 991 KiB |
-| `zerodeck-recover` | **827 KiB** | `846,880` | 426 KiB |
-| `zerodeck-signer` | **747 KiB** | `765,040` | 337 KiB |
+| Binary | Blood 0.0.28 `--opt z` | Bytes |
+|---|---:|---:|
+| `zerodeckd` | **2.10 MiB** | `2,201,320` |
+| `zerodeckctl` | **2.16 MiB** | `2,262,992` |
+| `zerodeck-release` | **2.65 MiB** | `2,777,904` |
+| `zerodeck-install` | **1.52 MiB** | `1,595,624` |
+| `zerodeck` | **0.95 MiB** | `994,504` |
+| `zerodeck-recover` | **593 KiB** | `607,600` |
+| `zerodeck-signer` | **553 KiB** | `566,544` |
 
-Stripping `zerodeckd` changes its size only from `3,192,112` to `3,192,104` bytes. Smoke-profile
-benchmark numbers (`startup`, `idle` with 1 echo plugin, `rpc`) run via `just bench-smoke`;
-capture matched multi-run baselines on the same host/cgroup with `just bench-baseline` (see Method)
-and commit only measured values with their recorded commit, binary digest and host fields.
+`zerodeckd` SHA-256: `c4629227cc4ef8918568bbdf2459dd724ede69d0d85d11a6db1a7d9ca025d76e`.
+With the previous `--release` (`--opt 3`) flags at the same commit, `zerodeckd` was 3,210,176
+bytes and all seven binaries totaled 15,821,000 bytes versus 11,006,488 bytes with `--opt z`.
+
+### Build-flag matrix (B28-E-14)
+
+Method: each variant built all seven release binaries sequentially in `zerodeck-blood-dev:0.0.28`
+on the host above with `BLOOD_JOBS=2` and a fresh per-variant workspace cache seeded from the same
+`v1/pkgs`/`git`/`toolchain` state (2026-12-31, commit `f324d22`). Runtime columns are medians of
+three `zerodeck-bench run --profile smoke --targets zerodeck --scenario all` runs with
+`ZERODECK_BENCH_IDLE_PLUGINS=0` against the variant `zerodeckd`, using the same baseline-built
+`zerodeck-bench` binary. The host is a shared 2-vCPU VPS without a delegated cgroup
+(`cpu_percent=N/A`), and the smoke profile has only 10 RPC samples, so latency/throughput values
+are noisy; finalist choices were confirmed with five quick-profile RPC runs (below).
+
+| Variant | Flags | All-7 build | All-7 bytes | `zerodeckd` bytes | Startup p50 | Idle PSS | Echo p50 | Throughput | Decision |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| baseline | `--release` | 119.1 s | 15,821,000 | 3,210,176 | 125.4 ms | 6,600 KiB | 2.48 ms | 626 req/s | reference (`--release` = `--opt 3`) |
+| LTO thin | `--release --lto thin` | 358.1 s | 16,414,408 | 3,350,200 | 114.2 ms | 6,728 KiB | 2.36 ms | 869 req/s | rejected: 3.0x build, binaries 4-5% larger, no stable runtime win |
+| LTO full | `--release --lto full` | 394.7 s | 15,949,688 | 3,155,664 | 130.6 ms | 6,442 KiB | 2.62 ms | 667 req/s | rejected: 3.3x build, <=1.7% smaller, no runtime win |
+| `--opt 2` | `--release --opt 2` | 197.0 s | 15,273,400 | 3,088,048 | 117.5 ms | 6,448 KiB | 1.69 ms | 699 req/s | rejected: ~3% smaller, slower build, no clear win |
+| `--opt 3` | `--release --opt 3` | 114.1 s | 15,821,000 | 3,210,176 | 120.2 ms | 6,584 KiB | 2.46 ms | 758 req/s | byte-identical to baseline |
+| `--opt s` | `--release --opt s` | 223.7 s | 12,590,328 | 2,540,952 | 123.6 ms | 5,970 KiB | 2.41 ms | 924 req/s | rejected: 20% smaller but quick RPC regresses (below) |
+| `--opt z` | `--release --opt z` | 190.2 s | 11,006,488 | 2,201,320 | 141.1 ms | 5,522 KiB | 2.39 ms | 826 req/s | **adopted**: -30.4% bytes, -14% PSS, no measured RPC regression |
+
+Five-run quick-profile RPC medians confirmed the size flags: baseline (`--opt 3`) / `--opt s` /
+`--opt z` gave `echo_ms_p50` 2.698 / 2.609 / 2.591 ms, `pipeline_echo_ms_p50` 2.840 / 2.976 /
+2.870 ms, and `throughput_rps` 2623 / 2470 / 2561 req/s. `--opt s` shows a ~5% pipeline/throughput
+regression; `--opt z` stays within noise and is faster on ping/echo, so `--opt z` was adopted.
+The CLI also exposes `--opt 0` and `--opt 1`; they are unoptimized debug tiers dominated by
+`--opt 3` and were not release candidates. PGO is exposed by `blood build --pgo=generate|use`, but
+the pinned image lacks both `libclang_rt.profile.a` (instrumented link fails:
+`ld.lld-21: error: cannot open /usr/lib/llvm-21/lib/clang/21/lib/x86_64-pc-linux-gnu/libclang_rt.profile.a`)
+and `llvm-profdata` (required to merge `.profraw` into `.profdata`), so it could not be measured or
+adopted without changing the image.
+
+## Measured baseline (Blood 0.0.28 vs 0.0.26, Linux x86_64)
+
+Measured on 2026-12-31 on the host above in `zerodeck-blood-dev:0.0.28` as uid 1000, using the
+current release `zerodeck-bench` (in-process `pkg/http` transport, `native-pkg-http`), profile
+`quick`, `ZERODECK_BENCH_IDLE_PLUGINS=0`, three runs per row and medians. `cpu_percent` is `N/A`
+(no delegated cgroup); runs were sequential on a shared host, so individual startup/idle/RPC runs
+have host noise (observed startup p50 spread roughly 125-200 ms; one p95 outlier above 750 ms).
+The 0.0.28 daemon is commit `f324d22` (`--release --opt z`, SHA-256
+`c4629227cc4ef8918568bbdf2459dd724ede69d0d85d11a6db1a7d9ca025d76e`); the 0.0.26 daemon is
+`origin/main` commit `8906fe0` built in `zerodeck-blood-dev:0.0.26` with `--release` (SHA-256
+`b764c917caa9e0cc68ed2a9150e3b2eb6f76354ca8ffbc2239a404af2aebe8ac`).
+
+| Metric | 0.0.28 `--opt z` | 0.0.28 baseline `--opt 3` | 0.0.26 (current bench, same harness) | 0.0.26 own `zerodeck-bench` |
+|---|---:|---:|---:|---:|
+| Startup p50 / p95 (ms) | 135.3 / 155.3 | 137.3 / 149.0 | 142.2 / 157.6 | 232.3 / 263.1 |
+| Idle PSS p50 / max (KiB) | 5,608 / 5,608 | 6,516 / 6,516 | 6,330 / 6,330 | 6,358 / 6,358 |
+| `ping_ms` p50 / p95 / p99 | 0.192 / 1.349 / 2.389 | 0.163 / 1.176 / 1.809 | timeout (`/readyz`) | 10.851 / 12.189 / 13.041 |
+| `echo_ms` p50 / p95 / p99 | 2.623 / 4.152 / 5.740 | 2.590 / 3.937 / 4.716 | timeout (`/readyz`) | 17.674 / 19.434 / 20.453 |
+| `pipeline_echo_ms` p50 / p95 / p99 | 2.777 / 5.102 / 6.821 | 2.766 / 3.788 / 4.896 | timeout (`/readyz`) | 19.548 / 22.437 / 23.951 |
+| `throughput_rps` | 2,560 req/s | 2,699 req/s | N/A | 418 req/s |
+| `errors_total` | 0 | 0 | 1 (RPC timeout) | 0 |
+
+The 0.0.26 own-bench column is context only: its `python-stdlib-websocket` transport adapter adds
+~10 ms per ping/echo and is not comparable to the 0.0.28 `native-pkg-http` backend per the bench
+comparability rules. The 0.0.26 daemon does not complete the current bench RPC scenario (the
+current echo fixture/worker host never reaches `/readyz` within 30 s), so 0.0.26 RPC is not
+comparable with the same harness; startup and idle PSS in the third column ran with the same
+`zerodeck-bench` binary and empty plugin directory. With the default `bench-baseline` idle setting
+(`ZERODECK_BENCH_IDLE_PLUGINS=1`), 0.0.28 `--opt z` measured 25,852 KiB idle PSS across 2
+processes (daemon + one echo worker) and `echo_ms_p50` 2.793 ms / `pipeline_echo_ms_p50` 3.234 ms /
+2,257 req/s (three quick runs; startup was noisy at 178.9 ms p50 / 206.9 ms p95).
+
+Build-cache cold rebuild (`CACHE_FORMAT` 43 -> 47 in 0.0.27, kept in 0.0.28): on the same host a
+fresh `f47` cache with only `v1/pkgs`/`git`/`toolchain` populated built `daemon.main --release --opt z`
+in 44.7 s cold and 1.2 s warm (identical bytes, 307 MiB cache), versus 45.8 s cold for the 0.0.26
+daemon in `zerodeck-blood-dev:0.0.26`. Subsequent builds reuse `f47`.
 
 ## Budgets
 
@@ -89,8 +163,8 @@ bounds waiting and queueing, not plugin work. A timed-out Python method still ru
   loopback (no adapter process or JSON-Lines hop), measures RPC latency at the socket, reads PSS
   from `/proc/<pid>/smaps_rollup` over the validated target process tree, and reports CPU only from
   a validated dedicated cgroup v2 `cpu.stat` delta (otherwise `N/A` with a reason, never
-  `ps %cpu`). Always build with `--release`; a debug binary is not comparable. Running inside
-  Docker measures the container, not the host.
+  `ps %cpu`). Always build with `--release --opt z`; a debug binary or a different build-flag
+  variant is not comparable. Running inside Docker measures the container, not the host.
 - `just perf` and `just perf-workload` are compatibility aliases for the smoke benchmark profile
   (`all` and `rpc` respectively). The legacy `deploy/perf/measure.sh` and `workload.py` were
   retired instead of kept as a second implementation: they clocked Python startup inside startup
@@ -107,7 +181,8 @@ bounds waiting and queueing, not plugin work. A timed-out Python method still ru
   so idle PSS covers the validated daemon + worker process tree.
 - `just bench-baseline` captures a comparable baseline under
   `bench/results/baseline-<label>/` (default label is the pinned Blood version) and writes the
-  seven release binary sizes plus SHA-256 digests to `binary-sizes.txt`. The run artifacts include
+  seven release binary sizes plus SHA-256 digests to `binary-sizes.txt`; those binaries use the
+  release flags (`--release --opt z`). The run artifacts include
   host fields (`/proc` kernel/OS/arch/CPUs/memory/hostname), source commit, measured daemon path
   and BLAKE3 binary digest, so results are reproducible. To compare Blood 0.0.26 with 0.0.28, run
   the same recipe on each respective checkout/toolchain image on the same host/cgroup with the
@@ -117,6 +192,10 @@ bounds waiting and queueing, not plugin work. A timed-out Python method still ru
   bench binary, place it under the workspace and set `ZERODECK_BENCH_DAEMON` plus the matching
   `ZERODECK_BENCH_LABEL`/`ZERODECK_BENCH_COMMIT`. Do not copy numbers across hosts or plugin
   counts.
+- Non-gating microbenchmark/profile lanes: `just bench-save [name]` and `just bench-compare
+  [baseline]` wrap `blood bench --save`/`--compare` over the pure `bench_*` functions in
+  `bench/benchmarks.blood`, and `just bench-profile` wraps `blood profile --release --alloc` over a
+  Blood entry. They complement, and never replace, the end-to-end `zerodeck-bench` suite.
 - Budget breaches are reviewed manually from the report; the benchmark suite has no threshold
   gate, no warning/strict environment switch, no composite score and no historical mixing. The
   `ZERODECK_PERF_STRICT` switch belonged to the retired script and is no longer read.

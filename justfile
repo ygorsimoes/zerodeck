@@ -367,7 +367,7 @@ _qualify-release dist tag profile source_sha source_ref release_id run_id run_at
         --scenarios-file "{{ scenarios_file }}" \
         --output "{{ dist }}/release-qualification.json"
 
-# Lint the infrastructure: version pins, tool unit tests, sysroot sync, compose, workflows (actionlint, zizmor), Dockerfile (hadolint)
+# Lint the infrastructure: version pins, sysroot sync, compose, workflows (actionlint, zizmor), Dockerfile (hadolint)
 [group('ci')]
 lint-infra: _toolchain-sync _check-sysroot-sync
     docker compose config --quiet
@@ -492,6 +492,11 @@ bench profile="quick" targets="zerodeck" scenario="all":
 bench-smoke:
     just _bench "smoke" "zerodeck" "all"
 
+# Package only the managed generation archive (archive root: release.json, bin, python, frontend)
+[group('release')]
+dist-managed tag image="zerodeck:runtime":
+    just _dist managed "{{ tag }}" "{{ image }}"
+
 # Capture a comparable baseline (commit, binary digest, host, startup/idle/rpc) under bench/results/baseline-<label>
 [group('release')]
 bench-baseline profile="quick" label="":
@@ -608,6 +613,7 @@ _bench-build:
 _bench profile targets scenario out="bench/results": _bench-build
     #!/usr/bin/env bash
     set -euo pipefail
+    out="{{ out }}"
     mkdir -p "${out}"
     if [[ "{{ native }}" == "true" ]]; then
         if [[ "$(id -u)" -eq 0 ]]; then
@@ -650,7 +656,8 @@ _perf-workload:
 _bench-baseline profile label: _bench-build
     #!/usr/bin/env bash
     set -euo pipefail
-    lbl="${label:-${ZERODECK_BENCH_LABEL:-$(sed -n 's/^BLOOD_VERSION=//p' tools/blood/toolchain.env | head -n1)}}"
+    lbl="{{ label }}"
+    lbl="${lbl:-${ZERODECK_BENCH_LABEL:-$(sed -n 's/^BLOOD_VERSION=//p' tools/blood/toolchain.env | head -n1)}}"
     if [[ -z "${lbl}" ]]; then
         lbl="baseline"
     fi

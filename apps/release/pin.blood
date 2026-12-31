@@ -101,14 +101,11 @@ priv const LITERAL_TAG_FILES: [str; 3] = [
 
 priv const DOCKERFILES: [str; 2] = ["Dockerfile", "tools/blood/Dockerfile"]
 
-priv const DENY_FILES: [str; 7] = [
+priv const DENY_FILES: [str; 4] = [
     "apps/policy/graph_tests.blood",
     "apps/policy/policy_tests.blood",
     "bench/tests/report_tests.blood",
     "packages/runtime/replay/dedup_key.blood",
-    "tools/test-blood-pin.py",
-    "tools/test-fuzz-check.py",
-    "tools/test-test-harness.py",
 ]
 
 priv const PROSE_FILES: [str; 6] = [
@@ -1943,7 +1940,7 @@ priv fn pin_upgrade_notes_and_rewrite(
     stdout_lines.push("  4. Review the `package.lock` diff, then run `zerodeck-release pin sync-licenses --force-hashes`.")
     stdout_lines.push("  5. Migrate release-mandated capabilities and policy: for 0.0.27+ `tls.Tls`, add `Dep { name: \"tls\", source: .Blood, caps: [.Fs] }`, thread `needs { tls.Tls }`, provide `tls.Disabled` at roots/tests, remove the old `http->tls` Grant, and update the policy exception plus `Grant.source`/`Dep.source` validation.")
     stdout_lines.push("  6. Run the gates: `just check-blood`, `just check-policy`, `just lint-infra`, and `just docs-links`.")
-    stdout_lines.push("  7. Re-measure versioned docs and smoke fixtures, then regenerate the badge: `node website/scripts/generate-badge.mjs`.")
+    stdout_lines.push("  7. Re-measure versioned docs and smoke fixtures, then regenerate the badge: `zerodeck-release website badge`.")
     .Ok(PinCommandResult { exit_code: 0u8, stdout: stdout_lines, stderr: stderr_lines.clone() })
 }
 
@@ -2331,6 +2328,9 @@ pub fn pin_run_sync_licenses(root: str, force_hashes: bool) -> Result<PinCommand
             mut_commit_updates += 1u64
         }
         let lock_hash: str = dep.hash.clone()
+        if lock_hash.len() > 0u64 && !lock_hash.starts_with("blake3:") {
+            return .Err("${PACKAGE_LOCK_REL} ${dep.name} hash must start with 'blake3:': '${lock_hash}'")
+        }
         let recorded_opt: Option<str> = pin_json_str_field(mut_entry.clone(), "hash".clone())
         let recorded_display: str = match recorded_opt.clone() {
             .Some(v) => v,

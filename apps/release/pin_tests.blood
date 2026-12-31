@@ -150,9 +150,6 @@ priv fn pt_make_upgrade_fixture(root: str) -> str needs { std.sys.Fs, std.test.A
     pt_write(root.clone(), "apps/policy/policy_tests.blood".clone(), "refs/tags/v${PT_OLD_VERSION}\n")
     pt_write(root.clone(), "bench/tests/report_tests.blood".clone(), "blood ${PT_OLD_VERSION}\n")
     pt_write(root.clone(), "packages/runtime/replay/dedup_key.blood".clone(), "Blood ${PT_OLD_VERSION}\n")
-    pt_write(root.clone(), "tools/test-blood-pin.py".clone(), "# Blood ${PT_OLD_VERSION}\n")
-    pt_write(root.clone(), "tools/test-fuzz-check.py".clone(), "# Blood ${PT_OLD_VERSION}\n")
-    pt_write(root.clone(), "tools/test-test-harness.py".clone(), "# Blood ${PT_OLD_VERSION}\n")
     pt_write(root.clone(), "notes/audit.md".clone(), "Blood ${PT_OLD_VERSION}\n")
     pt_write(root.clone(), "package.lock".clone(), "ref: \"refs/tags/v${PT_OLD_VERSION}\"\n")
     let sums_rel: str = "SHA256SUMS.new.txt"
@@ -747,14 +744,11 @@ test "pin upgrade: rewrites pin workspace and allowlist only" {
         defer std.r#test.TempDir.close_quiet(move td)
         let root: str = std.r#test.TempDir.path(td).clone()
         let sums: str = pt_make_upgrade_fixture(root.clone())
-        let deny_rels: [str; 8] = [
+        let deny_rels: [str; 5] = [
             "apps/policy/graph_tests.blood".clone(),
             "apps/policy/policy_tests.blood".clone(),
             "bench/tests/report_tests.blood".clone(),
             "packages/runtime/replay/dedup_key.blood".clone(),
-            "tools/test-blood-pin.py".clone(),
-            "tools/test-fuzz-check.py".clone(),
-            "tools/test-test-harness.py".clone(),
             "notes/audit.md".clone(),
         ]
         let before_deny: Vec<str> = pt_snapshot(root.clone(), deny_rels.clone())
@@ -830,7 +824,7 @@ test "pin upgrade: rewrites pin workspace and allowlist only" {
             "just check-blood".clone(),
             "just check-policy".clone(),
             "just lint-infra".clone(),
-            "website/scripts/generate-badge.mjs".clone(),
+            "zerodeck-release website badge".clone(),
         ] {
             assert output.contains(step)
         }
@@ -1084,5 +1078,22 @@ test "pin sync-licenses: hash mismatch fails closed unless forced" {
             .None => "".clone(),
         }
         assert source.contains("at commit ${PT_NEW_COMMIT}")
+    }
+}
+
+test "pin sync-licenses: rejects non-blake3 hash prefix" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gateway_fetch.LiteralResolver, tls_native.DisabledTls } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-pin-sync-bad-prefix")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td).clone()
+        let bad_hash: str = "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        pt_make_license_fixture(root.clone(), bad_hash)
+        let before: str = pt_read(root.clone(), "package-licenses.json".clone())
+        let result = pt_cli(root.clone(), "sync-licenses".clone(), ["--force-hashes".clone()])
+        assert result.exit_code != 0u8
+        let err: str = pt_stderr(result)
+        assert err.contains("html")
+        assert err.contains("blake3:")
+        assert pt_read(root.clone(), "package-licenses.json".clone()) == before
     }
 }

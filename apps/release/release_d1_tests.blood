@@ -214,6 +214,13 @@ test "D1 docs-links valid fixture ignores code comments caches and absolute URLs
             }
             .Err(err) => std.test.fail_msg("docs-links broken path: ${err}"),
         }
+        // Percent-encoded fragment decodes before matching anchors.
+        d1_write_text("${root}/docs/guide.md", "# Guide\n\n## Install\n\n## Q&A Section\n\n[Back](../README.md)\n")
+        d1_write_text("${root}/README.md", "# Fixture\n\n[Install](docs/guide.md#%69nstall)\n[Install again](docs/guide.md#install)\n")
+        match check_docs_links(root.clone(), Vec.new<str>()) {
+            .Ok(report) => assert report.failures.len() == 0u64,
+            .Err(err) => std.test.fail_msg("docs-links percent-decoded anchor: ${err}"),
+        }
         // Broken anchor.
         d1_write_text("${root}/README.md", "# Fixture\n\n[Missing heading](docs/guide.md#uninstall)\n")
         match check_docs_links(root.clone(), Vec.new<str>()) {

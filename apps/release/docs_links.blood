@@ -664,6 +664,17 @@ priv fn dl_split_url(raw: str) -> (bool, str, str) {
     (false, path, fragment)
 }
 
+priv fn dl_cached_anchors(path: str, mut cache: Vec<(str, Vec<str>)>) -> Vec<str> needs { std.sys.Fs } {
+    for entry in cache.view_of() {
+        if entry.0 == path {
+            return entry.1.clone()
+        }
+    }
+    let anchors: Vec<str> = dl_anchors_for_file(path.clone())
+    cache.push((path.clone(), anchors.clone()))
+    anchors
+}
+
 /// Checks relative links, local anchors and required files under `root`.
 pub fn check_docs_links(root_in: str, required: [str]) -> Result<DocsLinksReport, str> needs { std.sys.Fs } {
     let root: str = try {
@@ -686,6 +697,7 @@ pub fn check_docs_links(root_in: str, required: [str]) -> Result<DocsLinksReport
         }
     }
     let sources: Vec<str> = []
+    let anchor_cache: Vec<(str, Vec<str>)> = []
     dl_collect_markdown(root.clone(), root.clone(), "", mut sources)?
     for source in sources {
         let text_res: Result<str, str> = try {
@@ -729,8 +741,9 @@ pub fn check_docs_links(root_in: str, required: [str]) -> Result<DocsLinksReport
                 continue
             }
             if fragment.len > 0u64 && dl_is_markdown(destination.clone()) {
-                let anchors: Vec<str> = dl_anchors_for_file(destination.clone())
-                if dl_index_of_str(anchors.view_of(), fragment.clone()) is .None {
+                let decoded_fragment: str = dl_percent_decode(fragment.clone())
+                let anchors: Vec<str> = dl_cached_anchors(destination.clone(), mut anchor_cache)
+                if dl_index_of_str(anchors.view_of(), decoded_fragment) is .None {
                     failures.push("broken anchor: ${source}:${reference.line}: ${reference.raw}")
                 }
             }

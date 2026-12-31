@@ -1,4 +1,6 @@
 ---
+import BrandMark from '@/components/BrandMark.astro';
+import RoughUnderline from '@/components/RoughUnderline.astro';
 import Layout from '@/layouts/Layout.astro';
 import { readBloodToolchain } from '@/lib/blood-version';
 import { BUILD_FROM_MAIN_COMMAND, DEV_SCRIPT_URL } from '@/lib/install';
@@ -26,61 +28,73 @@ const facts = [
   { label: 'Decky subset tested', href: compatibilityMatrix },
 ];
 
+const sectionTabs = [
+  { id: 'overview', label: 'overview', href: '#overview' },
+  { id: 'quickstart', label: 'quick start', href: '#quickstart' },
+  { id: 'why-zerodeck', label: 'why zerodeck', href: '#why-zerodeck' },
+  { id: 'how-it-works', label: 'how it works', href: '#how-it-works' },
+];
+
 function renderDescription(text: string): string {
   return text.replace(
     /`([^`]+)`/g,
-    '<code class="rounded bg-fd-muted px-1 py-0.5 font-mono text-[0.9em] text-fd-foreground">$1</code>',
+    '<code class="border border-fd-border bg-fd-muted px-1 py-0.5 font-mono text-[0.88em] text-fd-foreground">$1</code>',
   );
 }
 
 const features = [
   {
+    index: '01',
     title: 'Native core',
     description:
       'One Blood daemon built on `std` and `pkg/http` — no bundled interpreter in the core.',
     href: wireProtocol,
     linkLabel: 'Wire protocol',
-    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/></svg>`,
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><rect x="7" y="7" width="10" height="10"/><path d="M9 3v4M15 3v4M9 17v4M15 17v4M3 9h4M3 15h4M17 9h4M17 15h4"/></svg>`,
   },
   {
+    index: '02',
     title: 'Decky compatibility',
     description:
       'Runs the tested subset of Decky plugin manifests, ESM and legacy frontend bundles, and Python backends. The compatibility matrix lists what works today and what is still partial.',
     href: compatibilityMatrix,
     linkLabel: 'Compatibility matrix',
-    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2v6M15 2v6M7 8h10v4a5 5 0 0 1-10 0V8Z"/><path d="M12 17v5"/></svg>`,
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M9 2v6M15 2v6M6 8h12v5H6z"/><path d="M12 13v9"/></svg>`,
   },
   {
+    index: '03',
     title: 'Hardened by default',
     description:
       'Path jails, atomic writes, verified downloads, signed updates and privilege drop.',
     href: threatModel,
     linkLabel: 'Threat model',
-    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 4.5 6v5.5c0 4.4 3.1 8.1 7.5 9.5 4.4-1.4 7.5-5.1 7.5-9.5V6L12 3Z"/><path d="m9 12 2 2 4-4"/></svg>`,
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M12 3 4.5 6v6L12 21l7.5-9V6L12 3Z"/><path d="m8.5 11.5 2.5 2.5 4.5-4.5"/></svg>`,
   },
   {
+    index: '04',
     title: 'Fast and small',
-    description:
-      `Pre-Blood baseline (macOS arm64): 62 ms p95 startup and 9.4 MiB idle memory. The current Blood ${readBloodToolchain()} Linux x86_64 release binary is 3.0 MiB. The performance budgets document the scope, measurements and how to reproduce them.`,
+    description: `Pre-Blood baseline (macOS arm64): 62 ms p95 startup and 9.4 MiB idle memory. The current Blood ${readBloodToolchain()} Linux x86_64 release binary is 3.0 MiB. The performance budgets document the scope, measurements and how to reproduce them.`,
     href: performanceBudgets,
     linkLabel: 'Performance budgets',
-    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4.5 13.5H11l-1 8.5 8.5-11.5H12l1-8.5Z"/></svg>`,
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M13 2 4.5 13.5H11l-1 8.5 8.5-11.5H12l1-8.5Z"/></svg>`,
   },
   {
+    index: '05',
     title: 'MIT, clean-room',
     description:
       'Built from public protocols and plugin contracts; no Decky Loader code is copied.',
     href: 'https://github.com/ygorsimoes/zerodeck/blob/main/LICENSE',
     linkLabel: 'MIT license',
-    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9l-6-6Z"/><path d="M14 3v6h6"/><path d="m9 15 2 2 4-4"/></svg>`,
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M14 3H5v18h14V8l-5-5Z"/><path d="M14 3v5h5"/><path d="m9 15 2 2 4-4"/></svg>`,
   },
   {
+    index: '06',
     title: 'Signed updates',
     description:
       'Monotonic signed channels with explicit upgrades, version pinning and offline rollback.',
     href: previewDescriptors,
     linkLabel: 'Preview descriptors',
-    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3M14 9l3 3"/></svg>`,
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><rect x="4" y="11" width="8" height="8"/><path d="m12 12 8-8M17 7l3 3"/></svg>`,
   },
 ];
 
@@ -112,44 +126,56 @@ const steps = [
 >
   <div class="zd-landing flex-1 overflow-x-clip">
     <section
-      class="zd-hero relative isolate mx-auto max-w-6xl px-5 pb-16 pt-8 sm:px-6 sm:pb-24 sm:pt-14 lg:pt-20"
+      id="overview"
+      class="zd-hero mx-auto max-w-6xl px-5 pb-14 pt-12 sm:px-6 sm:pb-20 sm:pt-16 lg:pt-20"
     >
-      <div class="zd-hero-glow" aria-hidden="true"></div>
-      <div class="relative z-10 mx-auto max-w-4xl text-center">
-        <p class="zd-badge">
-          <span class="zd-badge-dot" aria-hidden="true"></span>
-          NATIVE · SIGNED UPDATES · MIT
-        </p>
-        <h1
-          class="mt-6 text-balance text-[2.5rem] font-bold leading-[1.05] tracking-[-0.04em] text-fd-foreground sm:text-6xl lg:text-7xl"
-        >
-          <span class="text-fd-primary">A stupidly fast</span>{' '}<br />
-          plugin loader for Steam Deck.
+      <div class="max-w-3xl text-left">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="zd-tag-crimson">[pre-alpha]</span>
+          <span class="zd-tag-outline">[native]</span>
+          <span class="zd-tag-outline">[signed updates]</span>
+          <span class="zd-tag-outline">[mit]</span>
+        </div>
+
+        <div class="mt-6">
+          <BrandMark size="hero" />
+        </div>
+
+        <h1 class="zd-hero-title mt-7">
+          <span class="zd-highlight">A stupidly fast</span>{' '}plugin loader for Steam Deck.
         </h1>
-        <p
-          class="mx-auto mt-6 max-w-2xl text-pretty text-base leading-7 text-fd-muted-foreground sm:text-lg sm:leading-8"
-        >
-          A plugin loader for Steam Deck. Its core is written in
+
+        <p class="mt-6 max-w-2xl text-pretty text-sm leading-7 text-fd-muted-foreground sm:text-[0.95rem] sm:leading-8">
+          a plugin loader for steam deck. its core is written in{' '}
           <a
-            class="font-medium text-fd-primary underline underline-offset-2"
+            class="text-fd-primary underline decoration-[var(--zd-accent)] underline-offset-4 hover:text-fd-foreground"
             href={architectureOverview}>{bloodLabel}</a
           >, a compact systems language for native binaries, with signed updates and isolated
-          plugins. It runs the tested subset of the Decky plugin ecosystem — see the
+          plugins. it runs the tested subset of the decky plugin ecosystem — see the{' '}
           <a
-            class="font-medium text-fd-primary underline underline-offset-2"
+            class="text-fd-primary underline decoration-[var(--zd-accent)] underline-offset-4 hover:text-fd-foreground"
             href={compatibilityMatrix}>compatibility matrix</a
           > for what works today.
         </p>
-        <div class="mt-8 flex flex-col justify-center gap-3 sm:flex-row">
+
+        <p class="zd-status-line mt-6">
+          <span class="zd-status-bang" aria-hidden="true">!</span>
+          <span>
+            no blood-era release has been published yet; legacy pre-blood{' '}
+            <code class="text-fd-foreground">v0.1.x</code> builds are historical only.
+          </span>
+        </p>
+
+        <div class="mt-8 flex flex-col gap-3 sm:flex-row sm:items-center">
           <a href={steamDeckGuide} class="zd-button zd-button-primary">
             Get started
             <svg
               viewBox="0 0 20 20"
               fill="none"
               stroke="currentColor"
-              stroke-width="1.75"
-              stroke-linecap="round"
-              stroke-linejoin="round"
+              stroke-width="2"
+              stroke-linecap="square"
+              stroke-linejoin="miter"
               aria-hidden="true"
               class="h-4 w-4"
             >
@@ -158,28 +184,48 @@ const steps = [
           </a>
           <a href={docsHome} class="zd-button zd-button-secondary">Documentation</a>
         </div>
-        <p class="mt-4 text-sm text-fd-muted-foreground">
-          <a href="#quickstart" class="zd-inline-link font-medium">
+
+        <p class="mt-3 text-xs text-fd-muted-foreground lowercase">
+          <a href="#quickstart" class="zd-inline-link">
             Jump to the build-from-main command <span aria-hidden="true">↓</span>
           </a>
         </p>
+
         <ul
-          class="mx-auto mt-8 flex max-w-2xl flex-wrap items-center justify-center gap-x-6 gap-y-2 text-base text-fd-muted-foreground"
+          class="mt-8 flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-fd-border pt-5 text-xs text-fd-muted-foreground lowercase"
           aria-label="Project facts"
         >
-          {facts.map((fact) => (
-            <li class="flex items-center gap-2">
-              <span class="zd-stat-mark" aria-hidden="true"></span>
+          {facts.map((fact, idx) => (
+            <li class="flex items-center gap-3">
+              {idx > 0 && <span class="zd-sep" aria-hidden="true">|</span>}
               {fact.href ? (
                 <a
-                  class="underline decoration-fd-muted-foreground/50 underline-offset-2 hover:text-fd-foreground"
+                  class="inline-flex min-h-7 items-center underline decoration-fd-border underline-offset-4 hover:text-fd-foreground hover:decoration-[var(--zd-accent)]"
                   href={fact.href}
                 >
                   {fact.label}
                 </a>
               ) : (
-                fact.label
+                <span>{fact.label}</span>
               )}
+            </li>
+          ))}
+        </ul>
+      </div>
+
+      <div class="zd-section-tabs mt-12 border-b border-fd-border" role="region" aria-label="Page sections">
+        <ul class="flex flex-wrap items-center gap-x-6 gap-y-1">
+          {sectionTabs.map((tab, idx) => (
+            <li>
+              <a
+                href={tab.href}
+                class="zd-section-tab"
+                data-section-tab={tab.id}
+                aria-current={idx === 0 ? 'location' : undefined}
+              >
+                <span>{tab.label}</span>
+                <RoughUnderline variant={idx % 2 === 0 ? 'a' : 'b'} class="zd-tab-underline" />
+              </a>
             </li>
           ))}
         </ul>
@@ -192,71 +238,38 @@ const steps = [
       class="mx-auto max-w-6xl px-5 pb-16 sm:px-6 sm:pb-24"
     >
       <div
-        class="zd-quickstart grid gap-8 rounded-3xl border border-fd-border p-6 shadow-[var(--zd-shadow-card)] sm:p-8 lg:grid-cols-[minmax(0,0.85fr)_minmax(0,1.15fr)] lg:items-center lg:gap-10 lg:p-10"
+        class="grid gap-8 border border-fd-border bg-fd-card p-6 sm:p-8 lg:grid-cols-[minmax(0,0.85fr)_minmax(0,1.15fr)] lg:items-start lg:gap-10 lg:p-10"
       >
         <div class="min-w-0">
-          <p class="zd-eyebrow">Quick start</p>
+          <p class="zd-eyebrow">// quick start</p>
           <h2
             id="quickstart-title"
-            class="mt-3 text-balance text-2xl font-bold tracking-[-0.03em] text-fd-foreground sm:text-3xl"
+            class="mt-3 text-balance text-xl font-bold uppercase tracking-[-0.01em] text-fd-foreground sm:text-2xl"
           >
             Build from main (pre-release)
           </h2>
-          <p class="mt-3 text-pretty text-base leading-7 text-fd-muted-foreground">
-            <strong class="font-medium text-fd-foreground">No Blood-era ZeroDeck release has been published yet; legacy pre-Blood v0.1.x builds are historical only.</strong>
-            Open <strong class="font-medium text-fd-foreground">Konsole</strong> in Desktop Mode as your
+          <p class="mt-3 text-pretty text-sm leading-7 text-fd-muted-foreground">
+            <strong class="font-bold text-fd-foreground">No Blood-era ZeroDeck release has been published yet; legacy pre-Blood v0.1.x builds are historical only.</strong>{' '}
+            Open <strong class="font-bold text-fd-foreground">Konsole</strong> in Desktop Mode as your
             normal desktop user and run the checked-in dev script to clone main, build and start
-            ZeroDeck. Stop Decky Loader first — both use
-            <code class="font-mono text-fd-foreground">127.0.0.1:1337</code>.
+            ZeroDeck. Stop Decky Loader first — both use{' '}
+            <code class="text-fd-foreground">127.0.0.1:1337</code>.
           </p>
-          <ul class="mt-5 space-y-2.5 text-base leading-7 text-fd-muted-foreground">
+          <ul class="mt-5 space-y-2.5 text-sm leading-6 text-fd-muted-foreground">
             <li class="flex gap-2.5">
-              <svg
-                viewBox="0 0 20 20"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.75"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                aria-hidden="true"
-                class="mt-1 h-3.5 w-3.5 shrink-0 text-fd-primary"
-              >
-                <path d="m4 10.5 4 4 8-9"></path>
-              </svg>
-              <span>Builds from source with a compiler toolchain or Docker; on stock SteamOS without either, use a prebuilt bundle (never disable <code>steamos-readonly</code>).</span>
+              <span class="shrink-0 font-bold text-fd-primary" aria-hidden="true">+</span>
+              <span>Builds from source with a compiler toolchain or Docker; on stock SteamOS without either, use a prebuilt bundle (never disable <code class="text-fd-foreground">steamos-readonly</code>).</span>
             </li>
             <li class="flex gap-2.5">
-              <svg
-                viewBox="0 0 20 20"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.75"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                aria-hidden="true"
-                class="mt-1 h-3.5 w-3.5 shrink-0 text-fd-primary"
-              >
-                <path d="m4 10.5 4 4 8-9"></path>
-              </svg>
-              <span>Needs no root and keeps plugins, settings, data, logs and binaries in ./.dev-home.</span>
+              <span class="shrink-0 font-bold text-fd-primary" aria-hidden="true">+</span>
+              <span>Needs no root and keeps plugins, settings, data, logs and binaries in <code class="text-fd-foreground">./.dev-home</code>.</span>
             </li>
             <li class="flex gap-2.5">
-              <svg
-                viewBox="0 0 20 20"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.75"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                aria-hidden="true"
-                class="mt-1 h-3.5 w-3.5 shrink-0 text-fd-primary"
-              >
-                <path d="m4 10.5 4 4 8-9"></path>
-              </svg>
+              <span class="shrink-0 font-bold text-fd-primary" aria-hidden="true">+</span>
               <span>Pre-alpha: HTTP/WS endpoints work without Steam, while the native QAM tab requires Steam CEF debugging and physical verification; the overlay is the fallback.</span>
             </li>
           </ul>
-          <div class="mt-6 flex flex-wrap gap-x-5 gap-y-2 text-sm font-medium">
+          <div class="mt-6 flex flex-wrap gap-x-6 gap-y-2 text-xs lowercase">
             <a href={steamDeckGuide} class="zd-inline-link">
               Read the Steam Deck guide <span aria-hidden="true">→</span>
             </a>
@@ -268,17 +281,15 @@ const steps = [
 
         <div class="zd-terminal min-w-0">
           <div class="zd-terminal-bar">
-            <span class="flex items-center gap-2 text-xs text-fd-muted-foreground">
-              <span class="zd-terminal-dots" aria-hidden="true">
-                <span></span><span></span><span></span>
-              </span>
-              <span class="font-mono uppercase tracking-[0.14em]">Konsole · Desktop Mode</span>
+            <span class="flex items-center gap-2 text-xs text-fd-muted-foreground uppercase tracking-[0.08em]">
+              <span class="text-fd-primary" aria-hidden="true">■</span>
+              <span>konsole · desktop mode</span>
             </span>
             <a
               href={DEV_SCRIPT_URL}
-              class="font-mono text-xs text-fd-muted-foreground underline underline-offset-2 hover:text-fd-foreground"
+              class="text-xs text-fd-muted-foreground lowercase underline underline-offset-4 hover:text-fd-foreground"
             >
-              dev
+              scripts/dev
             </a>
           </div>
           <div class="p-4 sm:p-5">
@@ -298,13 +309,13 @@ const steps = [
                   fill="none"
                   stroke="currentColor"
                   stroke-width="1.75"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
+                  stroke-linecap="square"
+                  stroke-linejoin="miter"
                   aria-hidden="true"
                   class="h-4 w-4"
                 >
-                  <rect x="7" y="7" width="9" height="9" rx="2"></rect>
-                  <path d="M13 7V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2"></path>
+                  <rect x="7" y="7" width="9" height="9"></rect>
+                  <path d="M13 7V4H4v9h3"></path>
                 </svg>
                 <span data-copy-label>Copy command</span>
               </button>
@@ -314,8 +325,8 @@ const steps = [
                   >checked-in build script</a
                 >.
               </span>
-              <span class="text-xs text-fd-muted-foreground">
-                Builds from main, needs no sudo and runs on loopback.
+              <span class="text-xs text-fd-muted-foreground lowercase">
+                no sudo · loopback only
               </span>
               <span class="sr-only" role="status" aria-live="polite" data-copy-status></span>
             </div>
@@ -329,29 +340,37 @@ const steps = [
       aria-labelledby="features-title"
       class="mx-auto max-w-6xl px-5 pb-16 sm:px-6 sm:pb-24"
     >
-      <div class="mx-auto max-w-2xl text-center">
-        <p class="zd-eyebrow">Why ZeroDeck</p>
+      <div class="max-w-2xl">
+        <p class="zd-eyebrow">// why zerodeck</p>
         <h2
           id="features-title"
-          class="mt-3 text-balance text-3xl font-bold tracking-[-0.03em] text-fd-foreground sm:text-4xl"
+          class="mt-3 text-balance text-2xl font-bold uppercase tracking-[-0.015em] text-fd-foreground sm:text-3xl"
         >
           A smaller core, with the guardrails built in.
         </h2>
-        <p class="mt-4 text-pretty text-fd-muted-foreground">
-          Runs Decky plugins on a native Blood core, without copying Decky Loader code.
+        <p class="mt-3 text-pretty text-sm leading-7 text-fd-muted-foreground lowercase">
+          runs decky plugins on a native blood core, without copying decky loader code.
         </p>
       </div>
-      <ul class="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+      <ul class="mt-8 grid gap-px border border-fd-border bg-fd-border sm:grid-cols-2 lg:grid-cols-3">
         {features.map((feature) => (
           <li class="zd-feature-card">
-            <div class="zd-feature-icon">
-              <Fragment set:html={feature.icon} />
+            <div class="flex items-center justify-between">
+              <div class="zd-feature-icon">
+                <Fragment set:html={feature.icon} />
+              </div>
+              <span class="text-xs font-bold tracking-[0.08em] text-fd-muted-foreground">
+                [{feature.index}]
+              </span>
             </div>
-            <h3 class="mt-5 text-lg font-semibold tracking-[-0.01em] text-fd-foreground">
+            <h3 class="mt-5 text-base font-bold uppercase tracking-[0.02em] text-fd-foreground">
               {feature.title}
             </h3>
-            <p class="mt-2 text-base leading-7 text-fd-muted-foreground" set:html={renderDescription(feature.description)} />
-            <a class="zd-inline-link mt-3 text-sm font-medium" href={feature.href}>
+            <p
+              class="mt-2 text-sm leading-6 text-fd-muted-foreground"
+              set:html={renderDescription(feature.description)}
+            />
+            <a class="zd-inline-link mt-auto pt-4 text-xs lowercase" href={feature.href}>
               {feature.linkLabel} <span aria-hidden="true">→</span>
             </a>
           </li>
@@ -362,37 +381,40 @@ const steps = [
     <section
       id="how-it-works"
       aria-labelledby="how-title"
-      class="mx-auto max-w-6xl px-5 pb-20 sm:px-6 sm:pb-28"
+      class="mx-auto max-w-6xl px-5 pb-20 sm:px-6 sm:pb-24"
     >
-      <div class="zd-how rounded-3xl border border-fd-border p-6 sm:p-8 lg:p-10">
+      <div class="border border-fd-border bg-fd-card p-6 sm:p-8 lg:p-10">
         <div class="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
           <div class="max-w-2xl">
+            <p class="zd-eyebrow">// workflow</p>
             <h2
               id="how-title"
-              class="text-balance text-2xl font-bold tracking-[-0.03em] text-fd-foreground sm:text-3xl"
+              class="mt-2 text-balance text-2xl font-bold uppercase tracking-[-0.015em] text-fd-foreground sm:text-3xl"
             >
               How it works
             </h2>
-            <p class="mt-3 text-pretty text-base leading-7 text-fd-muted-foreground">
+            <p class="mt-3 text-pretty text-sm leading-7 text-fd-muted-foreground">
               Signed installs, isolated plugin workers and offline rollback are part of the core
               design — not an add-on.
             </p>
           </div>
-          <div class="flex shrink-0 flex-wrap gap-x-5 gap-y-1">
-            <a href={steamDeckGuide} class="zd-inline-link text-sm font-medium">
+          <div class="flex shrink-0 flex-wrap gap-x-5 gap-y-1 text-xs lowercase">
+            <a href={steamDeckGuide} class="zd-inline-link">
               Read the full guide <span aria-hidden="true">→</span>
             </a>
-            <a href={compatibilityMatrix} class="zd-inline-link text-sm font-medium">
+            <a href={compatibilityMatrix} class="zd-inline-link">
               Compatibility matrix <span aria-hidden="true">→</span>
             </a>
           </div>
         </div>
-        <ol class="mt-8 grid gap-6 md:grid-cols-3">
+        <ol class="mt-8 grid gap-px border border-fd-border bg-fd-border md:grid-cols-3">
           {steps.map((step) => (
-            <li class="min-w-0">
+            <li class="min-w-0 bg-fd-background p-6">
               <span class="zd-step-number" aria-hidden="true">{step.number}</span>
-              <h3 class="mt-4 text-base font-semibold text-fd-foreground">{step.title}</h3>
-              <p class="mt-2 text-base leading-7 text-fd-muted-foreground">{step.description}</p>
+              <h3 class="mt-4 text-sm font-bold uppercase tracking-[0.02em] text-fd-foreground">
+                {step.title}
+              </h3>
+              <p class="mt-2 text-sm leading-6 text-fd-muted-foreground">{step.description}</p>
             </li>
           ))}
         </ol>
@@ -418,6 +440,27 @@ const steps = [
       if (fallback instanceof HTMLElement && fallback.hasAttribute('data-copy-fallback')) {
         fallback.hidden = true;
       }
+    }
+  }
+
+  function initSectionTabs() {
+    const tabs = Array.from(document.querySelectorAll<HTMLAnchorElement>('[data-section-tab]'));
+    if (tabs.length === 0) return;
+
+    const setActive = (id: string) => {
+      for (const tab of tabs) {
+        if (tab.dataset.sectionTab === id) tab.setAttribute('aria-current', 'location');
+        else tab.removeAttribute('aria-current');
+      }
+    };
+
+    for (const tab of tabs) {
+      if (tab.dataset.tabBound === 'true') continue;
+      tab.dataset.tabBound = 'true';
+      tab.addEventListener('click', () => {
+        const id = tab.dataset.sectionTab;
+        if (id) setActive(id);
+      });
     }
   }
 
@@ -470,84 +513,79 @@ const steps = [
   }
 
   revealCopyButtons();
-  document.addEventListener('astro:page-load', revealCopyButtons);
+  initSectionTabs();
+  document.addEventListener('astro:page-load', () => {
+    revealCopyButtons();
+    initSectionTabs();
+  });
 </script>
 
 <style>
-  .zd-hero-glow {
-    position: absolute;
-    inset: -6rem 0 auto;
-    z-index: -1;
-    height: 34rem;
-    pointer-events: none;
-    background:
-      radial-gradient(
-        40rem 22rem at 50% 24%,
-        color-mix(in oklab, var(--zd-accent) 16%, transparent),
-        transparent 70%
-      ),
-      radial-gradient(
-        26rem 18rem at 84% 8%,
-        color-mix(in oklab, var(--zd-accent) 8%, transparent),
-        transparent 72%
-      );
-    filter: blur(2px);
-  }
-
-  .zd-hero-glow::after {
-    position: absolute;
-    inset: 4rem 12% 0;
-    content: '';
-    background-image:
-      linear-gradient(
-        to right,
-        color-mix(in oklab, var(--color-fd-border) 70%, transparent) 1px,
-        transparent 1px
-      ),
-      linear-gradient(
-        to bottom,
-        color-mix(in oklab, var(--color-fd-border) 70%, transparent) 1px,
-        transparent 1px
-      );
-    background-size: 3rem 3rem;
-    mask-image: radial-gradient(ellipse at center, black, transparent 72%);
-    opacity: 0.4;
-  }
-
-  .zd-badge {
-    display: inline-flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: center;
-    gap: 0.5rem;
-    max-width: 100%;
-    padding: 0.4rem 0.85rem;
-    font-size: 0.6875rem;
-    font-weight: 650;
-    line-height: 1.4;
-    letter-spacing: 0.09em;
+  .zd-hero-title {
+    font-family: var(--zd-font-mono);
+    font-size: clamp(1.75rem, 1.15rem + 2.2vw, 2.85rem);
+    font-weight: 700;
+    line-height: 1.25;
+    letter-spacing: -0.025em;
     color: var(--color-fd-foreground);
-    text-transform: uppercase;
     text-wrap: balance;
-    background: color-mix(in oklab, var(--zd-accent) 10%, var(--color-fd-card));
-    border: 1px solid color-mix(in oklab, var(--zd-accent) 30%, var(--color-fd-border));
-    border-radius: 999px;
   }
 
-  .zd-badge-dot {
-    width: 0.45rem;
-    height: 0.45rem;
-    background: var(--color-fd-primary);
-    border-radius: 999px;
-    box-shadow: 0 0 0 4px color-mix(in oklab, var(--zd-accent) 18%, transparent);
+  .zd-status-line {
+    display: flex;
+    align-items: baseline;
+    gap: 0.65rem;
+    padding: 0.65rem 0.85rem;
+    font-size: 0.78rem;
+    line-height: 1.55;
+    color: var(--color-fd-muted-foreground);
+    background: var(--color-fd-card);
+    border-left: 3px solid var(--zd-accent);
   }
 
-  .zd-stat-mark {
-    width: 0.28rem;
-    height: 0.28rem;
-    background: var(--color-fd-primary);
-    border-radius: 999px;
-    opacity: 0.85;
+  .zd-status-bang {
+    flex-shrink: 0;
+    font-weight: 700;
+    color: var(--color-fd-primary);
+  }
+
+  .zd-section-tab {
+    position: relative;
+    display: inline-flex;
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: center;
+    min-height: 2.75rem;
+    padding-inline: 0.1rem;
+    font-size: 0.8rem;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    text-decoration: none;
+    color: var(--color-fd-muted-foreground);
+    transition: color 120ms ease;
+  }
+
+  .zd-section-tab:hover {
+    color: var(--color-fd-foreground);
+  }
+
+  .zd-section-tab[aria-current='location'] {
+    color: var(--color-fd-foreground);
+  }
+
+  .zd-tab-underline {
+    position: absolute;
+    right: 0;
+    bottom: 0.15rem;
+    left: 0;
+    width: 100%;
+    height: 0.5rem;
+    opacity: 0;
+  }
+
+  .zd-section-tab[aria-current='location'] .zd-tab-underline {
+    opacity: 1;
   }
 
   .zd-button {
@@ -555,29 +593,25 @@ const steps = [
     align-items: center;
     justify-content: center;
     gap: 0.5rem;
-    min-height: 3rem;
-    padding: 0.7rem 1.25rem;
-    font-size: 0.9375rem;
-    font-weight: 600;
+    min-height: 2.85rem;
+    padding: 0.65rem 1.25rem;
+    font-size: 0.875rem;
+    font-weight: 700;
     line-height: 1.2;
+    text-transform: lowercase;
     text-decoration: none;
     border: 1px solid transparent;
-    border-radius: var(--zd-radius-md);
+    border-radius: 0;
     transition:
-      background-color 150ms ease,
-      border-color 150ms ease,
-      color 150ms ease,
-      transform 150ms ease;
-  }
-
-  .zd-button:hover {
-    transform: translateY(-1px);
+      background-color 120ms ease,
+      border-color 120ms ease,
+      color 120ms ease;
   }
 
   .zd-button-primary {
     color: var(--color-fd-primary-foreground);
     background: var(--color-fd-primary);
-    box-shadow: 0 10px 28px -16px color-mix(in oklab, var(--color-fd-primary) 80%, transparent);
+    border-color: var(--color-fd-primary);
   }
 
   .zd-button-primary:hover {
@@ -586,39 +620,31 @@ const steps = [
 
   .zd-button-secondary {
     color: var(--color-fd-foreground);
-    background: color-mix(in oklab, var(--color-fd-card) 84%, transparent);
+    background: var(--color-fd-card);
     border-color: var(--color-fd-control-border);
-    backdrop-filter: blur(8px);
   }
 
   .zd-button-secondary:hover {
     background: var(--color-fd-accent);
-    border-color: color-mix(in oklab, var(--zd-accent) 40%, var(--color-fd-control-border));
+    border-color: var(--zd-accent);
   }
 
   .zd-button:focus-visible,
   .zd-inline-link:focus-visible,
   .zd-copy-button:focus-visible,
   .zd-terminal-bar a:focus-visible,
-  .zd-fallback-link:focus-visible {
+  .zd-fallback-link:focus-visible,
+  .zd-section-tab:focus-visible {
     outline: 2px solid var(--color-fd-ring);
-    outline-offset: 3px;
+    outline-offset: 2px;
   }
 
   .zd-eyebrow {
-    font-size: 0.75rem;
-    font-weight: 650;
-    letter-spacing: 0.14em;
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.1em;
     color: var(--color-fd-primary);
     text-transform: uppercase;
-  }
-
-  .zd-quickstart {
-    background: linear-gradient(
-      145deg,
-      var(--color-fd-card),
-      color-mix(in oklab, var(--zd-accent) 5%, var(--color-fd-card))
-    );
   }
 
   .zd-terminal {
@@ -626,8 +652,7 @@ const steps = [
     overflow: hidden;
     background: var(--zd-code-bg);
     border: 1px solid var(--zd-code-border);
-    border-radius: var(--zd-radius-lg);
-    box-shadow: var(--zd-shadow-card);
+    border-radius: 0;
   }
 
   .zd-terminal-bar {
@@ -636,29 +661,17 @@ const steps = [
     align-items: center;
     justify-content: space-between;
     gap: 0.5rem 1rem;
-    padding: 0.75rem 1rem;
-    background: color-mix(in oklab, var(--color-fd-muted) 55%, var(--zd-code-bg));
+    padding: 0.45rem 1rem;
+    background: var(--color-fd-background);
     border-bottom: 1px solid var(--zd-code-border);
-  }
-
-  .zd-terminal-dots {
-    display: inline-flex;
-    gap: 0.3rem;
-  }
-
-  .zd-terminal-dots span {
-    width: 0.5rem;
-    height: 0.5rem;
-    background: color-mix(in oklab, var(--color-fd-muted-foreground) 35%, transparent);
-    border-radius: 999px;
   }
 
   .zd-code-surface {
     margin: 0;
     overflow: visible;
     font-family: var(--zd-font-mono);
-    font-size: 0.8125rem;
-    line-height: 1.8;
+    font-size: 0.85rem;
+    line-height: 1.85;
     color: var(--color-fd-foreground);
     white-space: pre-wrap;
     overflow-wrap: anywhere;
@@ -670,16 +683,17 @@ const steps = [
     gap: 0.45rem;
     min-height: 2.75rem;
     padding: 0.5rem 0.9rem;
-    font-size: 0.875rem;
-    font-weight: 550;
+    font-size: 0.8125rem;
+    font-weight: 600;
+    text-transform: lowercase;
     color: var(--color-fd-foreground);
-    background: color-mix(in oklab, var(--color-fd-card) 82%, transparent);
+    background: var(--color-fd-card);
     border: 1px solid var(--color-fd-control-border);
-    border-radius: var(--zd-radius-md);
+    border-radius: 0;
     transition:
-      background-color 150ms ease,
-      border-color 150ms ease,
-      color 150ms ease;
+      background-color 120ms ease,
+      border-color 120ms ease,
+      color 120ms ease;
   }
 
   .zd-copy-button[hidden] {
@@ -688,12 +702,12 @@ const steps = [
 
   .zd-copy-button:hover {
     background: var(--color-fd-accent);
-    border-color: color-mix(in oklab, var(--zd-accent) 45%, var(--color-fd-control-border));
+    border-color: var(--zd-accent);
   }
 
   .zd-copy-button[data-copied='true'] {
     color: var(--color-fd-primary);
-    border-color: color-mix(in oklab, var(--zd-accent) 55%, var(--color-fd-control-border));
+    border-color: var(--zd-accent);
   }
 
   .zd-feature-card {
@@ -701,46 +715,30 @@ const steps = [
     flex-direction: column;
     min-width: 0;
     padding: 1.5rem;
-    background: color-mix(in oklab, var(--color-fd-card) 92%, transparent);
-    border: 1px solid var(--color-fd-border);
-    border-radius: var(--zd-radius-lg);
-    box-shadow: var(--zd-shadow-card);
-    transition:
-      background-color 150ms ease,
-      border-color 150ms ease,
-      transform 150ms ease;
+    background: var(--color-fd-card);
+    border-radius: 0;
+    transition: background-color 120ms ease;
   }
 
   .zd-feature-card:hover {
-    background: color-mix(in oklab, var(--zd-accent) 4%, var(--color-fd-card));
-    border-color: color-mix(in oklab, var(--zd-accent) 42%, var(--color-fd-border));
-    transform: translateY(-2px);
+    background: color-mix(in oklab, var(--zd-accent) 6%, var(--color-fd-card));
   }
 
   .zd-feature-icon {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 2.75rem;
-    height: 2.75rem;
+    width: 2.5rem;
+    height: 2.5rem;
     color: var(--color-fd-primary);
-    background: color-mix(in oklab, var(--zd-accent) 10%, var(--color-fd-card));
-    border: 1px solid color-mix(in oklab, var(--zd-accent) 28%, var(--color-fd-border));
-    border-radius: var(--zd-radius-md);
+    background: var(--color-fd-background);
+    border: 1px solid var(--color-fd-border);
+    border-radius: 0;
   }
 
   .zd-feature-icon svg {
-    width: 1.4rem;
-    height: 1.4rem;
-  }
-
-  .zd-how {
-    background: linear-gradient(
-      180deg,
-      var(--color-fd-card),
-      color-mix(in oklab, var(--zd-accent) 4%, var(--color-fd-card))
-    );
-    box-shadow: var(--zd-shadow-card);
+    width: 1.25rem;
+    height: 1.25rem;
   }
 
   .zd-step-number {
@@ -751,11 +749,10 @@ const steps = [
     height: 2.25rem;
     font-family: var(--zd-font-mono);
     font-size: 0.75rem;
-    font-weight: 600;
+    font-weight: 700;
     color: var(--color-fd-primary);
-    background: color-mix(in oklab, var(--zd-accent) 12%, var(--color-fd-card));
-    border: 1px solid color-mix(in oklab, var(--zd-accent) 35%, var(--color-fd-border));
-    border-radius: 999px;
+    background: var(--color-fd-card);
+    border: 1px solid var(--zd-accent);
+    border-radius: 0;
   }
-
 </style>

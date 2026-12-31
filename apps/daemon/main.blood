@@ -217,6 +217,7 @@ priv fn process_ws_message_impl(
                 }
                 .Joined => {}
                 .Queued => {}
+                .DeferredSettingsAck => {}
             }
             flush_deferred_ws_outputs(mut coord, mut ws_loop)
             dispatch_promoted(mut workers, mut coord, mut ws_loop, now_ns)
@@ -264,6 +265,7 @@ priv fn process_ws_message_impl(
                     }
                     .Joined => {}
                     .Queued => {}
+                    .DeferredSettingsAck => {}
                 }
                 flush_deferred_ws_outputs(mut coord, mut ws_loop)
                 dispatch_promoted(mut workers, mut coord, mut ws_loop, now_ns)
@@ -1368,6 +1370,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
                 flush_deferred_ws_outputs(mut rt_state.coord, mut ws_loop)
                 dispatch_promoted(mut rt_state.workers, mut rt_state.coord, mut ws_loop, now_ns)
                 step_async_settings_persist(mut rt_state.coord, cfg.settings_dir, mut async_settings, sw_cmd_sink, sw_res_ch, now_ns)
+                flush_deferred_ws_outputs(mut rt_state.coord, mut ws_loop)
                 refresh_update_status_at(mut rt_state.coord, now_ns, false)
                 let watch_events = watch_tick_locked(mut rt_state, eff_cfg, now_ns)
                 if watch_events.len() > 0u64 {
@@ -1498,6 +1501,7 @@ priv fn run_daemon_with_ready(cfg: DaemonConfig, ready_raw_in: i32) -> i32 needs
                     sw_res_ch,
                     std.sys.Clock.now(),
                 )
+                flush_deferred_ws_outputs(mut st.coord, mut ws_loop)
                 runtime.put_pair(move st, move flush_jobs)
             } else {
                 dispose_plugin_install_jobs(move flush_jobs)

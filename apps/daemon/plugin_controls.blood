@@ -47,6 +47,7 @@ pub fn set_plugin_disabled(
     coord.disabled_plugins = next
     coord.settings_json = next_json
     coord.settings_dirty = false
+    coord.settings_revision = coord.settings_revision + 1u64
     if disable {
         coord.discard_and_queue_outputs(now_ns, name.clone())
     }
@@ -76,6 +77,7 @@ pub fn set_plugin_order_managed(
     coord.plugin_order = order.clone()
     coord.settings_json = next_json
     coord.settings_dirty = false
+    coord.settings_revision = coord.settings_revision + 1u64
     coord.plugin_mutation_dirty = true
     coord.inventory_revision = coord.inventory_revision + 1u64
     .Ok("true".clone())

@@ -72,10 +72,13 @@ test "all 25 WS routes dispatch with their expected contract behavior" {
             .InstallPlugin { .. } => "install",
             .Joined => "joined",
             .Queued => "queued",
+            .DeferredSettingsAck => "deferred",
         }
         if r.name == "utilities/ping" || r.name == "zerodeck/health" || r.name == "loader/get_plugins" || r.name == "loader/get_settings" || r.name == "zerodeck/update_status" {
             assert outcome == "reply"
-        } else if r.name == "utilities/filepicker" || r.name == "loader/reload_plugin" || r.name == "loader/enable_plugin" || r.name == "loader/disable_plugin" || r.name == "loader/set_plugin_order" || r.name == "loader/set_setting" {
+        } else if r.name == "loader/set_setting" {
+            assert outcome == "deferred"
+        } else if r.name == "utilities/filepicker" || r.name == "loader/reload_plugin" || r.name == "loader/enable_plugin" || r.name == "loader/disable_plugin" || r.name == "loader/set_plugin_order" {
             assert outcome == "reply"
         } else if r.name == "loader/call_plugin_method" || r.name == "loader/call_legacy_plugin_method" {
             assert outcome == "invoke"
@@ -117,6 +120,7 @@ test "FULL_SYNC re-executes only the 8 frozen replay-safe routes" {
             .InstallPlugin { .. } => "install",
             .Joined => "joined",
             .Queued => "queued",
+            .DeferredSettingsAck => "deferred",
         }
         if r.replaySafe {
             assert outcome != "IndeterminateCallOutcome"
@@ -212,7 +216,8 @@ test "settings routes read, write dotted paths and reject managed keys" {
     let scope = replay.SyncScope.Session("settings-test")
     let set_act = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
         ParsedCall { id: 1u64, route: "loader/set_setting", args_json: "[\"demo.theme\",\"dark\"]" }, "[]", "[]")
-    assert set_act is .SendNow { frame: .Reply { result_json: "true", .. } }
+    assert set_act is .DeferredSettingsAck
+    assert coord.pending_settings_acks.len() == 1u64
     let get_one = coord.handle_call(1000u64, 1u64, scope.clone(), replay.WS_CODE_CALL,
         ParsedCall { id: 2u64, route: "loader/get_settings", args_json: "[\"demo.theme\"]" }, "[]", "[]")
     assert get_one is .SendNow { frame: .Reply { result_json: "\"dark\"", .. } }

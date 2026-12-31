@@ -372,7 +372,9 @@ pub fn dispatch_route(
             .Ok(next_json) => {
                 coord.settings_json = next_json
                 coord.settings_dirty = true
-                // Coalesce onto the background settings writer; durable fsync runs off the reactor.
+                coord.settings_revision = coord.settings_revision + 1u64
+                // Coalesce onto the background settings writer; the reply is deferred until the
+                // writer confirms the durable flush (see `CallCoordinator.handle_call_with`).
                 return .Ok("true")
             }
             .Err(msg) => return .Err(("ValueError", msg)),

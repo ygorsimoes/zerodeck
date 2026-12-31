@@ -494,6 +494,15 @@ pub fn format_counters_snapshot(c: DaemonCounters) -> str {
     "zerodeckd event=${EVENT_COUNTERS_SNAPSHOT} schema=${COUNTERS_SNAPSHOT_SCHEMA} uninstall_partial_purge=${c.uninstall_partial_purge} settings_persist_failed=${c.settings_persist_failed} settings_persist_indeterminate=${c.settings_persist_indeterminate} reactor_fatal_http=${c.reactor_fatal_http} reactor_fatal_ws=${c.reactor_fatal_ws} ws_connection_rejected=${c.ws_connection_rejected} ws_detach_item_rejected=${c.ws_detach_item_rejected} ws_rejected_bytes=${c.ws_rejected_bytes} ws_frame_rejected=${c.ws_frame_rejected} worker_call_timeouts=${c.worker_call_timeouts} worker_degraded_transitions=${c.worker_degraded_transitions} worker_degraded_current=${c.worker_degraded_current} worker_orphaned_calls=${c.worker_orphaned_calls}"
 }
 
+/// A `loader/set_setting` call whose reply waits for the durable background flush of the
+/// snapshot that covers `revision`.
+pub struct PendingSettingsAck {
+    pub id: u64,
+    pub key: replay.DedupKey,
+    pub subscribers: Vec<u64>,
+    pub revision: u64,
+}
+
 /// Daemon-side replay cache + pending IPC call table.
 pub struct CallCoordinator {
     pub cache: replay.ReplayCache,
@@ -505,6 +514,10 @@ pub struct CallCoordinator {
     /// In-memory `loader.json` settings object (JSON text, root object).
     pub settings_json: str,
     pub settings_dirty: bool,
+    /// Monotonic token bumped on every settings mutation so stale async writes cannot win.
+    pub settings_revision: u64,
+    /// Deferred `loader/set_setting` replies awaiting durable writer confirmation.
+    pub pending_settings_acks: Vec<PendingSettingsAck>,
     pub disabled_plugins: Vec<str>,
     pub plugin_order: Vec<str>,
     pub version: str,
@@ -607,6 +620,8 @@ pub fn CallCoordinator.new() -> CallCoordinator {
         inventory_revision: 1u64,
         settings_json: "{}",
         settings_dirty: false,
+        settings_revision: 0u64,
+        pending_settings_acks: Vec.new<PendingSettingsAck>(),
         disabled_plugins: Vec.new<str>(),
         plugin_order: Vec.new<str>(),
         version: contracts.version.DECLARED_VERSION,
@@ -686,6 +701,8 @@ pub fn CallCoordinator.with_limits(
         inventory_revision: 1u64,
         settings_json: "{}",
         settings_dirty: false,
+        settings_revision: 0u64,
+        pending_settings_acks: Vec.new<PendingSettingsAck>(),
         disabled_plugins: Vec.new<str>(),
         plugin_order: Vec.new<str>(),
         version: contracts.version.DECLARED_VERSION,
@@ -772,6 +789,9 @@ pub enum DispatchAction {
         req: InstallRequest,
         key: replay.DedupKey,
     },
+    /// `loader/set_setting` was applied in memory; its reply is deferred until the background
+    /// writer confirms the durable flush (or reports terminal failure).
+    DeferredSettingsAck,
 }
 
 priv fn add_subscriber(mut pending: Vec<PendingCall>, key: replay.DedupKey, token_raw: u64) {
@@ -791,6 +811,56 @@ priv fn add_subscriber(mut pending: Vec<PendingCall>, key: replay.DedupKey, toke
             return
         }
     }
+}
+
+priv fn add_settings_ack_subscriber(mut coord: CallCoordinator, key: replay.DedupKey, token_raw: u64) {
+    let n = coord.pending_settings_acks.len()
+    for i in 0u64..n {
+        if coord.pending_settings_acks[i].key == key {
+            let exists = false
+            for s in coord.pending_settings_acks[i].subscribers.clone() {
+                if s == token_raw {
+                    exists = true
+                }
+            }
+            if !exists {
+                coord.pending_settings_acks[i].subscribers.push(token_raw)
+            }
+            return
+        }
+    }
+}
+
+/// Completes deferred `loader/set_setting` replies whose revision is covered by `up_to_revision`,
+/// caching the frame and queueing outbound WS replies on `coord.deferred_ws_outputs`.
+pub fn CallCoordinator.complete_pending_settings_acks(
+    mut coord: CallCoordinator,
+    now_ns: u64,
+    up_to_revision: u64,
+    ok: bool,
+    err_msg: str,
+) {
+    let kept = Vec.new<PendingSettingsAck>()
+    let done = std.mem.replace<Vec<PendingSettingsAck>>(mut coord.pending_settings_acks, Vec.new<PendingSettingsAck>())
+    for ack in move done {
+        if ack.revision <= up_to_revision {
+            let frame = if ok {
+                replay.ReplyFrame.Reply { id: ack.id, result_json: "true".clone() }
+            } else {
+                replay.ReplyFrame.Error { id: ack.id, name: "BackendError".clone(), message: err_msg.clone() }
+            }
+            let _ = coord.cache.complete(now_ns, ack.key, frame)
+            if !ack.subscribers.is_empty() {
+                let wire = encode_reply_frame(frame)
+                for tok in ack.subscribers {
+                    coord.deferred_ws_outputs.push(OutboundWs { token_raw: tok, text: wire.clone() })
+                }
+            }
+        } else {
+            kept.push(ack)
+        }
+    }
+    coord.pending_settings_acks = kept
 }
 
 /// Checks whether `loader/get_plugins` requested `{ "include_revision": true }`.
@@ -1174,6 +1244,7 @@ pub fn CallCoordinator.handle_call_with(
     match outcome {
         .Replay { reply } => .SendNow { frame: reply },
         .Join { key } => {
+            add_settings_ack_subscriber(mut coord, key.clone(), token_raw)
             add_subscriber(mut coord.pending, key, token_raw)
             .Joined
         }
@@ -1278,8 +1349,29 @@ pub fn CallCoordinator.handle_call_with(
                 filepicker_error,
                 now_ns,
             )
+            if route_name == "loader/set_setting" {
+                match route_result {
+                    .Ok(_) => {
+                        let subs = Vec.new<u64>()
+                        subs.push(token_raw)
+                        coord.pending_settings_acks.push(PendingSettingsAck {
+                            id: call.id,
+                            key: key.clone(),
+                            subscribers: subs,
+                            revision: coord.settings_revision,
+                        })
+                        return .DeferredSettingsAck
+                    }
+                    .Err((ename, emsg)) => {
+                        coord.counters.record_route_error(route_name, emsg.clone())
+                        let frame = replay.ReplyFrame.Error { id: call.id, name: ename, message: emsg }
+                        let _ = coord.cache.complete(now_ns, key, frame)
+                        return .SendNow { frame }
+                    }
+                }
+            }
             let frame = match route_result {
-                .Ok(result_json) => replay.ReplyFrame.Reply { id: call.id, result_json }
+                .Ok(result_json) => replay.ReplyFrame.Reply { id: call.id, result_json },
                 .Err((ename, emsg)) => {
                     coord.counters.record_route_error(route_name, emsg.clone())
                     replay.ReplyFrame.Error { id: call.id, name: ename, message: emsg }
@@ -1422,6 +1514,14 @@ pub fn CallCoordinator.on_disconnect(mut coord: CallCoordinator, token_raw: u64)
         coord.pending[i].subscribers.retain(|s: u64| -> bool { s != token_raw })
         if coord.pending[i].subscribers.len() < before {
             let _ = coord.cache.detach_waiter(coord.pending[i].key, false)
+        }
+    }
+    let a = coord.pending_settings_acks.len()
+    for i in 0u64..a {
+        let before = coord.pending_settings_acks[i].subscribers.len()
+        coord.pending_settings_acks[i].subscribers.retain(|s: u64| -> bool { s != token_raw })
+        if coord.pending_settings_acks[i].subscribers.len() < before {
+            let _ = coord.cache.detach_waiter(coord.pending_settings_acks[i].key.clone(), false)
         }
     }
 }

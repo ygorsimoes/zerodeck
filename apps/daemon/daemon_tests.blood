@@ -357,6 +357,7 @@ test "all 25 WS routes dispatch cleanly without panic" {
             .SendNow { frame: .Discard { .. } } => assert false,
             .Joined => assert false,
             .Queued => assert false,
+            .DeferredSettingsAck => assert false,
         }
         id = id + 1u64
     }

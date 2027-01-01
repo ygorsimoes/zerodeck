@@ -161,11 +161,11 @@ curl -fsS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
 
 ## SteamOS immutable root or missing toolchain
 
-- **Symptom:** running `./scripts/dev` without Blood `0.0.29` or Docker exits `1` with:
+- **Symptom:** running `./scripts/dev` without Blood `0.0.30` or Docker exits `1` with:
 
   ```text
-  dev: error: no Blood 0.0.29 on PATH; no Docker CLI on PATH
-    next: run ./scripts/dev bootstrap to install a runtime (or install Blood 0.0.29 / Docker)
+  dev: error: no Blood 0.0.30 on PATH; no Docker CLI on PATH
+    next: run ./scripts/dev bootstrap to install a runtime (or install Blood 0.0.30 / Docker)
     hint: run ./scripts/dev doctor for a full diagnostics report
   ```
 
@@ -176,14 +176,14 @@ curl -fsS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
   `or start a working Docker daemon before ./scripts/dev bootstrap --docker`.
   `./scripts/dev doctor` also ends with one concrete `Next step` (or states that Docker/Distrobox
   is required when Docker is absent).
-- **Cause:** stock SteamOS ships neither Blood `0.0.29` nor Docker, and its root filesystem is
+- **Cause:** stock SteamOS ships neither Blood `0.0.30` nor Docker, and its root filesystem is
   read-only and reset across SteamOS updates.
 - **Fix:**
   - Do **not** run `steamos-readonly disable` or `pacman -S`.
-  - **Option A — user-space bootstrap or native Blood `0.0.29`:** when host Clang >= 16, `lld`,
+  - **Option A — user-space bootstrap or native Blood `0.0.30`:** when host Clang >= 16, `lld`,
     `libssl-dev`, `libsodium-dev`, and `git` are present, run `./scripts/dev bootstrap` to verify
-    and install `blood-0.0.29-linux-x86_64.tar.gz` (SHA-256
-    `9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083`) under
+    and install `blood-0.0.30-linux-x86_64.tar.gz` (SHA-256
+    `634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab`) under
     `${XDG_DATA_HOME:-$HOME/.local/share}/zerodeck`. See the copy-paste user-space recipe in
     [`tools/blood/README.md`](../../tools/blood/README.md#native-blood-linux-x86_64).
   - **Option B — Docker on another machine (prebuilt bundle path):** build on a Linux `x86_64`
@@ -242,14 +242,14 @@ curl -fsS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
 
     ```bash
     docker build --build-arg DEV_UID="$(id -u)" --build-arg DEV_GID="$(id -g)" \
-      -t zerodeck-blood-dev:0.0.29 -f tools/blood/Dockerfile tools/blood
+      -t zerodeck-blood-dev:0.0.30 -f tools/blood/Dockerfile tools/blood
     ```
 
   - Never share the dev cache with `--user 0:0` (`just test-privileged` uses its own named volume).
 
 ### Cache inside the checkout rejected
 
-- **Cause:** Blood `0.0.29` rejects a package cache located inside the repository checkout.
+- **Cause:** Blood `0.0.30` rejects a package cache located inside the repository checkout.
 - **Fix:** keep `BLOOD_CACHE_DIR` / `ZERODECK_BLOOD_CACHE` outside the checkout (default
   `$HOME/.cache/blood`).
 
@@ -299,12 +299,12 @@ curl -fsS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
 
 - **Observed footprint:** `./scripts/dev` frontend builds in Docker use the lightweight
   `zerodeck-frontend-build:local` image with a persistent pnpm store, not `zerodeck-dev:local`.
-  `just setup` builds `zerodeck-dev:local` and `zerodeck-blood-dev:0.0.29`; expect multi-gigabyte
+  `just setup` builds `zerodeck-dev:local` and `zerodeck-blood-dev:0.0.30`; expect multi-gigabyte
   images and named volumes before build cache. See
   [Performance budgets](../architecture/performance-budget.md) for measured build and runtime
   numbers, and use `docker system df` for sizes on your host.
 - **Fix:**
-  - On tight storage (such as a 64 GB Steam Deck), prefer native Blood `0.0.29`, a prebuilt runtime
+  - On tight storage (such as a 64 GB Steam Deck), prefer native Blood `0.0.30`, a prebuilt runtime
     payload (sizes in [Performance budgets](../architecture/performance-budget.md) plus the Python
     host and frontend), or pass `--no-frontend` to `./scripts/dev` to skip building
     `zerodeck-frontend-build:local`.

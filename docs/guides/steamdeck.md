@@ -54,7 +54,7 @@ cd zerodeck
 
 **What works on stock SteamOS without root:**
 
-- Stock SteamOS ships neither Docker nor Blood `0.0.29` nor Clang/lld/OpenSSL/libsodium dev headers.
+- Stock SteamOS ships neither Docker nor Blood `0.0.30` nor Clang/lld/OpenSSL/libsodium dev headers.
   Building from source requires a compiler toolchain or Docker (`linux/amd64` images); without
   either, use a prebuilt user-space runtime payload (`zerodeckd`, `zerodeck`, `zerodeckctl`,
   `hosts/python`, `frontend/dist`) built on another Linux `x86_64` host; see

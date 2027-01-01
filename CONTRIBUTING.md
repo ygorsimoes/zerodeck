@@ -69,10 +69,10 @@ human entry point and [`workspace.blood`](workspace.blood) remains the membershi
 ## Development environment
 
 Docker is the default way to develop ZeroDeck. The `dev` stage of the root
-[`Dockerfile`](Dockerfile) (`zerodeck-dev:local`) provides Blood 0.0.29 with Clang/lld 21.1.8,
+[`Dockerfile`](Dockerfile) (`zerodeck-dev:local`) provides Blood 0.0.30 with Clang/lld 21.1.8,
 Python 3.14 with `ruff` and `pyright`, Node 26 with pnpm 12.29.0, Playwright and `just`.
 The Blood-only image built from [`tools/blood/Dockerfile`](tools/blood/Dockerfile)
-(`zerodeck-blood-dev:0.0.29`) carries Blood 0.0.29, Clang/lld 21.1.8, Python 3.14, `git` and the
+(`zerodeck-blood-dev:0.0.30`) carries Blood 0.0.30, Clang/lld 21.1.8, Python 3.14, `git` and the
 glibc 2.36 link sysroot (the `release` stage adds `gh`); the `blood` CI job and the Blood release
 helpers use it. CI runs the same recipes in the same images where it invokes them, but
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) is the authoritative job list: `just check`
@@ -108,7 +108,7 @@ packaging (`check-runtime`), `test-lifecycle`, `test-recovery`, `test-qualificat
 `test-privileged`; run those recipes explicitly when your change needs them. `just ci` runs
 `check py-matrix lint-infra smoke test-privileged _docs-links` and likewise omits lifecycle/recovery/
 qualification, Docker `check-runtime`, `clean-host-smoke` and `bench-smoke`.
-Blood 0.0.29 has no line-coverage tool equivalent to LLVM coverage; coverage is tracked through
+Blood 0.0.30 has no line-coverage tool equivalent to LLVM coverage; coverage is tracked through
 the per-package test inventory and `pkg/verify` property/model tests instead.
 
 ### Dev Containers
@@ -130,7 +130,7 @@ client. Biome, ruff, pyright and the Just syntax extension run against the pinne
   Dev containers run without Linux capabilities and with `no-new-privileges`.
 - Each public recipe forwards to a private `_recipe`: in Docker by default, directly when
   `ZERODECK_NATIVE=1` is set or when already inside the container.
-- The `dev` container uses your machine's native architecture for speed; the Blood `0.0.29` image
+- The `dev` container uses your machine's native architecture for speed; the Blood `0.0.30` image
   (`tools/blood/Dockerfile`) and `Dockerfile`'s `blood` stage are `linux/amd64` only. The Steam Deck
   is `x86_64`; use `DOCKER_DEFAULT_PLATFORM=linux/amd64 just check` on Apple Silicon.
 - Blood builds use Ubuntu 26.04 (Clang/lld 21.1.8, glibc 2.43, OpenSSL 3.5.5) and are gated by
@@ -201,9 +201,9 @@ signed metadata and bounded downloads before the host transaction.
 `zerodeck-policy symbol-floor` and `zerodeck-release versions check`), `blood check`, native and
 VM tests via `zerodeck-policy test-gate`, DTO parity, the 7 shipped app builds and
 `_release-security-check`; the local `just check-policy` recipe runs the same `_policy-check` plus
-the website badge check. `blood lint` is advisory only and outside the gate: Blood 0.0.29 reports
+the website badge check. `blood lint` is advisory only and outside the gate: Blood 0.0.30 reports
 style advisories and exits non-zero, so do not use it as a merge gate. Because `package.lock`
-(Blood 0.0.29) has no license field, `package-licenses.json` is the reviewed metadata snapshot for
+(Blood 0.0.30) has no license field, `package-licenses.json` is the reviewed metadata snapshot for
 each locked dependency; `zerodeck-policy license` fails closed if a locked entry has no license, a
 license outside the repository SPDX allowlist (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`,
 `ISC`, `Zlib`, `Unicode-3.0`, `CDLA-Permissive-2.0`), an unknown source URL, a non-40-hex commit, a
@@ -213,7 +213,7 @@ non-`blake3` 64-hex hash, a mutable/wildcard ref, or metadata that disagrees wit
 
 - **Dependabot** opens weekly PRs (after a 7-day cooldown) for npm, pip, GitHub Actions and Docker
   base images. It does not bump the Blood toolchain, `just` or the pinned tools.
-- **Tools pinned in `Dockerfile` and `tools/blood/Dockerfile`** (Blood 0.0.29, just,
+- **Tools pinned in `Dockerfile` and `tools/blood/Dockerfile`** (Blood 0.0.30, just,
   ruff, pyright, pnpm, Playwright and gh) are bumped by hand: change the `ARG …_VERSION` and, for
   downloaded binaries, the matching `ARG …_SHA256_*` digest. The build fails closed on a mismatch.
   The duplicated `glibc-sysroot` stage and sysroot copy/rewrite block must stay in sync;
@@ -251,7 +251,7 @@ ZERODECK_NATIVE=1 just check
 
 Native prerequisites:
 
-- **Blood `0.0.29`** (`blood-0.0.29-linux-x86_64.tar.gz`, verified against `BLOOD_SHA256_AMD64` in
+- **Blood `0.0.30`** (`blood-0.0.30-linux-x86_64.tar.gz`, verified against `BLOOD_SHA256_AMD64` in
   `tools/blood/toolchain.env`; export `BLOOD_STD_STORE` pointing at the extracted `std-store`, see
   [`tools/blood/README.md`](tools/blood/README.md) and [`tools/blood/Dockerfile`](tools/blood/Dockerfile))
 - **`git`** (required by `blood pkg fetch`/`update`/`lock`)

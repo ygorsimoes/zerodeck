@@ -54,6 +54,8 @@ jobs:
       - name: Benchmark smoke (smoke profile, ZeroDeck, no thresholds)
         run: just bench-smoke
       - name: Benchmark gate (binary size and PSS hard gates, timing advisory)
+        env:
+          ZERODECK_BENCH_RUNNER_CLASS: github-ubuntu-latest
         run: just bench-gate
       - name: Write benchmark smoke summary (no thresholds)
         if: always()

@@ -874,7 +874,7 @@ _bench-gate: _bench-build
             --budget bench/binary-size-budget.json --bin-dir .blood/bin --output bench/results
     fi
     env_args=()
-    for name in ZERODECK_BENCH_DAEMON ZERODECK_BENCH_CGROUP ZERODECK_BENCH_IDLE_PLUGINS ZERODECK_BENCH_COMMIT ZERODECK_PYTHON_HOST ZERODECK_BENCH_ROOT; do
+    for name in ZERODECK_BENCH_DAEMON ZERODECK_BENCH_CGROUP ZERODECK_BENCH_IDLE_PLUGINS ZERODECK_BENCH_COMMIT ZERODECK_PYTHON_HOST ZERODECK_BENCH_ROOT ZERODECK_BENCH_RUNNER_CLASS; do
         if [[ -n "${!name:-}" ]]; then
             env_args+=(-e "${name}=${!name}")
         fi

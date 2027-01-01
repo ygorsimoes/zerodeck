@@ -497,19 +497,9 @@ priv fn g_read_workspace_grant_vias(root_abs: str, mut errors: Vec<str>) -> Opti
     .Some(vias)
 }
 
-/// Reports stale entries in the static policy matrix relative to the manifests under `root`:
-/// `allowed_deps` edges unused by any manifest `deps`/`test_deps`, `cap_ceiling` and
-/// `test_cap_ceiling` caps unused by their package, unused `allow_ffi_exceptions`,
-/// `tls_capability_packages`, `http_allowed_packages` and (when `workspace.blood` exists)
-/// `allowed_workspace_grants` entries, and rows without a matching manifest.
-priv fn check_matrix_hygiene(root: str) -> Vec<str> needs { std.sys.Fs } {
-    let errors: Vec<str> = []
-    let rules: GraphRuleSet = g_rules()
-    let root_abs: str = try {
-        std.sys.Fs.resolve(root.clone())?
-    } catch {
-        std.sys.IoError { .. } => root.clone(),
-    }
+/// Collects the sorted relative paths of every workspace `package.blood` manifest under
+/// `root_abs` (`apps/*`, `packages/**`, `tools/dto_gen`, `bench`).
+priv fn g_collect_manifest_rels(root_abs: str, mut errors: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
     let manifest_rels: Vec<str> = []
     match g_collect_files(
         root_abs.clone(),
@@ -549,8 +539,115 @@ priv fn check_matrix_hygiene(root: str) -> Vec<str> needs { std.sys.Fs } {
         }
         .Err(e) => errors.push(e),
     }
+    g_sort_paths(manifest_rels)
+}
+
+/// Returns package indices sorted by directory path for deterministic map output.
+priv fn g_sorted_package_dir_indices(packages: [GraphPackage]) -> Vec<u64> {
+    let idxs: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < packages.len() {
+        idxs.push(i)
+        i = i + 1u64
+    }
+    let a: u64 = 1u64
+    while a < idxs.len() {
+        let b: u64 = a
+        while b > 0u64 {
+            let left: GraphPackage = packages[idxs[b - 1u64]].clone()
+            let right: GraphPackage = packages[idxs[b]].clone()
+            let out_of_order: bool = right.dir < left.dir
+                || (right.dir == left.dir && right.name < left.name)
+            if !out_of_order {
+                break
+            }
+            let tmp: u64 = idxs[b]
+            idxs[b] = idxs[b - 1u64]
+            idxs[b - 1u64] = tmp
+            b = b - 1u64
+        }
+        a = a + 1u64
+    }
+    idxs
+}
+
+priv fn g_package_dep_names(pkg: GraphPackage) -> Vec<str> {
+    let names: Vec<str> = []
+    for dep in pkg.deps {
+        if dep.name.len > 0u64 {
+            names.push(dep.name.clone())
+        }
+    }
+    gp_sorted_unique(names)
+}
+
+/// Builds the sorted node list (`dir`, `name`, caps, test caps, production dep names and first
+/// `///` manifest line) from already-parsed manifests.
+priv fn g_graph_nodes(packages: [GraphPackage]) -> Vec<GraphNode> {
+    let out: Vec<GraphNode> = []
+    for idx in g_sorted_package_dir_indices(packages) {
+        let pkg: GraphPackage = packages[idx].clone()
+        out.push(GraphNode {
+            dir: pkg.dir.clone(),
+            name: pkg.name.clone(),
+            caps: pkg.caps.clone(),
+            test_caps: pkg.test_caps.clone(),
+            deps: g_package_dep_names(pkg.clone()),
+            doc: pkg.doc.clone(),
+        })
+    }
+    out
+}
+
+/// Builds production dependency edges from already-parsed manifests, sorted by `(from, to)`.
+priv fn g_graph_edges(packages: [GraphPackage]) -> Vec<GraphEdge> {
+    let out: Vec<GraphEdge> = []
+    for idx in g_sorted_package_dir_indices(packages) {
+        let pkg: GraphPackage = packages[idx].clone()
+        for dep in g_package_dep_names(pkg.clone()) {
+            out.push(GraphEdge {
+                from: pkg.name.clone(),
+                to: dep.clone(),
+            })
+        }
+    }
+    let a: u64 = 1u64
+    while a < out.len() {
+        let b: u64 = a
+        while b > 0u64 {
+            let left: GraphEdge = out[b - 1u64].clone()
+            let right: GraphEdge = out[b].clone()
+            let out_of_order: bool = right.from < left.from
+                || (right.from == left.from && right.to < left.to)
+            if !out_of_order {
+                break
+            }
+            let tmp: GraphEdge = out[b].clone()
+            out[b] = out[b - 1u64].clone()
+            out[b - 1u64] = tmp
+            b = b - 1u64
+        }
+        a = a + 1u64
+    }
+    out
+}
+
+/// Reports stale entries in the static policy matrix relative to the manifests under `root`:
+/// `allowed_deps` edges unused by any manifest `deps`/`test_deps`, `cap_ceiling` and
+/// `test_cap_ceiling` caps unused by their package, unused `allow_ffi_exceptions`,
+/// `tls_capability_packages`, `http_allowed_packages` and (when `workspace.blood` exists)
+/// `allowed_workspace_grants` entries, and rows without a matching manifest.
+priv fn check_matrix_hygiene(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    let rules: GraphRuleSet = g_rules()
+    let root_abs: str = try {
+        std.sys.Fs.resolve(root.clone())?
+    } catch {
+        std.sys.IoError { .. } => root.clone(),
+    }
+    let manifest_rels: Vec<str> = g_collect_manifest_rels(root_abs.clone(), mut errors)
     let packages: Vec<GraphPackage> = []
-    for rel in g_sort_paths(manifest_rels) {
+    for rel in manifest_rels {
         match g_read_text(g_join(root_abs.clone(), rel.clone())) {
             .Err(e) => errors.push("${rel}: ${e}"),
             .Ok(text) => {

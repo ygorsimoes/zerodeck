@@ -22,7 +22,7 @@ never gate a merge or a channel.
 
 Current measurements. All seven release binaries built inside `zerodeck-blood-dev:0.0.30` with
 `blood build --release --opt z <entry> -o <out>` at commit
-`21c4051410d62b598047599dcf9b3b63c0bdc1d6` on 2027-01-01 (Linux x86_64, Ubuntu 26.04.1;
+`c62915233542cca2a0841b65011d74545a28f0a9` on 2027-01-01 (Linux x86_64, Ubuntu 26.04.1;
 unstripped, matching `Dockerfile`). These baseline sizes are committed in
 `bench/binary-size-budget.json` (`measured_with`, `binaries`, and `total`), which `just bench-gate`
 enforces in the required `blood` CI job with a `+5%` or `+64 KiB` limit (whichever is larger). The
@@ -239,12 +239,15 @@ bounds waiting and queueing, not plugin work. A timed-out Python method still ru
 - `just bench-gate` runs in the required `blood` CI job (`.github/workflows/ci.yml`) and enforces
   the deterministic gates: shipped binary sizes against `bench/binary-size-budget.json` (`+5%` or
   `+64 KiB` headroom), idle PSS against `bench/baseline.json` (`+15%` with a 1 MiB floor), zero
-  error counts and required metrics present. `just bench-smoke` remains threshold-free and writes
-  the report. Timing comparisons are CV-guarded and advisory on shared runners (noisy metrics with
-  CV > 20% are skipped); `--strict-timing` promotes `+15%` timing regressions to hard failures, and
-  the retry-confirmed catastrophe backstop (`+40%` latency or `-35%` throughput) is always hard.
-  There is no composite score and no historical mixing; the `ZERODECK_PERF_STRICT` switch belonged
-  to the retired script and is no longer read.
+  error counts and required metrics present. The idle-PSS baseline is runner-class aware:
+  `bench/baseline.json` carries memory-only `runner_classes` overrides, the `blood` CI job sets
+  `ZERODECK_BENCH_RUNNER_CLASS=github-ubuntu-latest` to select the calibrated GitHub runner
+  baseline, and `local-docker` is the default elsewhere. `just bench-smoke` remains
+  threshold-free and writes the report. Timing comparisons are CV-guarded and advisory on shared
+  runners (noisy metrics with CV > 20% are skipped); `--strict-timing` promotes `+15%` timing
+  regressions to hard failures, and the retry-confirmed catastrophe backstop (`+40%` latency or
+  `-35%` throughput) is always hard. There is no composite score and no historical mixing; the
+  `ZERODECK_PERF_STRICT` switch belonged to the retired script and is no longer read.
 - CEF bookkeeping is covered by `packages/runtime/steam/machine_tests.blood` (`patch slot prevents
   duplicate wrapper and restores only owned reference`, `mount slot prevents duplicate root and
   ignores stale generation callbacks`, `repeated failures enter safe mode within the window`).

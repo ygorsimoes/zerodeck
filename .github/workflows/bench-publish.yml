@@ -45,6 +45,8 @@ jobs:
       - name: Fetch pinned Decky Loader comparator
         run: just _bench-fetch-decky
       - name: Run benchmark comparison (quick, protocol v2, common probe)
+        env:
+          ZERODECK_BENCH_RUNNER_CLASS: github-ubuntu-latest
         run: just bench-vs-decky
       - name: Check out the benchmarks branch (created on first use)
         run: |

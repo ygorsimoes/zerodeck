@@ -200,6 +200,8 @@ jobs:
       - uses: ./.github/actions/dev-image
       - name: website lint, Blood static build, Pagefind index and tests
         run: just check-website
+      - name: Website preview smoke (Docker serve binding)
+        run: just website-smoke
 
   docker:
     name: docker

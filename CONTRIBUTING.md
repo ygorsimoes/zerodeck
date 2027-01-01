@@ -116,8 +116,11 @@ the per-package test inventory and `pkg/verify` property/model tests instead.
 [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) opens the repository inside the
 same `dev` service for VS Code ("Reopen in Container"), GitHub Codespaces or any Dev Containers
 client. Oxlint/oxfmt (Vite+ via the Oxc extension) handle `frontend/`, Biome covers `website/`,
-and ruff, pyright and the Just syntax extension run against the pinned toolchain; `just <recipe>`
-in its terminal runs directly.
+and ruff, pyright and the Just syntax extension run against the pinned toolchain. The devcontainer
+sets no global TypeScript/TSX formatter because the two trees use different tools: format with
+`just fmt` (or `pnpm --dir frontend format` for `frontend/` and
+`pnpm exec biome format --write website` for `website/`), or pick the formatter per workspace in
+your editor; `just <recipe>` in its terminal runs directly.
 
 ### How the container works
 
@@ -158,7 +161,7 @@ running the Blood verification.
 | `python` (after `python-tests`) | `just check-python` + `just check-release-scripts` + `just dev-smoke` (requires the full `python-tests` matrix) | ✅ |
 | `clean-host` | `just clean-host-smoke` (bare non-root bootstrap diagnostics without Blood or Docker) | |
 | `frontend` | `just check-frontend` | ✅ |
-| `website` | `just check-website` | |
+| `website` | `just check-website` and `just website-smoke` (Docker preview serve binding) | |
 | `docker` | runtime image build, no frontend source maps, `just build-browser-harness`, `just check-runtime <tag>`, exports the `ci-package` artifact | ✅ |
 | `lifecycle` (after `docker`) | `just test-lifecycle` (native suites: `apps/installer`, `apps/recover`, all `packages/lifecycle/*`), `just test-recovery`, and `just test-qualification` on the `ci-package` artifact (extra preview requirement, not a required `main` check) | |
 | `privileged` | `just test-privileged` | |

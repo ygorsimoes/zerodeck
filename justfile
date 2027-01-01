@@ -132,7 +132,7 @@ fmt:
 # Lint everything without running tests
 [group('dev')]
 lint:
-    {{ dev }} just _blood-lint _py-lint _deps _fe-lint
+    {{ dev }} just _blood-lint _py-lint _deps _fe-lint _website-lint
 
 # Run Blood (native + VM lane), Python worker host and frontend tests (excludes website)
 [group('dev')]
@@ -228,6 +228,11 @@ fe-arch:
 [group('ci')]
 check-website:
     {{ dev_web }} just _website-deps _website-lint _website-check _website-test
+
+# Smoke the documented Docker website preview (serve binding, landing and docs responses)
+[group('website')]
+website-smoke:
+    just _website-smoke
 
 # Build and serve the Blood static website at http://127.0.0.1:4322/zerodeck/
 [group('website')]
@@ -620,7 +625,7 @@ bench-vs-decky: _bench-build
         exit 0
     fi
     env_args=()
-    for name in ZERODECK_BENCH_DAEMON ZERODECK_BENCH_CGROUP ZERODECK_BENCH_IDLE_PLUGINS ZERODECK_BENCH_COMMIT ZERODECK_PYTHON_HOST ZERODECK_BENCH_ROOT ZERODECK_BENCH_DECKY_BIN; do
+    for name in ZERODECK_BENCH_DAEMON ZERODECK_BENCH_CGROUP ZERODECK_BENCH_IDLE_PLUGINS ZERODECK_BENCH_COMMIT ZERODECK_PYTHON_HOST ZERODECK_BENCH_ROOT ZERODECK_BENCH_DECKY_BIN ZERODECK_BENCH_RUNNER_CLASS; do
         if [[ -n "${!name:-}" ]]; then
             env_args+=(-e "${name}=${!name}")
         fi
@@ -1240,7 +1245,7 @@ _fmt: _deps
 _shellcheck:
     docker run --rm -v "$PWD:/repo:ro" -w /repo {{ shellcheck_image }} \
         -x -P scripts -f gcc \
-        scripts/dev scripts/dev.sh scripts/lib/*.sh tools/*.sh \
+        scripts/dev scripts/dev.sh scripts/lib/*.sh scripts/tests/website-smoke.sh tools/*.sh \
         deploy/update/install.sh deploy/update/uninstall.sh deploy/update/tests/*.sh
 
 [private]
@@ -1663,6 +1668,10 @@ _website-check: _website-blood-build _website-blood-search _website-blood-check-
 _website-test:
     node --test website/tests/dist.test.ts website/tests/brand.test.ts
     pnpm exec playwright test --config website/playwright.config.ts
+
+[private]
+_website-smoke:
+    bash scripts/tests/website-smoke.sh
 
 [private]
 _fe-build:

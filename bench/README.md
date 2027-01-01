@@ -381,6 +381,53 @@ For gating in CI, build all seven release binaries into `.blood/bin`, then run:
 
 (or `./bench/run.sh gate --fresh --strict-timing` for the fresh-run path).
 
+## Publishing results to the `benchmarks` orphan branch
+
+Benchmark results are gated on pull requests and published after merge without adding generated
+commits to `main`:
+
+- **PR gate:** the `blood` CI job runs `just bench-gate` after `just bench-smoke`. It builds the
+  seven shipped release binaries, runs a fresh `quick` `protocol v2` `common`-probe `zerodeck`
+  run, and enforces `bench/binary-size-budget.json` (hard) plus `bench/baseline.json` (hard PSS
+  and error gates, CV-guarded advisory timing). PR runs never write to any branch.
+- **Post-merge publish:** `.github/workflows/bench-publish.yml` runs on pushes to `main` and on
+  `workflow_dispatch` from `main`. It checks out the pushed commit, runs
+  `just _bench-fetch-decky` to download the SHA-256-verified pinned Decky Loader binary into the
+  external rival cache (`ZERODECK_BENCH_RIVALS_DIR` or the XDG cache, never the repository), then
+  runs `just bench-vs-decky` (`quick`, `--protocol v2`, `--probe common`,
+  `--targets zerodeck,decky --scenario all`), which writes `bench/results/<run-id>/` and
+  summarizes the run into `bench/results/latest.json`. The workflow then checks out (or
+  initializes `--orphan`) the `benchmarks` branch, runs
+  `just _bench-publish bench/results/latest.json benchmarks`, commits, and pushes only to
+  `benchmarks` with the default token. Runs are serialized on
+  `concurrency: group: benchmarks-branch`. If the pinned Decky download fails, the job fails
+  loudly instead of publishing zerodeck-only data as a comparison.
+- **Published artifacts on `benchmarks`:**
+  - `latest.json`: the newest schema_version 2 summary (ZeroDeck and pinned Decky metrics,
+    `rivals[]`, runner/toolchain metadata and `not_measured_in_ci`).
+  - `results/<sha>.json`: the summary for the pushed `main` commit `<sha>` (refreshed on a rerun).
+  - `history.jsonl`: one compact schema_version 2 summary per line, oldest first, newest last,
+    capped at the 100 newest entries; re-publishing the same commit replaces its entry in place.
+- **Baseline updates** remain deliberate and reviewed on `main`, using the procedure in
+  "Committed baselines and deliberate updates" above: build with the pinned toolchain, run a
+  `quick` protocol v2 `common`-probe `zerodeck` measurement, summarize to a candidate file outside
+  the repository, review commit/runner/`n`/CV/stability, then replace `bench/baseline.json` (or
+  bump `bench/binary-size-budget.json` with a stated reason) in a PR. The publish workflow never
+  rewrites `main`.
+
+A local run produces the raw `bench/results/<run-id>/` artifacts (`environment.json`,
+`results.json`, `report.md`, `logs/`) and `bench/results/latest.json`. To exercise the publish
+step without touching a branch, pass a throwaway output directory:
+
+```sh
+just _bench-fetch-decky
+just bench-vs-decky
+just _bench-publish bench/results/latest.json /var/tmp/bench-publish-check
+```
+
+That writes `latest.json`, `results/<sha>.json` and `history.jsonl` into the target directory; the
+workflow performs the git commit and push to `benchmarks`.
+
 ## Output artifacts and schema
 
 Each run creates `<output>/<run-id>/` where `run-id` is deterministic from the UTC start time,

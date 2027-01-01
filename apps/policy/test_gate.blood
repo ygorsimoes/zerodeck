@@ -355,7 +355,7 @@ priv fn parse_harness_args(argv: [str]) -> Result<HarnessOptions, str> {
     })
 }
 
-/// Pure package directories whose tests exceed Blood `0.0.29`'s 64 MiB VM byte cap. They stay in
+/// Pure package directories whose tests exceed Blood's 64 MiB VM byte cap. They stay in
 /// the native lane so the VM lane remains fail-closed instead of hiding policy refusals.
 priv fn vm_excluded_packages() -> Vec<str> {
     let excluded: Vec<str> = []

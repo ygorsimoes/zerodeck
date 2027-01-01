@@ -4,11 +4,11 @@ import assert from 'node:assert/strict';
 import { test } from 'vite-plus/test';
 
 import { JSDOM } from 'jsdom';
-import { act, type ComponentType, createElement } from 'react';
+import { act, type ComponentType, createElement, Fragment, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 
 import { createLoaderApi, installDeckyApi, type RouterLike } from '../src/decky/api.ts';
-import { DFL, showModal } from '../src/decky/dfl.ts';
+import { bindPluginModalOwner, closeDflModalHosts, DFL, showModal } from '../src/decky/dfl.ts';
 import { PluginLoader, type PluginSummary } from '../src/decky/plugin-loader.ts';
 import { cancelActivePickers, openFilePicker } from '../src/qam/file-picker.ts';
 
@@ -603,6 +603,119 @@ test('releasing a plugin attempt closes only its own DFL modal host', async () =
       contentHost.remove();
     }
   } finally {
+    if (previousReactDom === undefined) delete scope.SP_REACTDOM;
+    else scope.SP_REACTDOM = previousReactDom;
+    if (previousActEnvironment === undefined) delete scope.IS_REACT_ACT_ENVIRONMENT;
+    else scope.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment;
+  }
+});
+
+test('a modal opened during the plugin factory is owned by that attempt and closes on unload', async () => {
+  const scope = globalThis as Record<string, unknown>;
+  const previousReactDom = scope.SP_REACTDOM;
+  const previousActEnvironment = scope.IS_REACT_ACT_ENVIRONMENT;
+  scope.SP_REACTDOM = { createRoot };
+  scope.IS_REACT_ACT_ENVIRONMENT = true;
+  try {
+    const ModalRoot = DFL.ModalRoot as ComponentType<Record<string, unknown>>;
+    const loader = new PluginLoader({
+      origin: 'http://127.0.0.1:1337',
+      router: new FakeRouter(),
+      getToken: () => 'tok',
+      importModule: async (url) => {
+        if (!url.includes('/plugins/FactoryModal/')) {
+          throw new Error(`unexpected plugin module ${url}`);
+        }
+        return {
+          default: () => {
+            showModal(
+              createElement(ModalRoot, null, createElement('button', null, 'Factory modal')),
+            );
+            return { content: createElement('span', null, 'Factory panel') };
+          },
+        };
+      },
+    });
+    try {
+      await act(async () => {
+        await loader.sync([summary({ name: 'FactoryModal' })]);
+      });
+      assert.ok(document.querySelector('.zerodeck-modal-host'));
+      await act(async () => {
+        loader.unload('FactoryModal');
+      });
+      assert.equal(document.querySelector('.zerodeck-modal-host'), null);
+    } finally {
+      loader.dispose();
+    }
+  } finally {
+    if (previousReactDom === undefined) delete scope.SP_REACTDOM;
+    else scope.SP_REACTDOM = previousReactDom;
+    if (previousActEnvironment === undefined) delete scope.IS_REACT_ACT_ENVIRONMENT;
+    else scope.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment;
+  }
+});
+
+test('a render throw inside a modal owner scope does not leave the owner registered', async () => {
+  const scope = globalThis as Record<string, unknown>;
+  const previousReactDom = scope.SP_REACTDOM;
+  const previousActEnvironment = scope.IS_REACT_ACT_ENVIRONMENT;
+  scope.SP_REACTDOM = { createRoot };
+  scope.IS_REACT_ACT_ENVIRONMENT = true;
+  const ownerA = {};
+  const ownerB = {};
+  const ErrorBoundary = DFL.ErrorBoundary as ComponentType<{ children?: ReactNode }>;
+  const ModalRoot = DFL.ModalRoot as ComponentType<Record<string, unknown>>;
+  function Throwing(): never {
+    throw new Error('render boom');
+  }
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const originalError = console.error;
+  console.error = () => {};
+  try {
+    await act(async () => {
+      root.render(
+        createElement(
+          Fragment,
+          null,
+          createElement(
+            ErrorBoundary,
+            { key: 'b' },
+            bindPluginModalOwner(ownerB, createElement('span', null, 'Plugin B')) as ReactNode,
+          ),
+          createElement(
+            ErrorBoundary,
+            { key: 'a' },
+            bindPluginModalOwner(ownerA, createElement(Throwing)) as ReactNode,
+          ),
+        ),
+      );
+    });
+    const modal = showModal(
+      createElement(ModalRoot, null, createElement('button', null, 'Owned modal')),
+    );
+    await act(async () => {});
+    assert.ok(document.querySelector('.zerodeck-modal-host'));
+    closeDflModalHosts(ownerA);
+    assert.ok(
+      document.querySelector('.zerodeck-modal-host'),
+      'the owner whose render threw is not registered',
+    );
+    closeDflModalHosts(ownerB);
+    assert.equal(
+      document.querySelector('.zerodeck-modal-host'),
+      null,
+      'the committed owner remains the fallback',
+    );
+    modal.Close();
+  } finally {
+    console.error = originalError;
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
     if (previousReactDom === undefined) delete scope.SP_REACTDOM;
     else scope.SP_REACTDOM = previousReactDom;
     if (previousActEnvironment === undefined) delete scope.IS_REACT_ACT_ENVIRONMENT;

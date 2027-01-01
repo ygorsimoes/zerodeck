@@ -12,6 +12,7 @@ import {
   createElement,
   type ReactNode,
   useEffect,
+  useLayoutEffect,
   useRef,
 } from 'react';
 import { focusElement } from '../qam/focus.ts';
@@ -630,8 +631,8 @@ function forgetMountedModalOwner(owner: object): void {
   if (index >= 0) mountedModalOwners.splice(index, 1);
 }
 
-/** Owner of the plugin UI currently rendering or handling a modal action, when known. */
-export function currentDflModalOwner(): object | undefined {
+/** Owner of the plugin UI currently handling a modal action, when known. */
+function currentDflModalOwner(): object | undefined {
   return (
     scopedModalOwners[scopedModalOwners.length - 1] ??
     mountedModalOwners[mountedModalOwners.length - 1]
@@ -649,11 +650,17 @@ export function runWithDflModalOwner<T>(owner: object | undefined, run: () => T)
   }
 }
 
-/** Associates plugin content with the attempt that owns modals opened from its UI. */
+/**
+ * Associates plugin content with the attempt that owns modals opened from its UI.
+ *
+ * Owners register in a layout effect after commit: a render that throws or is discarded never
+ * registers, and unmount clears the registration. Calling `showModal` during React render is
+ * therefore unsupported (factory-time and event-handler calls are owned through
+ * `runWithDflModalOwner` or the committed scope).
+ */
 function PluginModalOwnerScope(props: { owner: object; children?: ReactNode }): ReactNode {
   const { owner, children } = props;
-  rememberMountedModalOwner(owner);
-  useEffect(() => {
+  useLayoutEffect(() => {
     rememberMountedModalOwner(owner);
     return () => forgetMountedModalOwner(owner);
   }, [owner]);
@@ -721,13 +728,6 @@ export function closeDflModalHosts(owner?: object): void {
     if (owner === undefined || record.owner === owner) record.close();
   }
   if (owner === undefined) openModalHosts.clear();
-}
-
-/**
- * Closes every modal host when the panel surface unmounts, regardless of plugin ownership.
- */
-export function closeAllDflModalHosts(): void {
-  closeDflModalHosts();
 }
 
 /** The component type plugin bundles receive for `react` externalized to `SP_REACT`. */

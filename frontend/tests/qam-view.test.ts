@@ -593,7 +593,10 @@ test('tab activation keeps focus on the tab and programmatic switches focus the 
     assert.ok(pluginsTab && systemTab);
     assert.equal(pluginsTab.getAttribute('aria-controls'), 'zerodeck-tabpanel-plugins');
     assert.equal(systemTab.getAttribute('aria-controls'), 'zerodeck-tabpanel-system');
-    assert.equal(doc.querySelector('#zerodeck-tabpanel-plugins')?.getAttribute('role'), 'tabpanel');
+    const pluginsPanel = doc.querySelector('#zerodeck-tabpanel-plugins');
+    assert.equal(pluginsPanel?.getAttribute('role'), 'tabpanel');
+    assert.equal(pluginsPanel?.getAttribute('aria-labelledby'), 'zerodeck-tab-plugins');
+    assert.equal(pluginsPanel?.hasAttribute('aria-label'), false);
 
     systemTab.focus();
     await act(async () => {
@@ -604,6 +607,8 @@ test('tab activation keeps focus on the tab and programmatic switches focus the 
 
     const systemPanel = doc.querySelector<HTMLElement>('#zerodeck-tabpanel-system');
     assert.ok(systemPanel);
+    assert.equal(systemPanel.getAttribute('aria-labelledby'), 'zerodeck-tab-system');
+    assert.equal(systemPanel.hasAttribute('aria-label'), false);
     systemPanel.focus();
     await act(async () => {
       setTabRef('plugins');

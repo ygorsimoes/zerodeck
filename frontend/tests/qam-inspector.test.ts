@@ -297,3 +297,72 @@ test('inspector degrades on failures while preserving previous successful fields
   assert.equal(state.health.Demo?.state, 'Running');
   assert.equal(state.installed?.version, '0.1.7');
 });
+
+test('inspector stop/start serializes health and update RPCs across generations', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const health = [deferred<unknown[]>(), deferred<unknown[]>()];
+  const updates = [deferred<unknown>(), deferred<unknown>()];
+  let healthCalls = 0;
+  let updateCalls = 0;
+  const inspector = new Inspector({
+    origin: 'http://127.0.0.1:1337',
+    getToken: () => 'tok',
+    router: {
+      call: (route: string) => {
+        if (route === 'zerodeck/health') {
+          const pending = health[healthCalls];
+          healthCalls += 1;
+          assert.ok(pending);
+          return pending.promise;
+        }
+        if (route === 'zerodeck/update_status') {
+          const pending = updates[updateCalls];
+          updateCalls += 1;
+          assert.ok(pending);
+          return pending.promise;
+        }
+        return Promise.resolve([]);
+      },
+    } as never,
+    fetchCefState: async () => activeCef,
+  });
+
+  try {
+    inspector.start();
+    await flush();
+    assert.equal(healthCalls, 1);
+    assert.equal(updateCalls, 1);
+
+    inspector.stop();
+    inspector.start();
+    await flush();
+    assert.equal(healthCalls, 1, 'the new generation waits for the in-flight health RPC');
+    assert.equal(updateCalls, 1, 'the new generation waits for the in-flight update_status RPC');
+
+    health[0]?.resolve([{ name: 'Old', state: 'Running' }]);
+    updates[0]?.resolve({
+      installed,
+      update: { outcome: 'never' },
+    });
+    await flush();
+    await flush();
+    assert.equal(healthCalls, 2, 'health polls again once the old RPC settles');
+    assert.equal(updateCalls, 2, 'update_status polls again once the old RPC settles');
+    assert.deepEqual(inspector.store.get().health, {}, 'the stale generation never applies state');
+
+    const installedB = { ...installed, build_id: 'build-b' };
+    health[1]?.resolve([{ name: 'New', state: 'Running' }]);
+    updates[1]?.resolve({
+      installed: installedB,
+      update: { outcome: 'never' },
+    });
+    await flush();
+    const state = inspector.store.get();
+    assert.equal(state.health.New?.state, 'Running');
+    assert.equal(state.health.Old, undefined, 'stale health rows are dropped');
+    assert.equal(state.installed?.build_id, 'build-b');
+  } finally {
+    inspector.stop();
+    vi.useRealTimers();
+  }
+});

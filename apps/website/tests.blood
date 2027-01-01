@@ -280,7 +280,7 @@ test "fixture build renders every page, sidebar order, links, sitemap, llms, rob
         let out_dir: str = "/zc-build-out"
         write_build_fixture(root.clone(), true)?
         let rep = build_site_at(root.clone(), out_dir.clone(), "rev-test")?
-        assert rep.pages.len() == 13u64
+        assert rep.pages.len() == 14u64
         assert rep.runtime_emitted
         assert rep.tap_emitted
 
@@ -372,7 +372,7 @@ test "search dialog markup and hashed lazy script asset are emitted" {
         let out_dir: str = "/zc-search-out"
         write_build_fixture(root.clone(), true)?
         let rep = build_site_at(root.clone(), out_dir.clone(), "rev-test")?
-        assert rep.pages.len() == 13u64
+        assert rep.pages.len() == 14u64
 
         let docs_index: str = std.sys.Fs.read_text("${out_dir}/docs/index.html")?
         assert docs_index.contains("data-testid=\"search-trigger\"")
@@ -499,7 +499,7 @@ test "real docs render every meta.json page, rewritten links, sitemap, llms and 
         }
 
         let rep = build_site_at(".", out_dir.clone(), "testrev")?
-        assert rep.pages.len() == docs.pages.len() + 2u64
+        assert rep.pages.len() == docs.pages.len() + 3u64
         let sitemap: str = std.sys.Fs.read_text("${out_dir}/sitemap.xml")?
         for page in docs.pages {
             let html_rel: str = if page.slug.len() == 0u64 {
@@ -694,6 +694,138 @@ test "real docs render every meta.json page, rewritten links, sitemap, llms and 
         assert css.contains("border-radius: 0;")
         assert !css.contains("__ZD_FONT_")
 
+        let _ = try { std.sys.Fs.remove_tree(out_dir)? }
+    }
+}
+
+
+priv fn approx_eq(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) < 0.0001f64
+}
+
+test "benchmark ratio math is direction-aware with honest losses and zero guards" {
+    let lower: f64 = bench_comparison_factor(10.0f64, 25.0f64, "lower_is_better".clone()) ?? 0.0f64
+    assert approx_eq(lower, 2.5f64)
+    assert bench_zerodeck_better(10.0f64, 25.0f64, "lower_is_better".clone())
+    assert !bench_factor_is_loss(10.0f64, 25.0f64, "lower_is_better".clone())
+    let win_text: str = bench_factor_text(10.0f64, 25.0f64, "lower_is_better".clone()) ?? ""
+    assert win_text == "2.50× faster"
+
+    let loss_factor: f64 = bench_comparison_factor(25.0f64, 10.0f64, "lower_is_better".clone()) ?? 0.0f64
+    assert approx_eq(loss_factor, 2.5f64)
+    assert bench_factor_is_loss(25.0f64, 10.0f64, "lower_is_better".clone())
+    let loss_text: str = bench_factor_text(25.0f64, 10.0f64, "lower_is_better".clone()) ?? ""
+    assert loss_text == "2.50× slower · rival faster"
+
+    let higher: f64 = bench_comparison_factor(2000.0f64, 1000.0f64, "higher_is_better".clone()) ?? 0.0f64
+    assert approx_eq(higher, 2.0f64)
+    let higher_loss: f64 = bench_comparison_factor(1000.0f64, 2000.0f64, "higher_is_better".clone()) ?? 0.0f64
+    assert approx_eq(higher_loss, 2.0f64)
+    assert bench_factor_is_loss(1000.0f64, 2000.0f64, "higher_is_better".clone())
+    assert bench_comparison_factor(0.0f64, 5.0f64, "lower_is_better".clone()) is .None
+    let equal_text: str = bench_factor_text(10.0f64, 10.0f64, "lower_is_better".clone()) ?? ""
+    assert equal_text == "equal"
+
+    assert approx_eq(bench_bar_width(25.0f64, .Some(100.0f64)), 25.0f64)
+    assert approx_eq(bench_bar_width(100.0f64, .Some(25.0f64)), 100.0f64)
+    assert approx_eq(bench_bar_width(12.0f64, .None), 100.0f64)
+    assert bench_format_value("bytes".clone(), 1048576.0f64) == "1.00 MiB"
+    assert bench_format_value("ms".clone(), 10.0f64) == "10.00 ms"
+}
+
+test "fixture benchmark results render both players, computed ratio, raw JSON, not-measured list and teaser" {
+    provide { std.sys.SystemFs } {
+        let out_dir: str = "/var/tmp/zerodeck-website-bench-fixture"
+        let _ = try { std.sys.Fs.remove_tree(out_dir.clone())? }
+        let rep = build_site_at_with_bench(
+            ".".clone(),
+            out_dir.clone(),
+            "rev-bench".clone(),
+            .Some("apps/website/testdata/benchmarks-latest-both.json".clone()),
+        )?
+        assert rep.pages.len() >= 4u64
+
+        let page: str = std.sys.Fs.read_text("${out_dir}/benchmarks/index.html")?
+        assert page.contains("<title>Benchmarks — ZeroDeck</title>")
+        assert page.contains("Measured on every merge")
+        assert page.contains("data-metric-id=\"binary_bytes\"")
+        assert page.contains("data-player=\"zerodeck\"")
+        assert page.contains("data-player=\"decky\"")
+        assert page.contains("1.00 MiB")
+        assert page.contains("16.00 MiB")
+        assert page.contains("16.00× smaller")
+        assert page.contains("2.50× faster")
+        assert page.contains("plugin_load_ms_p50")
+        assert page.contains("id=\"plugins\"")
+        assert page.contains("1.25× slower · rival faster")
+        assert page.contains("zd-bench-factor--loss")
+        assert page.contains("noisier (CV &gt; 20%)")
+        assert page.contains("href=\"/zerodeck/benchmarks/latest.json\"")
+        assert page.contains("full results →")
+        assert page.contains("2027-01-02T03:04:05Z")
+        assert page.contains("0123456789abcdef0123456789abcdef01234567")
+        assert page.contains("github-ubuntu-latest")
+        assert page.contains("v2 / common-v1")
+        assert page.contains("Decky Loader v4.0.0")
+        assert page.contains("GPL-2.0, black-box")
+        assert page.contains("Steam CEF injection")
+        assert page.contains("Game Mode FPS")
+        assert page.contains("physical Steam Deck")
+        assert page.contains("PyInstaller")
+        assert page.contains("system Python")
+        assert page.contains("id=\"not-measured\"")
+        assert page.contains("href=\"#size\"")
+        assert page.contains("href=\"#startup\"")
+        assert page.contains("href=\"#rpc\"")
+        assert page.contains("href=\"#memory\"")
+        assert page.contains("href=\"#not-measured\"")
+
+        let raw: str = std.sys.Fs.read_text("${out_dir}/benchmarks/latest.json")?
+        assert raw.contains("\"schema_version\": 2")
+        assert raw.contains("\"id\": \"decky-loader\"")
+
+        let landing: str = std.sys.Fs.read_text("${out_dir}/index.html")?
+        assert landing.contains("zd-bench-teaser")
+        assert landing.contains("2.50× faster")
+        assert landing.contains("startup than <strong>Decky Loader v4.0.0</strong>")
+        assert landing.contains("href=\"/zerodeck/benchmarks/\"")
+        assert landing.contains("full results →")
+
+        let sitemap: str = std.sys.Fs.read_text("${out_dir}/sitemap.xml")?
+        assert sitemap.contains("<loc>https://ygorsimoes.github.io/zerodeck/benchmarks/</loc>")
+        assert !sitemap.contains("benchmarks/latest.json")
+        let llms: str = std.sys.Fs.read_text("${out_dir}/llms.txt")?
+        assert llms.contains("- [Benchmarks](/zerodeck/benchmarks/)")
+
+        let _ = try { std.sys.Fs.remove_tree(out_dir)? }
+    }
+}
+
+test "committed baseline renders ZeroDeck-only rows and fabricates no Decky comparison" {
+    provide { std.sys.SystemFs } {
+        let out_dir: str = "/var/tmp/zerodeck-website-bench-baseline"
+        let _ = try { std.sys.Fs.remove_tree(out_dir.clone())? }
+        let rep = build_site_at(".", out_dir.clone(), "rev-baseline")?
+        assert rep.pages.len() >= 4u64
+
+        let page: str = std.sys.Fs.read_text("${out_dir}/benchmarks/index.html")?
+        assert page.contains("data-metric-id=\"binary_bytes\"")
+        assert page.contains("data-player=\"zerodeck\"")
+        assert !page.contains("data-player=\"decky\"")
+        assert !page.contains("zd-bench-factor")
+        assert !page.contains("× faster")
+        assert !page.contains("× slower")
+        assert page.contains("zd-bench-rival-pending")
+        assert page.contains("Rival comparison published after the first main merge")
+        assert page.contains("Decky Loader v4.0.0")
+        let raw_exists: bool = try { std.sys.Fs.exists("${out_dir}/benchmarks/latest.json")? } catch { std.sys.IoError { .. } => false }
+        assert raw_exists
+
+        let landing: str = std.sys.Fs.read_text("${out_dir}/index.html")?
+        assert landing.contains("ZeroDeck baseline:")
+        assert landing.contains("Rival comparison published after the first main merge.")
+        assert !landing.contains("× faster")
+        assert landing.contains("href=\"/zerodeck/benchmarks/\"")
         let _ = try { std.sys.Fs.remove_tree(out_dir)? }
     }
 }

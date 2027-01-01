@@ -450,6 +450,7 @@ pub fn build_llms_txt(pages: [DocPage], revision: str) -> str {
         let page: DocPage = pages[idx]
         lines.push("- [${page.title}](${markdown_route(page.slug.clone(), SITE_BASE_PATH)})")
     }
+    lines.push("- [Benchmarks](${SITE_BASE_PATH}/benchmarks/)".clone())
     "${std.text.join(lines, "\n")}\n"
 }
 
@@ -480,6 +481,18 @@ pub fn build_site_at(
     out_dir: str,
     revision: str,
 ) -> web.build.Report needs { std.sys.Fs } fails { WebsiteError } {
+    build_site_at_with_bench(repo_root, out_dir, revision, .None)?
+}
+
+/// Builds the ZeroDeck static site, reading benchmark summary JSON from `bench_path` when set
+/// (for example `ZERODECK_BENCH_RESULTS`) or the committed `bench/baseline.json` otherwise.
+pub fn build_site_at_with_bench(
+    repo_root: str,
+    out_dir: str,
+    revision: str,
+    bench_path: Option<str>,
+) -> web.build.Report needs { std.sys.Fs } fails { WebsiteError } {
+    let bench_data: Option<BenchData> = load_benchmark_data(repo_root.clone(), bench_path)?
     let docs: SiteDocs = load_site_docs(repo_root.clone())?
     let rendered: Vec<RenderedDoc> = []
     let ri: u64 = 0u64
@@ -552,13 +565,34 @@ pub fn build_site_at(
         false,
         assets.clone(),
     )
+    let bench_teaser: str = render_landing_teaser(SITE_BASE_PATH.clone(), bench_data.clone())
     let landing_body: str = render_landing(
         SITE_BASE_PATH.clone(),
         revision.clone(),
         binary_budget.clone(),
         assets.search_js_url.clone(),
+        bench_teaser,
     )
     add_site_page(mut site, "/", landing_head, landing_body, true)
+
+    let benchmarks_head: web.Head = site_head(
+        "Benchmarks — ZeroDeck",
+        "ZeroDeck benchmark results measured on every merge: binary size, startup, RPC latency, memory and plugin load against pinned Decky Loader.",
+        site.canonical("/benchmarks/"),
+        false,
+        assets.clone(),
+    )
+    let benchmarks_body: str = render_benchmarks_page(
+        SITE_BASE_PATH.clone(),
+        revision.clone(),
+        bench_data.clone(),
+        assets.search_js_url.clone(),
+    )
+    add_site_page(mut site, "/benchmarks/", benchmarks_head, benchmarks_body, true)
+    match bench_data.clone() {
+        .Some(data) => site.add_raw("benchmarks/latest.json", data.raw_json.clone()),
+        .None => {}
+    }
 
     let not_found_head: web.Head = site_head(
         "Page not found — ZeroDeck",

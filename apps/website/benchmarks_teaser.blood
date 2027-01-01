@@ -1,0 +1,132 @@
+/// Landing-page benchmark teaser rendered from the same schema v2 JSON as `/benchmarks/`.
+namespace website
+
+// ─── Landing teaser ───────────────────────────────────────────────────────────────────────────
+
+priv fn bench_short_metric_name(metric_id: str) -> str {
+    if metric_id == "binary_bytes" {
+        "daemon binary".clone()
+    } else if metric_id == "startup_ms_p50" {
+        "startup".clone()
+    } else if metric_id == "pss_kib_p50" || metric_id == "pss_kib_max" {
+        "idle memory".clone()
+    } else if metric_id == "throughput_rps" {
+        "throughput".clone()
+    } else if metric_id == "ping_ms_p50" {
+        "ping latency".clone()
+    } else if metric_id == "echo_ms_p50" {
+        "echo latency".clone()
+    } else if metric_id == "pipeline_echo_ms_p50" {
+        "pipelined echo latency".clone()
+    } else {
+        metric_id.clone()
+    }
+}
+
+pub fn render_landing_teaser(base: str, data: Option<BenchData>) -> str {
+    let .Some(d) = data else {
+        return "".clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("<section id=\"benchmarks\" class=\"zd-bench-teaser\" aria-labelledby=\"bench-teaser-title\">\n<div class=\"zd-container zd-bench-teaser-inner\">\n<p class=\"zd-eyebrow\" id=\"bench-teaser-title\">// benchmarks · measured on every merge</p>\n")
+    if bench_has_rival_data(d.clone()) {
+        let rival_label: str = bench_rival_label(d.clone())
+        let primary: Option<BenchMetric> = match bench_find_metric(d.clone(), "startup_ms_p50".clone()) {
+            .Some(m) => .Some(m),
+            .None => match bench_find_metric(d.clone(), "binary_bytes".clone()) {
+                .Some(m) => .Some(m),
+                .None => .None,
+            },
+        }
+        let rendered_primary: bool = false
+        match primary {
+            .Some(metric) => {
+                match metric.decky.clone() {
+                    .Some(rival) => {
+                        match bench_comparison_factor(metric.zerodeck.median, rival.median, metric.direction.clone()) {
+                            .Some(factor) => {
+                                let factor_text: str = std.text.fmt_f64_fixed(factor, 2u64)
+                                let better: bool = bench_zerodeck_better(metric.zerodeck.median, rival.median, metric.direction.clone())
+                                let word: str = if metric.id == "binary_bytes" {
+                                    if better { "smaller".clone() } else { "larger".clone() }
+                                } else if better {
+                                    "faster".clone()
+                                } else {
+                                    "slower".clone()
+                                }
+                                out.push_str("<p class=\"zd-bench-teaser-line\"><span class=\"zd-bench-teaser-factor")
+                                if bench_factor_is_loss(metric.zerodeck.median, rival.median, metric.direction.clone()) {
+                                    out.push_str(" zd-bench-teaser-factor--loss")
+                                }
+                                out.push_str("\">${factor_text}× ${word}</span> ")
+                                bench_push_escaped(mut out, bench_short_metric_name(metric.id.clone()))
+                                out.push_str(" than <strong>")
+                                bench_push_escaped(mut out, rival_label.clone())
+                                out.push_str("</strong>")
+                                rendered_primary = true
+                                // Secondary size factor when startup is the headline.
+                                if metric.id == "startup_ms_p50" {
+                                    match bench_find_metric(d.clone(), "binary_bytes".clone()) {
+                                        .Some(size_metric) => {
+                                            match size_metric.decky.clone() {
+                                                .Some(size_rival) => {
+                                                    match bench_comparison_factor(size_metric.zerodeck.median, size_rival.median, size_metric.direction.clone()) {
+                                                        .Some(size_factor) => {
+                                                            let size_better: bool = bench_zerodeck_better(size_metric.zerodeck.median, size_rival.median, size_metric.direction.clone())
+                                                            let size_word: str = if size_better { "smaller".clone() } else { "larger".clone() }
+                                                            out.push_str(" <span class=\"zd-bench-teaser-sep\" aria-hidden=\"true\">·</span> ${std.text.fmt_f64_fixed(size_factor, 2u64)}× ${size_word} daemon binary")
+                                                        }
+                                                        .None => {}
+                                                    }
+                                                }
+                                                .None => {}
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                                out.push_str("</p>\n")
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        if !rendered_primary {
+            out.push_str("<p class=\"zd-bench-teaser-line\">Benchmarks against <strong>")
+            bench_push_escaped(mut out, rival_label)
+            out.push_str("</strong> are published on every merge.</p>\n")
+        }
+        out.push_str("<p class=\"zd-bench-teaser-meta\">measured on every merge · <a href=\"")
+        bench_push_escaped(mut out, "${base}/benchmarks/")
+        out.push_str("\">full results →</a></p>\n")
+    } else {
+        out.push_str("<p class=\"zd-bench-teaser-line\">ZeroDeck baseline:")
+        let size_metric: Option<BenchMetric> = bench_find_metric(d.clone(), "binary_bytes".clone())
+        match size_metric {
+            .Some(metric) => {
+                out.push_str(" <strong>")
+                bench_push_escaped(mut out, bench_format_value(metric.unit.clone(), metric.zerodeck.median))
+                out.push_str("</strong> daemon binary")
+            }
+            .None => {}
+        }
+        let startup_metric: Option<BenchMetric> = bench_find_metric(d.clone(), "startup_ms_p50".clone())
+        match startup_metric {
+            .Some(metric) => {
+                out.push_str(" · <strong>")
+                bench_push_escaped(mut out, bench_format_value(metric.unit.clone(), metric.zerodeck.median))
+                out.push_str("</strong> cold start")
+            }
+            .None => {}
+        }
+        out.push_str(". Rival comparison published after the first main merge.</p>\n<p class=\"zd-bench-teaser-meta\"><a href=\"")
+        bench_push_escaped(mut out, "${base}/benchmarks/")
+        out.push_str("\">full results →</a></p>\n")
+    }
+    out.push_str("</div>\n</section>\n")
+    std.text.from_utf8_lossy(out.view_of())
+}

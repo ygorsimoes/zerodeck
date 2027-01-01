@@ -169,6 +169,100 @@ test "spawn FFI accepts an empty argv blob and terminates the default argv[0] wi
     }
 }
 
+test "spawn FFI closes owned pair descriptors on validation failures" {
+    provide { SpawnHost, std.os.Libc, std.sys.Unix.Live, std.sys.SystemFs } {
+        let before: u64 = fd_count()?;
+        let groups: Vec<u32> = Vec.new<u32>();
+
+        // Missing trailing NUL on `path` must close all four descriptors.
+        let bad_path = std.bytes.Bytes.with_capacity(16u64);
+        bad_path.push_str("/bin/true");
+        let empty = std.bytes.Bytes.new();
+        let bad_cwd_empty = std.bytes.Bytes.new();
+        let (out_read1, out_write1) = std.sys.Unix.pair()?
+        let err_pair1 = match (try { std.sys.Unix.pair()? }) {
+            .Ok(p) => p,
+            .Err(err) => {
+                close_owned(move out_read1)
+                close_owned(move out_write1)
+                fail err
+            },
+        }
+        let (err_read1, err_write1) = move err_pair1
+        let result1: SpawnResult = SpawnResult { pid: -1i64, out_fd: -1i32, err_fd: -1i32, status: 0i32 };
+        let rc1: i32 = SpawnSys.spawn(
+            bad_path.view_of(),
+            empty.view_of(),
+            empty.view_of(),
+            bad_cwd_empty.view_of(),
+            groups.view_of(),
+            0u32,
+            0u32,
+            1i32,
+            15i32,
+            -1i32,
+            0i32,
+            std.os.current_pid().to_i64(),
+            out_read1.borrow().raw_fd(),
+            out_write1.borrow().raw_fd(),
+            err_read1.borrow().raw_fd(),
+            err_write1.borrow().raw_fd(),
+            mut result1,
+        );
+        assert rc1 == std.os.EINVAL;
+        assert result1.status == std.os.EINVAL;
+        let _ = std.os.into_raw(move out_read1);
+        let _ = std.os.into_raw(move out_write1);
+        let _ = std.os.into_raw(move err_read1);
+        let _ = std.os.into_raw(move err_write1);
+        assert fd_count()? == before;
+
+        // Missing trailing NUL on `cwd` must close all four descriptors too.
+        let good_path = std.bytes.Bytes.with_capacity(16u64);
+        good_path.push_str("/bin/true");
+        good_path.push_byte(0u8);
+        let bad_cwd = std.bytes.Bytes.with_capacity(16u64);
+        bad_cwd.push_str("/tmp");
+        let (out_read2, out_write2) = std.sys.Unix.pair()?
+        let err_pair2 = match (try { std.sys.Unix.pair()? }) {
+            .Ok(p) => p,
+            .Err(err) => {
+                close_owned(move out_read2)
+                close_owned(move out_write2)
+                fail err
+            },
+        }
+        let (err_read2, err_write2) = move err_pair2
+        let result2: SpawnResult = SpawnResult { pid: -1i64, out_fd: -1i32, err_fd: -1i32, status: 0i32 };
+        let rc2: i32 = SpawnSys.spawn(
+            good_path.view_of(),
+            empty.view_of(),
+            empty.view_of(),
+            bad_cwd.view_of(),
+            groups.view_of(),
+            0u32,
+            0u32,
+            1i32,
+            15i32,
+            -1i32,
+            0i32,
+            std.os.current_pid().to_i64(),
+            out_read2.borrow().raw_fd(),
+            out_write2.borrow().raw_fd(),
+            err_read2.borrow().raw_fd(),
+            err_write2.borrow().raw_fd(),
+            mut result2,
+        );
+        assert rc2 == std.os.EINVAL;
+        assert result2.status == std.os.EINVAL;
+        let _ = std.os.into_raw(move out_read2);
+        let _ = std.os.into_raw(move out_write2);
+        let _ = std.os.into_raw(move err_read2);
+        let _ = std.os.into_raw(move err_write2);
+        assert fd_count()? == before;
+    }
+}
+
 test "spawn captures stdout and stderr and wait_kill returns exit status 3" {
     provide { SpawnHost, std.os.Libc, std.sys.Unix.Live } {
         let req: SpawnRequest = SpawnRequest.new("/bin/sh");

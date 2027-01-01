@@ -477,27 +477,66 @@ pub fn bench_stats_noisy(stats: BenchStats) -> bool {
     stats.stability == "noisy" || stats.cv > 0.20f64
 }
 
+priv fn bench_group_thousands(digits: str) -> str {
+    let len: u64 = digits.len()
+    if len <= 3u64 {
+        return digits.clone()
+    }
+    let out: str = ""
+    let first: u64 = len % 3u64
+    let i: u64 = 0u64
+    if first > 0u64 {
+        out = "${out}${digits[0u64..first].clone()}"
+        i = first
+    }
+    while i < len {
+        if out.len() > 0u64 {
+            out = "${out},"
+        }
+        out = "${out}${digits[i..(i + 3u64)].clone()}"
+        i += 3u64
+    }
+    out
+}
+
+priv fn bench_fmt_number(value: f64, decimals: u64) -> str {
+    let raw: str = std.text.fmt_f64_fixed(value, decimals)
+    match find_sub(raw.clone(), ".".clone(), 0u64) {
+        .Some(pos) => "${bench_group_thousands(raw[0u64..pos].clone())}${raw[pos..raw.len()].clone()}",
+        .None => bench_group_thousands(raw),
+    }
+}
+
 /// Formats a metric value with its unit for display (MiB for bytes/large KiB, ms, req/s, count).
 pub fn bench_format_value(unit: str, value: f64) -> str {
     if unit == "bytes" {
-        "${std.text.fmt_f64_fixed(value / 1048576.0f64, 2u64)} MiB"
+        "${bench_fmt_number(value / 1048576.0f64, 2u64)} MiB"
     } else if unit == "KiB" {
         if value >= 1024.0f64 {
-            "${std.text.fmt_f64_fixed(value / 1024.0f64, 2u64)} MiB"
+            "${bench_fmt_number(value / 1024.0f64, 2u64)} MiB"
         } else {
-            "${std.text.fmt_f64_fixed(value, 0u64)} KiB"
+            "${bench_fmt_number(value, 0u64)} KiB"
         }
     } else if unit == "ms" {
-        "${std.text.fmt_f64_fixed(value, 2u64)} ms"
+        "${bench_fmt_number(value, 2u64)} ms"
     } else if unit == "req/s" {
-        "${std.text.fmt_f64_fixed(value, 2u64)} req/s"
+        "${bench_fmt_number(value, 2u64)} req/s"
     } else if unit == "count" {
-        std.text.fmt_f64_fixed(value, 0u64)
+        bench_fmt_number(value, 0u64)
     } else if unit.len() > 0u64 {
-        "${std.text.fmt_f64_fixed(value, 2u64)} ${unit}"
+        "${bench_fmt_number(value, 2u64)} ${unit}"
     } else {
-        std.text.fmt_f64_fixed(value, 2u64)
+        bench_fmt_number(value, 2u64)
     }
+}
+
+/// Escapes a display value and joins value/unit pairs with non-breaking spaces.
+priv fn bench_units_html(text: str) -> str {
+    escape_html(text.clone()).replace(" ", "&nbsp;")
+}
+
+priv fn bench_push_units(mut out: std.bytes.Bytes, text: str) {
+    out.push_str(bench_units_html(text))
 }
 
 /// Formats a CV fraction as a percentage with one decimal place.
@@ -685,7 +724,7 @@ priv fn render_bench_player(
     out.push_str("\" style=\"width: ")
     out.push_str(std.text.fmt_f64_fixed(width, 2u64))
     out.push_str("%\"></span></div>\n<span class=\"zd-bench-value\">")
-    bench_push_escaped(mut out, value_text.clone())
+    bench_push_units(mut out, value_text.clone())
     out.push_str("</span>\n<span class=\"zd-bench-stat\">")
     bench_push_escaped(mut out, bench_stats_note(stats))
     out.push_str("</span>\n</div>\n")
@@ -831,8 +870,7 @@ struct BenchHeroStat {
     label: str,
     value: str,
     detail: str,
-    claim_win: str,
-    claim_loss: str,
+    badge: str,
     loss: bool,
     present: bool,
 }
@@ -842,10 +880,9 @@ priv fn bench_hero_stat(
     metric_id: str,
     key: str,
     label: str,
-    win_claim: str,
-    loss_claim: str,
     win_verb: str,
     loss_verb: str,
+    badge: str,
     rival_short: str,
 ) -> BenchHeroStat {
     let present: bool = false
@@ -855,32 +892,34 @@ priv fn bench_hero_stat(
     match bench_compare_metric(data.clone(), metric_id) {
         .Some(cmp) => {
             present = true
-            value = "${std.text.fmt_f64_fixed(cmp.factor, 2u64)}×"
+            value = "${bench_fmt_number(cmp.factor, 2u64)}×"
             loss = !cmp.better
             let z_text: str = bench_format_value(cmp.unit.clone(), cmp.zerodeck_median)
             let r_text: str = bench_format_value(cmp.unit.clone(), cmp.rival_median)
+            let vs_sep: str = if cmp.unit == "req/s" { "&nbsp;vs ".clone() } else { "&nbsp;vs&nbsp;".clone() }
+            let pair: str = "${bench_units_html(z_text)}${vs_sep}${bench_units_html(r_text)}"
             if cmp.better {
-                detail = "${win_verb} · ${z_text} vs ${r_text}"
+                detail = "${escape_html(win_verb.clone())} · ${pair}"
             } else {
-                detail = "${rival_short} ${loss_verb} · ${z_text} vs ${r_text}"
+                detail = "${escape_html(rival_short.clone())} ${escape_html(loss_verb.clone())} · ${pair}"
             }
         }
         .None => {}
     }
-    BenchHeroStat { key: key.clone(), label: label.clone(), value: value, detail: detail, claim_win: win_claim.clone(), claim_loss: loss_claim.clone(), loss: loss, present: present }
+    BenchHeroStat { key: key.clone(), label: label.clone(), value: value, detail: detail, badge: badge.clone(), loss: loss, present: present }
 }
 
 priv fn bench_hero_stats(data: BenchData, rival_short: str) -> Vec<BenchHeroStat> {
+    let prefix: str = if rival_short == "Decky Loader" { "DECKY".clone() } else { "RIVAL".clone() }
     let stats: Vec<BenchHeroStat> = []
     stats.push(bench_hero_stat(
         data.clone(),
         "startup_ms_p50".clone(),
         "startup".clone(),
         "startup".clone(),
-        "faster startup".clone(),
-        "faster startup".clone(),
         "faster".clone(),
         "faster".clone(),
+        "${prefix} FASTER".clone(),
         rival_short.clone(),
     ))
     stats.push(bench_hero_stat(
@@ -888,10 +927,9 @@ priv fn bench_hero_stats(data: BenchData, rival_short: str) -> Vec<BenchHeroStat
         "binary_bytes".clone(),
         "size".clone(),
         "daemon binary".clone(),
-        "smaller binary".clone(),
-        "smaller binary".clone(),
         "smaller".clone(),
         "smaller".clone(),
+        "${prefix} SMALLER".clone(),
         rival_short.clone(),
     ))
     stats.push(bench_hero_stat(
@@ -899,10 +937,9 @@ priv fn bench_hero_stats(data: BenchData, rival_short: str) -> Vec<BenchHeroStat
         "pss_kib_p50".clone(),
         "memory".clone(),
         "idle memory".clone(),
-        "less idle memory".clone(),
-        "less idle memory".clone(),
         "less memory".clone(),
         "uses less memory".clone(),
+        "${prefix} LEANER".clone(),
         rival_short.clone(),
     ))
     stats.push(bench_hero_stat(
@@ -911,9 +948,8 @@ priv fn bench_hero_stats(data: BenchData, rival_short: str) -> Vec<BenchHeroStat
         "throughput".clone(),
         "throughput".clone(),
         "higher throughput".clone(),
-        "faster throughput".clone(),
-        "higher throughput".clone(),
         "faster".clone(),
+        "${prefix} FASTER".clone(),
         rival_short.clone(),
     ))
     stats
@@ -929,16 +965,18 @@ priv fn render_bench_stat_block(mut out: std.bytes.Bytes, stat: BenchHeroStat) {
     }
     out.push_str("\" data-stat=\"")
     bench_push_escaped(mut out, stat.key.clone())
-    out.push_str("\">\n<p class=\"zd-bench-stat-label\">")
+    out.push_str("\">\n<div class=\"zd-bench-stat-head\">\n<p class=\"zd-bench-stat-label\">")
     bench_push_escaped(mut out, stat.label.clone())
-    out.push_str("</p>\n<p class=\"zd-bench-stat-value\">")
-    bench_push_escaped(mut out, stat.value.clone())
     out.push_str("</p>\n")
     if stat.loss {
-        out.push_str("<p class=\"zd-bench-stat-tag\">rival wins</p>\n")
+        out.push_str("<span class=\"zd-bench-stat-tag\">")
+        bench_push_escaped(mut out, stat.badge.clone())
+        out.push_str("</span>\n")
     }
-    out.push_str("<p class=\"zd-bench-stat-detail\">")
-    bench_push_escaped(mut out, stat.detail.clone())
+    out.push_str("</div>\n<p class=\"zd-bench-stat-value\">")
+    bench_push_escaped(mut out, stat.value.clone())
+    out.push_str("</p>\n<p class=\"zd-bench-stat-detail\">")
+    out.push_str(stat.detail.clone())
     out.push_str("</p>\n</div>\n")
 }
 
@@ -949,10 +987,11 @@ priv fn render_bench_credibility(
     rival_label: str,
 ) {
     let rival_license: str = bench_rival_license(data.clone())
+    let rival_name_html: str = "<span class=\"zd-nowrap\">${escape_html(rival_label.clone())}</span>"
     let rival_detail: str = if rival_license.len() > 0u64 {
-        "${rival_label} (${rival_license}, black-box)"
+        "${rival_name_html} (${escape_html(rival_license)}, black-box)"
     } else {
-        "${rival_label} (black-box)"
+        "${rival_name_html} (black-box)"
     }
     let runner_detail: str = data.runner_class.clone()
     if data.runner_os.len() > 0u64 {
@@ -978,7 +1017,7 @@ priv fn render_bench_credibility(
     out.push_str("</dd></div>\n<div class=\"zd-bench-cred-item\"><dt>samples</dt><dd>")
     bench_push_escaped(mut out, bench_samples_summary(data.clone()))
     out.push_str("</dd></div>\n<div class=\"zd-bench-cred-item\"><dt>rival</dt><dd>")
-    bench_push_escaped(mut out, rival_detail)
+    out.push_str(rival_detail)
     out.push_str("</dd></div>\n<div class=\"zd-bench-cred-item\"><dt>raw</dt><dd><a href=\"")
     bench_push_escaped(mut out, "${base}/benchmarks/latest.json")
     out.push_str("\">latest.json ↓</a></dd></div>\n</dl>\n")
@@ -996,8 +1035,9 @@ priv fn render_bench_hero(
     out.push_str("${data.protocol_version}")
     out.push_str("</p>\n<h1 id=\"bench-title\" class=\"zd-bench-title\">")
     if has_rival {
-        out.push_str("ZeroDeck vs ")
+        out.push_str("ZeroDeck vs <span class=\"zd-nowrap\">")
         bench_push_escaped(mut out, rival_label.clone())
+        out.push_str("</span>")
     } else {
         out.push_str("Measured on every merge")
     }
@@ -1013,20 +1053,19 @@ priv fn render_bench_hero(
         }
         out.push_str("</code> run against the SHA-256-pinned competitor in the same container. ZeroDeck is crimson, the rival is grey hatch, and every metric where the rival wins is labelled honestly.</p>\n")
         let stats: Vec<BenchHeroStat> = bench_hero_stats(data.clone(), rival_short.clone())
-        let claim_parts: Vec<str> = []
-        for stat in stats.clone() {
-            if stat.present {
-                if stat.loss {
-                    claim_parts.push("${escape_html(rival_short.clone())} <strong>${stat.value}</strong> ${escape_html(stat.claim_loss.clone())}")
+        match bench_compare_metric(data.clone(), "throughput_rps".clone()) {
+            .Some(cmp) => {
+                out.push_str("<p class=\"zd-bench-claim\">")
+                if cmp.better {
+                    out.push_str("ZeroDeck is <strong>")
                 } else {
-                    claim_parts.push("<strong>${stat.value}</strong> ${escape_html(stat.claim_win.clone())}")
+                    bench_push_escaped(mut out, rival_short.clone())
+                    out.push_str(" is <strong>")
                 }
+                out.push_str("${bench_fmt_number(cmp.factor, 2u64)}×</strong> faster on raw throughput")
+                out.push_str("</p>\n")
             }
-        }
-        if claim_parts.len() > 0u64 {
-            out.push_str("<p class=\"zd-bench-claim\">")
-            out.push_str(std.text.join(claim_parts, " · "))
-            out.push_str("</p>\n")
+            .None => {}
         }
         out.push_str("<div class=\"zd-bench-stats\">\n")
         for stat in stats {

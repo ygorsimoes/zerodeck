@@ -201,6 +201,10 @@ svg {
   max-width: 100%;
 }
 
+.zd-nowrap {
+  white-space: nowrap;
+}
+
 .zd-skip-link {
   position: absolute;
   top: 0.5rem;
@@ -858,10 +862,22 @@ html:not([data-theme="light"]) .zd-theme-icon--dark {
 }
 
 .zd-bench-teaser-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.15rem 0.5rem;
   margin: 0;
-  font-size: 0.86rem;
+  font-size: 0.8rem;
   line-height: 1.65;
   color: var(--zd-body);
+}
+
+.zd-bench-teaser-line--baseline {
+  display: block;
+}
+
+.zd-bench-teaser-tail {
+  white-space: nowrap;
 }
 
 .zd-bench-teaser-factor {
@@ -944,14 +960,16 @@ html:not([data-theme="light"]) .zd-theme-icon--dark {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   margin-top: 1.3rem;
-  border-top: 1px solid var(--zd-border);
-  border-bottom: 1px solid var(--zd-border);
+  border-top: 1px solid var(--zd-rule-strong);
+  border-bottom: 1px solid var(--zd-rule-strong);
 }
 
 .zd-bench-stat-block {
+  display: flex;
+  flex-direction: column;
   min-width: 0;
   padding: 0.85rem 1rem 0.85rem 0;
-  border-right: 1px solid var(--zd-border);
+  border-right: 1px solid var(--zd-rule-strong);
 }
 
 .zd-bench-stat-block + .zd-bench-stat-block {
@@ -961,6 +979,14 @@ html:not([data-theme="light"]) .zd-theme-icon--dark {
 .zd-bench-stat-block:last-child {
   padding-right: 0;
   border-right: 0;
+}
+
+.zd-bench-stat-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.5rem;
+  min-height: 1.5em;
 }
 
 .zd-bench-stat-label {
@@ -988,20 +1014,24 @@ html:not([data-theme="light"]) .zd-theme-icon--dark {
 }
 
 .zd-bench-stat-tag {
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
   width: fit-content;
-  margin: 0.35rem 0 0;
-  padding: 0.02rem 0.35rem;
+  padding: 0.05rem 0.4rem;
   font-size: 0.72rem;
   font-weight: 700;
   line-height: 1.4;
   letter-spacing: 0.04em;
   text-transform: uppercase;
-  color: var(--zd-bg);
-  background: var(--zd-bench-loss);
+  color: var(--zd-fg);
+  background-color: var(--zd-bg);
+  background-image: repeating-linear-gradient(-45deg, var(--zd-rule-strong) 0 1px, transparent 1px 8px);
+  border: 1px solid var(--zd-bench-loss);
+  font-variant-numeric: tabular-nums lining-nums;
 }
 
 .zd-bench-stat-detail {
+  min-height: 2.9em;
   margin: 0.35rem 0 0;
   font-size: 0.72rem;
   line-height: 1.45;
@@ -1023,7 +1053,7 @@ html:not([data-theme="light"]) .zd-theme-icon--dark {
   gap: 0.3rem 1.15rem;
   margin: 1.15rem 0 0;
   padding-top: 0.8rem;
-  border-top: 1px solid var(--zd-border);
+  border-top: 1px solid var(--zd-rule-strong);
 }
 
 .zd-bench-cred-item {
@@ -1040,7 +1070,7 @@ html:not([data-theme="light"]) .zd-theme-icon--dark {
   font-weight: 700;
   letter-spacing: 0.06em;
   text-transform: uppercase;
-  color: var(--zd-accent);
+  color: var(--zd-muted);
 }
 
 .zd-bench-cred dd {
@@ -1181,8 +1211,9 @@ html:not([data-theme="light"]) .zd-theme-icon--dark {
 }
 
 .zd-bench-factor--loss {
-  color: var(--zd-bg);
-  background: var(--zd-bench-loss);
+  color: var(--zd-fg);
+  background-color: var(--zd-bg);
+  background-image: repeating-linear-gradient(-45deg, var(--zd-rule-strong) 0 1px, transparent 1px 8px);
   border-color: var(--zd-bench-loss);
 }
 
@@ -1212,6 +1243,11 @@ html:not([data-theme="light"]) .zd-theme-icon--dark {
 .zd-bench-player--zero .zd-bench-player-name {
   font-weight: 700;
   color: var(--zd-fg);
+}
+
+.zd-bench-player--rival .zd-bench-player-name {
+  white-space: nowrap;
+  overflow-wrap: normal;
 }
 
 .zd-bench-track {
@@ -1322,7 +1358,7 @@ html:not([data-theme="light"]) .zd-theme-icon--dark {
   }
 
   .zd-bench-stat-block:nth-child(n + 3) {
-    border-top: 1px solid var(--zd-border);
+    border-top: 1px solid var(--zd-rule-strong);
   }
 }
 
@@ -1334,6 +1370,15 @@ html:not([data-theme="light"]) .zd-theme-icon--dark {
       "stat stat";
     grid-template-columns: minmax(0, 1fr) auto;
     gap: 0.2rem 0.6rem;
+  }
+
+  .zd-bench-stat-head {
+    min-height: 3.1em;
+    align-content: flex-start;
+  }
+
+  .zd-bench-stat-detail {
+    min-height: 4.35em;
   }
 }
 
@@ -1351,15 +1396,46 @@ html:not([data-theme="light"]) .zd-theme-icon--dark {
   }
 
   .zd-bench-stat-block {
-    padding: 0.7rem 0.55rem 0.7rem 0;
+    padding: 0.7rem 0.35rem 0.7rem 0;
   }
 
   .zd-bench-stat-block + .zd-bench-stat-block {
-    padding-left: 0.55rem;
+    padding-left: 0.35rem;
   }
 
   .zd-bench-stat-block:nth-child(2n) {
     padding-right: 0;
+  }
+}
+
+@media (max-width: 360px) {
+  .zd-bench-stats {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .zd-bench-stat-block,
+  .zd-bench-stat-block + .zd-bench-stat-block,
+  .zd-bench-stat-block:nth-child(2n),
+  .zd-bench-stat-block:nth-child(2n + 1) {
+    padding: 0.7rem 0;
+    border-right: 0;
+    border-top: 1px solid var(--zd-rule-strong);
+  }
+
+  .zd-bench-stat-block:first-child {
+    border-top: 0;
+  }
+
+  .zd-bench-stat-head {
+    min-height: 1.5em;
+  }
+
+  .zd-bench-stat-detail {
+    min-height: 1.45em;
+  }
+
+  .zd-bench-title {
+    font-size: 2rem;
   }
 }
 

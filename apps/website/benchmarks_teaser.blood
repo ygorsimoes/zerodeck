@@ -22,9 +22,9 @@ pub fn render_landing_teaser(base: str, data: Option<BenchData>) -> str {
                 out.push_str("\">")
                 out.push_str(std.text.fmt_f64_fixed(cmp.factor, 2u64))
                 if cmp.better {
-                    out.push_str("× smaller")
+                    out.push_str("× smaller binary")
                 } else {
-                    out.push_str("× larger · rival smaller")
+                    out.push_str("× larger binary · rival smaller")
                 }
                 out.push_str("</span>")
                 wrote_claim = true
@@ -34,7 +34,7 @@ pub fn render_landing_teaser(base: str, data: Option<BenchData>) -> str {
         match bench_compare_metric(d.clone(), "startup_ms_p50".clone()) {
             .Some(cmp) => {
                 if wrote_claim {
-                    out.push_str(" <span class=\"zd-bench-teaser-sep\" aria-hidden=\"true\">·</span> ")
+                    out.push_str("<span class=\"zd-bench-teaser-sep\" aria-hidden=\"true\">·</span>")
                 }
                 out.push_str("<span class=\"zd-bench-teaser-factor")
                 if !cmp.better {
@@ -43,25 +43,26 @@ pub fn render_landing_teaser(base: str, data: Option<BenchData>) -> str {
                 out.push_str("\">")
                 out.push_str(std.text.fmt_f64_fixed(cmp.factor, 2u64))
                 if cmp.better {
-                    out.push_str("× faster")
+                    out.push_str("× faster startup")
                 } else {
-                    out.push_str("× slower · rival faster")
+                    out.push_str("× slower startup · rival faster")
                 }
-                out.push_str("</span> startup")
+                out.push_str("</span>")
                 wrote_claim = true
             }
             .None => {}
         }
+        out.push_str("<span class=\"zd-bench-teaser-tail\">")
         if wrote_claim {
-            out.push_str(" than <strong>")
+            out.push_str("than <strong class=\"zd-nowrap\">")
             bench_push_escaped(mut out, rival_label.clone())
             out.push_str("</strong>")
         } else {
-            out.push_str("Benchmarks against <strong>")
+            out.push_str("Benchmarks against <strong class=\"zd-nowrap\">")
             bench_push_escaped(mut out, rival_label.clone())
             out.push_str("</strong> are published on every merge")
         }
-        out.push_str("</p>\n<p class=\"zd-bench-teaser-meta\">measured ")
+        out.push_str("</span></p>\n<p class=\"zd-bench-teaser-meta\">measured ")
         bench_push_escaped(mut out, d.date.clone())
         out.push_str(" · protocol v")
         out.push_str("${d.protocol_version}")
@@ -73,11 +74,11 @@ pub fn render_landing_teaser(base: str, data: Option<BenchData>) -> str {
         bench_push_escaped(mut out, "${base}/benchmarks/")
         out.push_str("\">full results →</a></p>\n")
     } else {
-        out.push_str("<p class=\"zd-bench-teaser-line\">ZeroDeck baseline:")
+        out.push_str("<p class=\"zd-bench-teaser-line zd-bench-teaser-line--baseline\">ZeroDeck baseline:")
         match bench_find_metric(d.clone(), "binary_bytes".clone()) {
             .Some(metric) => {
                 out.push_str(" <strong>")
-                bench_push_escaped(mut out, bench_format_value(metric.unit.clone(), metric.zerodeck.median))
+                bench_push_units(mut out, bench_format_value(metric.unit.clone(), metric.zerodeck.median))
                 out.push_str("</strong> daemon binary")
             }
             .None => {}
@@ -85,7 +86,7 @@ pub fn render_landing_teaser(base: str, data: Option<BenchData>) -> str {
         match bench_find_metric(d.clone(), "startup_ms_p50".clone()) {
             .Some(metric) => {
                 out.push_str(" · <strong>")
-                bench_push_escaped(mut out, bench_format_value(metric.unit.clone(), metric.zerodeck.median))
+                bench_push_units(mut out, bench_format_value(metric.unit.clone(), metric.zerodeck.median))
                 out.push_str("</strong> cold start")
             }
             .None => {}

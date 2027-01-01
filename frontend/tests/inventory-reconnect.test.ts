@@ -3,6 +3,9 @@ import test from 'node:test';
 
 import type { PluginLoader } from '../src/decky/plugin-loader.ts';
 import type { WSRouter } from '../src/wsrouter.ts';
+import { registerTsxLoader } from './ui/tsx-loader.ts';
+
+registerTsxLoader();
 
 const GLOBAL_KEYS = [
   'window',

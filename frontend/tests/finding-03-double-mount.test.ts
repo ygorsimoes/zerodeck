@@ -2,10 +2,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import type { QamContext } from '../src/qam/context.ts';
-import { QamHost, type QamHostOptions } from '../src/qam/host.ts';
+import type { QamHost as QamHostInstance, QamHostOptions } from '../src/qam/host.ts';
 import { createNativeQamAdapter } from '../src/qam/native/adapter.ts';
 import type { QamStatus } from '../src/qam/status.ts';
 import { type ComponentCandidate, installPatch, type PatchHandle } from '../src/steam/patch.ts';
+import { registerTsxLoader } from './ui/tsx-loader.ts';
+
+registerTsxLoader();
+const { QamHost } = await import('../src/qam/host.ts');
 
 interface FakeElement {
   id: string;
@@ -120,7 +124,7 @@ function createRenderer(steamTabs: Array<{ id: string }> = [{ id: 'steam' }]): F
 }
 
 interface HostHarness {
-  host: QamHost;
+  host: QamHostInstance;
   context: HarnessContext;
   renderer: FakeRenderer;
   statuses: QamStatus[];

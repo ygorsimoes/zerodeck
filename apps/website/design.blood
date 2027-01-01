@@ -303,6 +303,7 @@ pub fn render_landing(
     revision: str,
     binary_budget: Option<str>,
     search_js_url: str,
+    bench_teaser: str,
 ) -> str {
     let out = std.bytes.Bytes.with_capacity(12000u64)
     let docs_home: str = docs_route("", base.clone())
@@ -329,6 +330,8 @@ pub fn render_landing(
     out.push_str("\">documentation</a></div>\n")
     out.push_str("<nav class=\"zd-section-nav\" aria-label=\"Page sections\"><a href=\"#quickstart\">quick start</a><a href=\"#download\">download</a><a href=\"#why-zerodeck\">why zerodeck</a></nav>\n")
     out.push_str("</div>\n</section>\n")
+
+    out.push_str(bench_teaser.clone())
 
     // Quick start
     let install_cmd: str = build_from_main_command()

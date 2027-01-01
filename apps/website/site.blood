@@ -565,11 +565,13 @@ pub fn build_site_at_with_bench(
         false,
         assets.clone(),
     )
+    let bench_teaser: str = render_landing_teaser(SITE_BASE_PATH.clone(), bench_data.clone())
     let landing_body: str = render_landing(
         SITE_BASE_PATH.clone(),
         revision.clone(),
         binary_budget.clone(),
         assets.search_js_url.clone(),
+        bench_teaser,
     )
     add_site_page(mut site, "/", landing_head, landing_body, true)
 

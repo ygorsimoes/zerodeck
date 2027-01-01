@@ -137,6 +137,11 @@ test "stylesheet exposes the checked tokens and no microcopy below 0.72rem" {
         assert css.contains(".zd-section-title--why")
         assert css.contains(".zd-search-dialog")
         assert css.contains(".zd-search-result--active")
+        assert css.contains("--zd-bench-zero: #ff4258;")
+        assert css.contains("--zd-bench-rival: #8a8a8a;")
+        assert css.contains(".zd-bench-bar--rival")
+        assert css.contains("repeating-linear-gradient")
+        assert css.contains("font-variant-numeric: tabular-nums")
         assert css.contains("border-radius: 0;")
         match dt_min_rem_font_size(css.clone()) {
             .Some(min_rem) => {

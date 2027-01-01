@@ -1,0 +1,231 @@
+{
+  "schema_version": 2,
+  "protocol_version": 2,
+  "probe": "common-v1",
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "date": "2027-01-02T03:04:05Z",
+  "measurement_tier": "exploratory",
+  "runner": {
+    "class": "github-ubuntu-latest",
+    "os": "Ubuntu 24.04 LTS",
+    "kernel": "6.8.0-test",
+    "arch": "x86_64",
+    "cpus": 4,
+    "mem_total_kib": 16384000,
+    "noise_floor_cv": 0.042
+  },
+  "toolchain": {
+    "zerodeck_version": "0.1.0",
+    "blood_version": "blood 0.0.29",
+    "build_flags": "--release --opt z"
+  },
+  "rivals": [
+    {
+      "id": "decky-loader",
+      "target": "decky",
+      "display_name": "Decky Loader",
+      "version": "v4.0.0",
+      "license": "GPL-2.0",
+      "packaging": "pyinstaller-bundled-cpython",
+      "artifact_sha256": "e8f10df8b2f7e213c70edf64567575bcffffe361518b03b5b023f1e9688560b5",
+      "binary_bytes": 16777216,
+      "source_url": "https://example.invalid/decky",
+      "asset_url": "https://example.invalid/decky/PluginLoader",
+      "published_at": "2026-12-16T23:48:52Z",
+      "measured_date": null
+    }
+  ],
+  "metrics": [
+    {
+      "id": "binary_bytes",
+      "group": "size",
+      "label": "daemon binary",
+      "unit": "bytes",
+      "direction": "lower_is_better",
+      "fairness_note": "zerodeckd uses system Python for plugins; Decky PluginLoader bundles CPython via PyInstaller.",
+      "median": 1048576,
+      "min": 1048576,
+      "max": 1048576,
+      "cv": 0.0,
+      "n": 1,
+      "stability": "ok",
+      "zerodeck": {
+        "median": 1048576,
+        "min": 1048576,
+        "max": 1048576,
+        "cv": 0.0,
+        "n": 1,
+        "stability": "ok"
+      },
+      "decky": {
+        "median": 16777216,
+        "min": 16777216,
+        "max": 16777216,
+        "cv": 0.0,
+        "n": 1,
+        "stability": "ok"
+      },
+      "ratio": 16.0
+    },
+    {
+      "id": "startup_ms_p50",
+      "group": "timing",
+      "label": "cold start to ready (median)",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "fairness_note": "",
+      "median": 10.0,
+      "min": 9.0,
+      "max": 11.0,
+      "cv": 0.12,
+      "n": 9,
+      "stability": "ok",
+      "zerodeck": {
+        "median": 10.0,
+        "min": 9.0,
+        "max": 11.0,
+        "cv": 0.12,
+        "n": 9,
+        "stability": "ok"
+      },
+      "decky": {
+        "median": 25.0,
+        "min": 23.0,
+        "max": 27.0,
+        "cv": 0.08,
+        "n": 9,
+        "stability": "ok"
+      },
+      "ratio": 2.5
+    },
+    {
+      "id": "ping_ms_p50",
+      "group": "rpc",
+      "label": "utilities/ping latency (median)",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "fairness_note": "",
+      "median": 0.5,
+      "min": 0.4,
+      "max": 0.6,
+      "cv": 0.3,
+      "n": 50,
+      "stability": "noisy",
+      "zerodeck": {
+        "median": 0.5,
+        "min": 0.4,
+        "max": 0.6,
+        "cv": 0.3,
+        "n": 50,
+        "stability": "noisy"
+      },
+      "decky": {
+        "median": 0.4,
+        "min": 0.3,
+        "max": 0.5,
+        "cv": 0.05,
+        "n": 50,
+        "stability": "ok"
+      },
+      "ratio": 0.8
+    },
+    {
+      "id": "throughput_rps",
+      "group": "rpc",
+      "label": "pipelined echo throughput",
+      "unit": "req/s",
+      "direction": "higher_is_better",
+      "fairness_note": "",
+      "median": 2000.0,
+      "min": 2000.0,
+      "max": 2000.0,
+      "cv": 0.0,
+      "n": 1,
+      "stability": "ok",
+      "zerodeck": {
+        "median": 2000.0,
+        "min": 2000.0,
+        "max": 2000.0,
+        "cv": 0.0,
+        "n": 1,
+        "stability": "ok"
+      },
+      "decky": {
+        "median": 1000.0,
+        "min": 1000.0,
+        "max": 1000.0,
+        "cv": 0.0,
+        "n": 1,
+        "stability": "ok"
+      },
+      "ratio": 0.5
+    },
+    {
+      "id": "pss_kib_p50",
+      "group": "memory",
+      "label": "idle PSS (median)",
+      "unit": "KiB",
+      "direction": "lower_is_better",
+      "fairness_note": "",
+      "median": 4096,
+      "min": 4000,
+      "max": 4200,
+      "cv": 0.01,
+      "n": 16,
+      "stability": "ok",
+      "zerodeck": {
+        "median": 4096,
+        "min": 4000,
+        "max": 4200,
+        "cv": 0.01,
+        "n": 16,
+        "stability": "ok"
+      },
+      "decky": {
+        "median": 8192,
+        "min": 8000,
+        "max": 8400,
+        "cv": 0.02,
+        "n": 16,
+        "stability": "ok"
+      },
+      "ratio": 2.0
+    },
+    {
+      "id": "plugin_load_ms_p50",
+      "group": "plugins",
+      "label": "echo plugin load (median)",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "fairness_note": "",
+      "median": 150.0,
+      "min": 140.0,
+      "max": 160.0,
+      "cv": 0.05,
+      "n": 9,
+      "stability": "ok",
+      "zerodeck": {
+        "median": 150.0,
+        "min": 140.0,
+        "max": 160.0,
+        "cv": 0.05,
+        "n": 9,
+        "stability": "ok"
+      },
+      "decky": {
+        "median": 300.0,
+        "min": 290.0,
+        "max": 310.0,
+        "cv": 0.03,
+        "n": 9,
+        "stability": "ok"
+      },
+      "ratio": 2.0
+    }
+  ],
+  "not_measured_in_ci": [
+    "Steam CEF injection & QAM latency (requires Steam Deck hardware)",
+    "Game Mode FPS / frame time / battery / thermals",
+    "Idle CPU % (when dedicated cgroup v2 is unavailable on shared runners)"
+  ]
+}

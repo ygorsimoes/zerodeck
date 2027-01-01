@@ -17,9 +17,20 @@ priv fn build_revision() -> str needs { std.sys.Env } {
     }
 }
 
+/// Resolves the optional benchmark results JSON path from `ZERODECK_BENCH_RESULTS`.
+priv fn bench_results_path() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("ZERODECK_BENCH_RESULTS") {
+        .Some(value) => {
+            let trimmed: str = value.trim().clone()
+            if trimmed.len() > 0u64 { .Some(trimmed) } else { .None }
+        }
+        .None => .None,
+    }
+}
+
 /// Builds the site into `out_dir` and writes the build report to stdout.
 priv fn run_build(out_dir: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { WebsiteError } {
-    let rep = build_site_at(".", out_dir, build_revision())?
+    let rep = build_site_at_with_bench(".", out_dir, build_revision(), bench_results_path())?
     let text = rep.format_table()
     let summary = "  pages=${rep.pages.len()}\n"
     let bytes = std.bytes.of_str("${text}${summary}")

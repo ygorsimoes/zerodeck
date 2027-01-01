@@ -225,15 +225,24 @@ Next step
 ## Desktop Linux or macOS (Docker)
 
 Prerequisites: [Docker](https://docs.docker.com/engine/) (Engine or Desktop with Compose v2.20+),
-`git`, `curl` or `wget`, and `python3` >= 3.10. Install [`just`](https://just.systems) >= 1.59.0
-for the full task runner (optional for `./scripts/dev`).
+`git`, `curl` or `wget`, `python3` >= 3.10, and [`just`](https://just.systems) >= 1.59.0 for the
+one-time image build (`./scripts/dev` itself only needs `docker` once the images exist).
+
+On a Docker-only host, build the pinned `zerodeck-dev:local` and `zerodeck-blood-dev:0.0.30`
+images once before the first run: `./scripts/dev` and `./scripts/dev bootstrap --docker` do not
+build them and exit if `zerodeck-blood-dev:0.0.30` is missing.
 
 ```bash
 git clone https://github.com/ygorsimoes/zerodeck.git
 cd zerodeck
-just setup          # optional: prebuilds the dev and Blood images and installs deps
+just setup          # required once on Docker-only hosts: builds the dev and Blood images and installs deps
 ./scripts/dev       # or: just dev (forwards args, e.g. just dev --port 1400)
 ```
+
+Without `just`, run the two `docker build` commands from the `setup` recipe in the
+[`justfile`](../../justfile) directly (`docker compose build dev` and
+`docker build -t zerodeck-blood-dev:0.0.30 -f tools/blood/Dockerfile tools/blood`), then
+`./scripts/dev`.
 
 Use `./scripts/dev --docker` to force Docker when host Blood `0.0.30` is also installed, or
 `./scripts/dev --native` to never start Docker. The Blood container images are `linux/amd64` only.

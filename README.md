@@ -50,8 +50,14 @@ plugin workers without embedding an interpreter in the core.
 ```bash
 git clone https://github.com/ygorsimoes/zerodeck.git
 cd zerodeck
+just setup      # once on Docker-only hosts: builds the pinned dev and Blood images and installs deps
 ./scripts/dev
 ```
+
+On a Docker-only host, run `just setup` (or the two `docker build` commands from the `setup`
+recipe) once before the first `./scripts/dev`: the script reuses the pinned images but does not
+build them, and `./scripts/dev bootstrap --docker` does not build them either. A host with Blood
+`0.0.30` on `PATH` can run `./scripts/dev` directly.
 
 `./scripts/dev` (backed by the native Blood dev CLI in `apps/dev`) builds `zerodeckd`, `zerodeck`,
 `zerodeckctl` and `frontend/dist`, installs the

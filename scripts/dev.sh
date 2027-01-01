@@ -514,7 +514,7 @@ case "${SUBCMD}" in
         export ZERODECK_DEV_ROOT="${ROOT}"
         exec "${CACHE_DEV_BIN}" "${ORIG_ARGS[@]}"
       fi
-      die "Blood image ${BLOOD_IMAGE} is not built yet" "run ./scripts/dev bootstrap --docker"
+      die "Blood image ${BLOOD_IMAGE} is not built yet" "build the pinned images with just setup (or: docker build -t ${BLOOD_IMAGE} -f tools/blood/Dockerfile tools/blood)"
     fi
     if try_exec_blood_dev_cli; then exit 0; fi
     die "Blood ${BLOOD_VERSION} is installed but zerodeck-dev could not be built" "run ./scripts/dev check"
@@ -539,7 +539,7 @@ case "${SUBCMD}" in
         export ZERODECK_DEV_ROOT="${ROOT}"
         exec "${CACHE_DEV_BIN}" "${ORIG_ARGS[@]}"
       fi
-      die "Blood image ${BLOOD_IMAGE} is not built yet" "run ./scripts/dev bootstrap --docker"
+      die "Blood image ${BLOOD_IMAGE} is not built yet" "build the pinned images with just setup (or: docker build -t ${BLOOD_IMAGE} -f tools/blood/Dockerfile tools/blood)"
     fi
     if [[ "${MODE}" == "native" ]]; then
       if [[ "${BLOOD_PATH_STATE}" == "mismatch" ]]; then
@@ -566,9 +566,9 @@ case "${SUBCMD}" in
         exec "${CACHE_DEV_BIN}" "${ORIG_ARGS[@]}"
       fi
       if [[ "${BLOOD_PATH_STATE}" == "mismatch" ]]; then
-        die "host Blood is ${BLOOD_PATH_VERSION:-unknown}, need ${BLOOD_VERSION}; Docker image ${BLOOD_IMAGE} is not built yet" "run ./scripts/dev bootstrap --docker (or install Blood ${BLOOD_VERSION})"
+        die "host Blood is ${BLOOD_PATH_VERSION:-unknown}, need ${BLOOD_VERSION}; Docker image ${BLOOD_IMAGE} is not built yet" "build the pinned images with just setup (or: docker build -t ${BLOOD_IMAGE} -f tools/blood/Dockerfile tools/blood) or install Blood ${BLOOD_VERSION}"
       fi
-      die "no Blood ${BLOOD_VERSION} on PATH and Docker image ${BLOOD_IMAGE} is not built yet" "run ./scripts/dev bootstrap --docker (or install Blood ${BLOOD_VERSION})"
+      die "no Blood ${BLOOD_VERSION} on PATH and Docker image ${BLOOD_IMAGE} is not built yet" "build the pinned images with just setup (or: docker build -t ${BLOOD_IMAGE} -f tools/blood/Dockerfile tools/blood) or install Blood ${BLOOD_VERSION}"
     fi
     if [[ "${BLOOD_PATH_STATE}" == "mismatch" ]]; then
       die "host Blood is ${BLOOD_PATH_VERSION:-unknown}, need ${BLOOD_VERSION}; Docker unavailable (${DOCKER_DETAIL})" "run ./scripts/dev bootstrap to install a runtime (or install Blood ${BLOOD_VERSION} / Docker)"

@@ -229,6 +229,11 @@ fe-arch:
 check-website:
     {{ dev_web }} just _website-deps _website-lint _website-check _website-test
 
+# Smoke the documented Docker website preview (serve binding, landing and docs responses)
+[group('website')]
+website-smoke:
+    just _website-smoke
+
 # Build and serve the Blood static website at http://127.0.0.1:4322/zerodeck/
 [group('website')]
 website: website-blood-build website-blood-serve
@@ -1240,7 +1245,7 @@ _fmt: _deps
 _shellcheck:
     docker run --rm -v "$PWD:/repo:ro" -w /repo {{ shellcheck_image }} \
         -x -P scripts -f gcc \
-        scripts/dev scripts/dev.sh scripts/lib/*.sh tools/*.sh \
+        scripts/dev scripts/dev.sh scripts/lib/*.sh scripts/tests/website-smoke.sh tools/*.sh \
         deploy/update/install.sh deploy/update/uninstall.sh deploy/update/tests/*.sh
 
 [private]
@@ -1663,6 +1668,10 @@ _website-check: _website-blood-build _website-blood-search _website-blood-check-
 _website-test:
     node --test website/tests/dist.test.ts website/tests/brand.test.ts
     pnpm exec playwright test --config website/playwright.config.ts
+
+[private]
+_website-smoke:
+    bash scripts/tests/website-smoke.sh
 
 [private]
 _fe-build:

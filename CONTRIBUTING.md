@@ -161,7 +161,7 @@ running the Blood verification.
 | `python` (after `python-tests`) | `just check-python` + `just check-release-scripts` + `just dev-smoke` (requires the full `python-tests` matrix) | ✅ |
 | `clean-host` | `just clean-host-smoke` (bare non-root bootstrap diagnostics without Blood or Docker) | |
 | `frontend` | `just check-frontend` | ✅ |
-| `website` | `just check-website` | |
+| `website` | `just check-website` and `just website-smoke` (Docker preview serve binding) | |
 | `docker` | runtime image build, no frontend source maps, `just build-browser-harness`, `just check-runtime <tag>`, exports the `ci-package` artifact | ✅ |
 | `lifecycle` (after `docker`) | `just test-lifecycle` (native suites: `apps/installer`, `apps/recover`, all `packages/lifecycle/*`), `just test-recovery`, and `just test-qualification` on the `ci-package` artifact (extra preview requirement, not a required `main` check) | |
 | `privileged` | `just test-privileged` | |

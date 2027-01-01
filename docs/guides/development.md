@@ -339,6 +339,7 @@ just docs-links          # zerodeck-release docs-links check . --require README.
 just check-website       # Biome, Blood static build, Pagefind index, dist checks, unit & Playwright tests
 just website-blood-build # build website/dist-blood and its Pagefind index
 just website-blood-serve # serve website/dist-blood at http://127.0.0.1:4322/zerodeck/
+just website-smoke       # Docker preview smoke: host serve binding, /zerodeck/ and /zerodeck/docs/
 ```
 
 `apps/website/meta.blood` defines the explicit allowlist of canonical Markdown files read into the

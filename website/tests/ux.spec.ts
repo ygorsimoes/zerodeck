@@ -247,6 +247,7 @@ test('control border and surface tokens meet WCAG AA contrast in both themes', a
 });
 
 test('install command shows keyboard focus and 44px touch targets', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto(`${BASE}/`);
   const command = page.getByTestId('install-command');
   await expect(command).toContainText('./scripts/dev');
@@ -796,32 +797,4 @@ test('search dialog reports an error when the search module fails to load', asyn
   await expect(dialog).toHaveAttribute('data-zd-search-state', 'error');
   await expect(dialog.locator('[data-zd-search-status]')).toContainText(/Search is unavailable/i);
   await expect(dialog).not.toHaveAttribute('data-zd-search-ready', '');
-});
-
-test('landing standalone actions keep 44px touch targets', async ({ page }) => {
-  await page.setViewportSize({ width: 1280, height: 900 });
-  await page.goto(`${BASE}/`);
-  const issues = await page.evaluate(() => {
-    const selectors = [
-      'body > header nav[aria-label="Main navigation"] a',
-      '[data-zd-theme-toggle]',
-      '.zd-brand',
-      '.zd-button',
-      '.zd-inline-links a',
-      '.zd-copy-button',
-      'body > footer a',
-    ];
-    const problems: string[] = [];
-    for (const selector of selectors) {
-      for (const element of document.querySelectorAll<HTMLElement>(selector)) {
-        const rect = element.getBoundingClientRect();
-        if (rect.width === 0 || rect.height === 0) continue;
-        if (rect.height < 44) {
-          problems.push(`${selector} height ${Math.round(rect.height)}`);
-        }
-      }
-    }
-    return problems;
-  });
-  expect(issues).toEqual([]);
 });

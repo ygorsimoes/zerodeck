@@ -9,16 +9,19 @@ Rules:
    Python worker host has zero third-party runtime dependencies.
 3. `ci-workflow`: `.github/workflows/ci.yml` must keep the required top-level job ids (`blood`,
    `infra`, `python`, `frontend`, `docker`) and every workflow step must call `just` recipes instead
-   of invoking `blood check|test|build`, `ruff`, `pyright`, `biome` or `playwright` inline. Only
-   shell text under `run:` is inspected; comments, `uses:` steps and YAML metadata keys such as
-   `name:` are allowlisted.
-4. `just-recipe-ref`: every backticked `just <recipe>` reference in `AGENTS.md`, `CONTRIBUTING.md`,
-   `README.md`, `docs/**/*.md`, `bench/README.md` and `tools/blood/README.md` must name a recipe
-   that exists. Inline code spans are scanned across the whole file, including fenced code blocks,
-   so copy-pasted examples are checked too; non-recipe placeholders (`just <recipe>`, `just ...`,
-   flag-only forms such as `just --list`) are ignored. Public recipes come from `just --summary`;
-   private `_` recipes are hidden from `--summary` and are accepted when `just --show <name>`
-   succeeds.
+   of invoking `blood check|test|build`, `ruff`, `pyright`, `biome`, `playwright`, `oxlint`, `oxfmt`,
+   `knip`, `depcruise`, `vitest`, `tsc`, `pagefind` or `shellcheck` inline. Only shell text under
+   `run:` is inspected; quote-aware comment stripping keeps `#` inside strings, and comments, `uses:`
+   steps and YAML metadata keys such as `name:` are allowlisted.
+4. `just-recipe-ref`: every backticked `just <recipe>` reference and every `just <recipe>` command
+   inside fenced `bash`/`sh` blocks in `AGENTS.md`, `CONTRIBUTING.md`, `README.md`,
+   `docs/**/*.md`, `bench/README.md`, `tools/blood/README.md`,
+   `.github/pull_request_template.md`, `deploy/update/RELEASE.md` and `.agents/**/*.md` must name
+   a recipe that exists. Inline code spans are scanned across the whole file, including fenced code
+   blocks, so copy-pasted examples are checked too; non-recipe placeholders (`just <recipe>`,
+   `just ...`, flag-only forms such as `just --list`) are ignored. Public recipes come from
+   `just --summary`; private `_` recipes are hidden from `--summary` and are accepted when
+   `just --show <name>` succeeds.
 5. `orphan-doc`: every `docs/**/*.md` (excluding `docs/superpowers/` and `docs/README.md` itself)
    must be linked from `docs/README.md` or listed in the `meta.json` of its own directory. A
    `"..."` or `"*"` entry in `meta.json` lists every Markdown file in that directory.
@@ -43,6 +46,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -56,6 +60,8 @@ SCANNED_DOC_FILES = (
     "README.md",
     "bench/README.md",
     "tools/blood/README.md",
+    ".github/pull_request_template.md",
+    "deploy/update/RELEASE.md",
 )
 SOURCE_DIRS = ("apps", "packages", "hosts", "tools", "scripts", "bench", "frontend/src")
 BANNED_DIRS = ("scripts", "tools", "docs/guides")
@@ -68,7 +74,7 @@ TODO_CEILING = 2
 
 # Broken up so this file never contains the banned literal strings as source text.
 BANNED_PATTERNS: Sequence[Tuple[re.Pattern[str], str]] = (
-    (re.compile(r"07" + r"77"), "world-writable mode"),
+    (re.compile(r"\b07" + r"77\b"), "world-writable mode"),
     (re.compile(r"steamos-readonly\s+" + r"disable", re.IGNORECASE), "immutable-root disable command"),
     (re.compile(r"pacman\s+-" + r"S\b"), "system package install command"),
     (re.compile(r"apt\s+" + r"install\b"), "system package install command"),
@@ -82,7 +88,14 @@ NEGATIVE_CONTEXT = re.compile(
 
 INLINE_FORBIDDEN: Sequence[Tuple[re.Pattern[str], str]] = (
     (re.compile(r"(?<![\w-])blood\s+(?:check|test|build)(?![\w-])"), "blood check/test/build"),
-    (re.compile(r"(?<![\w-])(?:ruff|pyright|biome|playwright)(?![\w-])"), "ruff/pyright/biome/playwright"),
+    (
+        re.compile(
+            r"(?<![\w/-])"
+            r"(?:ruff|pyright|biome|playwright|oxlint|oxfmt|knip|depcruise|vitest|tsc|pagefind|shellcheck)"
+            r"(?![\w/-])"
+        ),
+        "ruff/pyright/biome/playwright/oxlint/oxfmt/knip/depcruise/vitest/tsc/pagefind/shellcheck",
+    ),
 )
 
 
@@ -223,7 +236,28 @@ def _workflow_shell_lines(text: str) -> Iterable[Tuple[int, str]]:
 
 
 def _strip_shell_comment(line: str) -> str:
-    return re.sub(r"(?:^|\s)#.*$", "", line).strip()
+    """Drop an unquoted shell comment while keeping `#` inside quotes or escapes."""
+    quote: Optional[str] = None
+    escaped = False
+    for index, char in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\" and quote != "'":
+            escaped = True
+            continue
+        if quote is not None:
+            if char == quote:
+                quote = None
+            continue
+        if char in ("'", '"'):
+            quote = char
+            continue
+        if char == "#" and (
+            index == 0 or line[index - 1].isspace() or line[index - 1] in ";|&()"
+        ):
+            return line[:index].strip()
+    return line.strip()
 
 
 def check_ci_workflow(root: Path) -> List[Violation]:
@@ -347,6 +381,57 @@ def _recipe_exists(root: Path, just_bin: str, recipes: set[str], name: str, cach
     return cache[name]
 
 
+def _recipe_name_from_token(token: str) -> Optional[str]:
+    name = token.strip("\"'")
+    if not name:
+        return None
+    if name.startswith(("<", "[", "-", "{", "$", "…", ".")):
+        return None
+    return name
+
+
+def _shell_recipe_names(line: str) -> Iterable[str]:
+    """Yield recipe names referenced by `just` commands on one fenced shell line."""
+    shell_line = _strip_shell_comment(line)
+    if not shell_line:
+        return
+    try:
+        lexer = shlex.shlex(shell_line, posix=True, punctuation_chars=";&|()")
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return
+    expect_command = True
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token in (";", "&", "&&", "|", "||", "(", ")"):
+            expect_command = True
+            index += 1
+            continue
+        if not expect_command:
+            index += 1
+            continue
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", token):
+            index += 1
+            continue
+        expect_command = False
+        if token == "just" or token.endswith("/just"):
+            arg_index = index + 1
+            while arg_index < len(tokens):
+                argument = tokens[arg_index]
+                if argument in (";", "&", "&&", "|", "||", "(", ")"):
+                    break
+                if argument.startswith("-"):
+                    arg_index += 1
+                    continue
+                name = _recipe_name_from_token(argument)
+                if name:
+                    yield name
+                break
+        index += 1
+
+
 def check_just_references(root: Path, just_bin: str) -> List[Violation]:
     violations: List[Violation] = []
     try:
@@ -361,12 +446,33 @@ def check_just_references(root: Path, just_bin: str) -> List[Violation]:
     docs = root / "docs"
     if docs.is_dir():
         files.extend(sorted(p for p in docs.rglob("*.md") if p.is_file()))
+    agents = root / ".agents"
+    if agents.is_dir():
+        files.extend(sorted(p for p in agents.rglob("*.md") if p.is_file()))
     private_cache: dict[str, bool] = {}
     for path in sorted(set(files)):
         text = _read_text(path)
         if text is None:
             continue
-        for number, line in enumerate(text.splitlines(), 1):
+        lines = text.splitlines()
+        seen: set[Tuple[int, str]] = set()
+
+        def record(number: int, name: str) -> None:
+            key = (number, name)
+            if key in seen:
+                return
+            seen.add(key)
+            if not _recipe_exists(root, just_bin, recipes, name, private_cache):
+                violations.append(
+                    Violation(
+                        _rel(root, path),
+                        number,
+                        "just-recipe-ref",
+                        f"`just {name}` does not exist in `just --summary`; update the reference or add the recipe",
+                    )
+                )
+
+        for number, line in enumerate(lines, 1):
             for match in re.finditer(r"`([^`\n]+)`", line):
                 span = match.group(1).strip()
                 if not re.match(r"^just\s+", span):
@@ -374,18 +480,38 @@ def check_just_references(root: Path, just_bin: str) -> List[Violation]:
                 rest = re.sub(r"^just\s+", "", span).strip()
                 if not rest:
                     continue
-                name = rest.split()[0]
-                if name.startswith(("<", "[", "-", "{", "$", "…", ".")):
+                name = _recipe_name_from_token(rest.split()[0])
+                if name:
+                    record(number, name)
+
+        in_fence = False
+        fence_char = ""
+        fence_len = 0
+        fence_is_shell = False
+        for number, line in enumerate(lines, 1):
+            fence = re.match(r"^\s*(`{3,}|~{3,})(.*)$", line)
+            if in_fence:
+                if (
+                    fence
+                    and fence.group(1)[0] == fence_char
+                    and len(fence.group(1)) >= fence_len
+                    and not fence.group(2).strip()
+                ):
+                    in_fence = False
+                    fence_is_shell = False
                     continue
-                if not _recipe_exists(root, just_bin, recipes, name, private_cache):
-                    violations.append(
-                        Violation(
-                            _rel(root, path),
-                            number,
-                            "just-recipe-ref",
-                            f"`just {name}` does not exist in `just --summary`; update the reference or add the recipe",
-                        )
-                    )
+                if fence_is_shell:
+                    for name in _shell_recipe_names(line):
+                        record(number, name)
+                continue
+            if fence:
+                marker = fence.group(1)
+                info = fence.group(2).strip().split()
+                language = info[0].lower() if info else ""
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+                fence_is_shell = language in ("bash", "sh")
     return violations
 
 

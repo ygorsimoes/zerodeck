@@ -115,8 +115,9 @@ the per-package test inventory and `pkg/verify` property/model tests instead.
 
 [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) opens the repository inside the
 same `dev` service for VS Code ("Reopen in Container"), GitHub Codespaces or any Dev Containers
-client. Biome, ruff, pyright and the Just syntax extension run against the pinned toolchain, and
-`just <recipe>` in its terminal runs directly.
+client. Oxlint/oxfmt (Vite+ via the Oxc extension) handle `frontend/`, Biome covers `website/`,
+and ruff, pyright and the Just syntax extension run against the pinned toolchain; `just <recipe>`
+in its terminal runs directly.
 
 ### How the container works
 
@@ -259,7 +260,8 @@ Native prerequisites:
 - **`libsodium-dev` and `libssl-dev`** (OpenSSL 3 headers; `libsodium` is required by `zerodeckctl`,
   `zerodeck-install`, `zerodeck-release` and `zerodeck-signer`)
 - **`just` >= 1.59.0** (optional for `./scripts/dev`; required for `just` recipes)
-- **Node 26+** with **`pnpm@12.29.0`** (never `npm` or `yarn`)
+- **Node 26+** with **`pnpm@12.29.0`** (never `npm` or `yarn`); for native browser tests run
+  `pnpm --dir frontend exec playwright install chromium` once
 - **Python >= 3.10** (`just py-matrix` tests `3.10`, `3.11`, `3.12` and `3.13`; the dev image ships `3.14`)
 
 Run `blood pkg fetch` once to populate `$HOME/.cache/blood`. Recipes that are Docker by nature

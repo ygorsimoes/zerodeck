@@ -9,6 +9,7 @@
 
 import { createElement, Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { closeAllDflModalHosts } from '../decky/dfl.ts';
 import type { PluginLoader, PluginSnapshot } from '../decky/plugin-loader.ts';
 import { setQuickAccessVisible } from '../decky/visibility.ts';
 import { parseCefStatusReply } from '../protocol/validation.ts';
@@ -236,19 +237,11 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       tracker.reset();
       systemController.dispose();
       cancelActivePickers(pickerOwner);
+      closeAllDflModalHosts();
       setQuickAccessVisible(false);
       onUnmounted.current?.();
     };
   }, [inspector, pickerOwner, systemController, tracker]);
-
-  useEffect(() => {
-    const visibility = props.nativeVisibility;
-    if (!visibility) return;
-    const apply = (visible: boolean) => setOpen(visible);
-    const current = visibility.get();
-    if (current !== null) apply(current);
-    return visibility.subscribe(apply);
-  }, [props.nativeVisibility]);
 
   const captureOpener = useCallback(() => {
     const active = viewDocument.activeElement;
@@ -283,6 +276,23 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     );
     setOpen(false);
   }, [finishConfirm, inspector]);
+
+  useEffect(() => {
+    const visibility = props.nativeVisibility;
+    if (!visibility) return;
+    const apply = (visible: boolean) => {
+      if (visible) {
+        setOpen(true);
+        return;
+      }
+      // Hiding Steam's native tab takes the same path as closing the panel: resolve a pending
+      // confirmation as cancelled, pop its back-stack entry, and stop polling.
+      closePanel();
+    };
+    const current = visibility.get();
+    if (current !== null) apply(current);
+    return visibility.subscribe(apply);
+  }, [props.nativeVisibility, closePanel]);
 
   const togglePanel = useCallback(() => {
     if (open) {
@@ -642,18 +652,21 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       : selected && pluginError
         ? { name: selected, message: pluginError }
         : null;
-  const confirmDialog = pendingConfirm
-    ? createPortal(
-        createElement(ConfirmDialog, {
-          open: true,
-          title: pendingConfirm.message,
-          message: `This removes ${pendingConfirm.name} from ZeroDeck.`,
-          onConfirm: () => finishConfirm(true),
-          onCancel: () => finishConfirm(false),
-        }),
-        viewDocument.getElementById('zerodeck-qam-panel') ?? viewDocument.body,
-      )
-    : null;
+  const confirmPortalTarget =
+    open && pendingConfirm ? viewDocument.getElementById('zerodeck-qam-panel') : null;
+  const confirmDialog =
+    pendingConfirm && confirmPortalTarget
+      ? createPortal(
+          createElement(ConfirmDialog, {
+            open: true,
+            title: pendingConfirm.message,
+            message: `This removes ${pendingConfirm.name} from ZeroDeck.`,
+            onConfirm: () => finishConfirm(true),
+            onCancel: () => finishConfirm(false),
+          }),
+          confirmPortalTarget,
+        )
+      : null;
   const view = createElement(QamView, {
     open,
     variant,

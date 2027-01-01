@@ -111,6 +111,14 @@ class RepoRulesTest(unittest.TestCase):
             "pyright --project hosts/python",
             "pnpm exec biome check frontend",
             "pnpm exec playwright test",
+            "pnpm --dir frontend exec oxlint src",
+            "pnpm --dir frontend exec oxfmt --check .",
+            "pnpm --dir frontend exec knip --no-gitignore",
+            "pnpm --dir frontend exec depcruise --config .dependency-cruiser.cjs src",
+            "pnpm --dir frontend exec vitest run",
+            "pnpm --dir frontend exec tsc --noEmit",
+            "pagefind --site website/dist-blood",
+            "shellcheck scripts/dev",
         ):
             with self.subTest(command=command):
                 base = _ci_yaml(["blood", "infra", "python", "frontend", "docker"])
@@ -131,6 +139,26 @@ class RepoRulesTest(unittest.TestCase):
         result = self._run()
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_ci_shell_comment_stripping_respects_quotes_and_escapes(self) -> None:
+        base = _ci_yaml(["blood", "infra", "python", "frontend", "docker"])
+        for command in (
+            'echo "note #x"; blood check',
+            "echo 'note #x'; blood build daemon.main",
+            "echo \\#x; ruff check hosts/python",
+        ):
+            with self.subTest(command=command):
+                modified = base.replace("      - run: just check\n", f"      - run: {command}\n", 1)
+                self._write(".github/workflows/ci.yml", modified)
+                self.assert_rule(self._run(), "ci-workflow", "inline")
+        modified = base.replace(
+            "      - run: just check\n",
+            "      - run: echo \"note # is fine\" # blood check is only a comment\n",
+            1,
+        )
+        self._write(".github/workflows/ci.yml", modified)
+        result = self._run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_unknown_just_recipe_rejected(self) -> None:
         self._write("AGENTS.md", "Run `just missing-recipe` before finishing.\n")
         self.assert_rule(self._run(), "just-recipe-ref", "missing-recipe")
@@ -140,6 +168,32 @@ class RepoRulesTest(unittest.TestCase):
         )
         result = self._run()
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_fenced_shell_just_references_are_checked(self) -> None:
+        self._write(
+            "AGENTS.md",
+            "# Agents\n\n```bash\njust setup\nZERODECK_NATIVE=1 just check\n"
+            "echo \"just not-a-recipe\"\n```\n\n```sh\njust --list\n```\n",
+        )
+        result = self._run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self._write(
+            "AGENTS.md",
+            "# Agents\n\n```sh\njust missing-fenced\n```\n",
+        )
+        self.assert_rule(self._run(), "just-recipe-ref", "missing-fenced")
+
+    def test_added_surfaces_are_scanned_for_just_references(self) -> None:
+        for relative, content in (
+            (".github/pull_request_template.md", "- [ ] Run `just missing-template`\n"),
+            ("deploy/update/RELEASE.md", "```bash\njust missing-release\n```\n"),
+            (".agents/skills/demo/SKILL.md", "Run `just missing-skill`.\n"),
+        ):
+            with self.subTest(path=relative):
+                path = self._write(relative, content)
+                result = self._run()
+                self.assert_rule(result, "just-recipe-ref", relative)
+                path.unlink()
 
     def test_private_recipe_reference_is_allowed(self) -> None:
         self._write("justfile", "setup:\n\t@true\ncheck:\n\t@true\n_hidden:\n\t@true\n")
@@ -183,6 +237,16 @@ class RepoRulesTest(unittest.TestCase):
                 result = self._run()
                 self.assert_rule(result, "banned-command", f"scripts/example-{index}.sh:1")
                 path.unlink()
+
+    def test_world_writable_pattern_requires_word_boundaries(self) -> None:
+        self._write(
+            "scripts/hash.sh",
+            "echo abc0777def\necho 10777\necho deadbeef0777cafe\n",
+        )
+        result = self._run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self._write("scripts/mode.sh", "chmod 07" + "77 script.sh\n")
+        self.assert_rule(self._run(), "banned-command", "scripts/mode.sh:1")
 
     def test_negative_warnings_are_exempt(self) -> None:
         lines = [

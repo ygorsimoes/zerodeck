@@ -19,6 +19,7 @@ import {
   type LoaderApiOptions,
   type RouterLike,
 } from './api.ts';
+import { closeDflModalHosts } from './dfl.ts';
 
 /** Plugin metadata returned by `loader/get_plugins`. */
 export interface PluginSummary {
@@ -528,6 +529,7 @@ export class PluginLoader {
     this.clearImportTimer(attempt);
     attempt.api?.dispose();
     cancelActivePickers(attempt.owner);
+    closeDflModalHosts();
   }
 
   private async loadEsm(

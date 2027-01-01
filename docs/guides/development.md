@@ -51,7 +51,9 @@ Important notes:
   do not race on the cache.
 - Native prerequisites (when running with `ZERODECK_NATIVE=1` or `--native`): Blood `0.0.29` (with
   `BLOOD_STD_STORE`), Clang >= 16, `lld`, `libsodium-dev`, `libssl-dev`, `git`, `python3` >= 3.10,
-  and Node >= 26 with `pnpm@12.29.0`. `just` >= 1.59.0 is optional for `./scripts/dev` and required
+  and Node >= 26 with `pnpm@12.29.0`. Native browser tests also require Chromium installed once
+  with `pnpm --dir frontend exec playwright install chromium` (the dev Docker image already has
+  it). `just` >= 1.59.0 is optional for `./scripts/dev` and required
   only for `just <recipe>`. Docker-only recipes (`lint-infra`,
   `py-test-on`, `py-matrix`, `smoke`, `up`, `dist`) still require Docker. See
   [`tools/blood/README.md`](../../tools/blood/README.md) for image details.
@@ -168,7 +170,7 @@ To rebuild manually or run frontend checks:
 
 ```bash
 pnpm --dir frontend build   # inside `just shell` or with host pnpm@12.29.0
-just check-frontend         # biome, tsc, build, build:e2e, node tests
+just check-frontend         # knip, depcruise, oxlint, oxfmt, tsc, build, build:e2e, vitest
 just browser-smoke          # runs in the dev container (exits 77 when Chrome is absent)
 just browser-e2e            # Playwright suite in the dev container
 ```

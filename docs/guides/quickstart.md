@@ -88,6 +88,8 @@ No root privileges are needed.
     `pnpm@12.29.0` under `${XDG_DATA_HOME:-$HOME/.local/share}/zerodeck`.
   - In **Docker** mode, `./scripts/dev` uses the lightweight `zerodeck-frontend-build:local` image
     with a persistent pnpm store under `${XDG_CACHE_HOME:-$HOME/.cache}/pnpm`.
+- **Native browser tests:** install Chromium once with
+  `pnpm --dir frontend exec playwright install chromium` (the dev Docker image already includes it).
 - **`curl` or `wget`** (for HTTP health/readiness checks) and **`git`**.
 - **Optional:** `flock` (serializes concurrent Blood cache access) and `just` >= 1.59.0 (only
   needed for the full task runner, not for `./scripts/dev`).

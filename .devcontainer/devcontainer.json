@@ -17,6 +17,7 @@
       "extensions": [
         "tamasfe.even-better-toml",
         "biomejs.biome",
+        "oxc.oxc-vscode",
         "charliermarsh.ruff",
         "ms-python.python",
         "ms-pyright.pyright",
@@ -25,7 +26,8 @@
       ],
       "settings": {
         "python.analysis.extraPaths": ["hosts/python"],
-        "[typescript]": { "editor.defaultFormatter": "biomejs.biome" },
+        "[typescript]": { "editor.defaultFormatter": "oxc.oxc-vscode" },
+        "[typescriptreact]": { "editor.defaultFormatter": "oxc.oxc-vscode" },
         "[python]": { "editor.defaultFormatter": "charliermarsh.ruff" }
       }
     }

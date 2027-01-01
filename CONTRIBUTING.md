@@ -106,7 +106,7 @@ lint/build/tests, website lint/build/tests, release-script checks and `docs-link
 **not** run `lint-infra`, `py-matrix`, `dev-smoke`, `clean-host-smoke`, `bench-smoke`, Docker
 packaging (`check-runtime`), `test-lifecycle`, `test-recovery`, `test-qualification` or
 `test-privileged`; run those recipes explicitly when your change needs them. `just ci` runs
-`check py-matrix lint-infra smoke test-privileged _docs-links` and likewise omits lifecycle/recovery/
+`check py-matrix lint-infra smoke test-privileged` and likewise omits lifecycle/recovery/
 qualification, Docker `check-runtime`, `clean-host-smoke` and `bench-smoke`.
 Blood 0.0.30 has no line-coverage tool equivalent to LLVM coverage; coverage is tracked through
 the per-package test inventory and `pkg/verify` property/model tests instead.

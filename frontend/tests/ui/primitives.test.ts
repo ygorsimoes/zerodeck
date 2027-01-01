@@ -1,3 +1,5 @@
+// @vitest-environment jsdom
+
 import assert from 'node:assert/strict';
 import { test } from 'vite-plus/test';
 
@@ -27,13 +29,49 @@ test('Button renders a native button with variant classes and disabled state', (
   assert.match(disabled, /disabled=""/);
 });
 
-test('Button exposes busy via aria-busy and disables the control', () => {
+test('Button exposes busy via aria attributes without native disabled', () => {
   const html = renderToStaticMarkup(
     createElement(Button, { variant: 'secondary', busy: true }, 'Working…'),
   );
   assert.match(html, /aria-busy="true"/);
-  assert.match(html, /disabled=""/);
+  assert.match(html, /aria-disabled="true"/);
+  assert.doesNotMatch(html, /\sdisabled=""/);
   assert.match(html, />Working…<\/button>$/);
+});
+
+test('a focused busy Button remains the active element and suppresses clicks', async () => {
+  const container = document.createElement('div');
+  document.body.append(container);
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const { act } = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const root = createRoot(container);
+  let clicks = 0;
+  const onClick = () => {
+    clicks += 1;
+  };
+  await act(async () => {
+    root.render(createElement(Button, { variant: 'secondary', onClick }, 'Reload'));
+  });
+  const button = container.querySelector('button');
+  assert.ok(button);
+  button.focus();
+  assert.equal(document.activeElement, button);
+  await act(async () => {
+    root.render(createElement(Button, { variant: 'secondary', busy: true, onClick }, 'Working…'));
+  });
+  assert.equal(document.activeElement, button, 'busy must not blur the focused control');
+  assert.equal(button.disabled, false);
+  assert.equal(button.getAttribute('aria-busy'), 'true');
+  assert.equal(button.getAttribute('aria-disabled'), 'true');
+  await act(async () => {
+    button.click();
+  });
+  assert.equal(clicks, 0, 'busy suppresses activation');
+  await act(async () => {
+    root.unmount();
+  });
+  container.remove();
 });
 
 test('Button icon-only requires aria-label and renders the accessible name', () => {

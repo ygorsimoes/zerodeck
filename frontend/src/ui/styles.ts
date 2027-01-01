@@ -127,7 +127,8 @@ export const UI_CSS = `
   border-color: var(--zd-color-danger-hover);
 }
 
-.zd-ui .zd-button:disabled {
+.zd-ui .zd-button:disabled,
+.zd-ui .zd-button[aria-disabled="true"] {
   cursor: not-allowed;
   opacity: 0.6;
 }
@@ -304,6 +305,8 @@ export const UI_CSS = `
   line-height: 1.35;
 }
 
+/* Layering contract (scoped to .zd-ui): panel 10001, toggle 10002, dialog 10003, picker 10004.
+   5D raises the DFL plugin modal layer above all of these. */
 .zd-ui .zd-dialog-backdrop {
   box-sizing: border-box;
   position: fixed;

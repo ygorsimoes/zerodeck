@@ -55,13 +55,15 @@ export function Button(props: ButtonProps): ReactNode {
   ]
     .filter((name): name is string => name !== null && name.length > 0)
     .join(' ');
-  const isDisabled = disabled || busy;
+  // Busy keeps the control focusable (no native `disabled`) while suppressing activation; an
+  // explicit `disabled` still removes it from focus and activation natively.
   const shared = {
     type: 'button' as const,
     className: classes,
-    onClick,
+    onClick: disabled || busy ? undefined : onClick,
     'aria-label': ariaLabel,
-    disabled: isDisabled,
+    disabled,
+    'aria-disabled': busy ? true : undefined,
     'aria-busy': busy ? true : undefined,
     'data-testid': props['data-testid'],
     title,

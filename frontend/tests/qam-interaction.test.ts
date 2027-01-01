@@ -144,7 +144,9 @@ test('a busy plugin disables its actions and reports progress', async () => {
   const buttons = [...dom.window.document.querySelectorAll('button')];
   const reload = buttons.find((button) => button.textContent?.includes('Working…'));
   assert.ok(reload, 'the reload control shows progress');
-  assert.equal((reload as HTMLButtonElement).disabled, true);
+  assert.equal((reload as HTMLButtonElement).disabled, false);
+  assert.equal(reload.getAttribute('aria-disabled'), 'true');
+  assert.equal(reload.getAttribute('aria-busy'), 'true');
   const move = dom.window.document.querySelector('[aria-label="Move Demo down"]');
   assert.equal((move as HTMLButtonElement).disabled, true);
   await act(async () => root.unmount());

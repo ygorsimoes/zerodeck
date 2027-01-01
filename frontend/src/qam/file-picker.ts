@@ -6,6 +6,7 @@
  * listing, never from caller input.
  */
 
+import { focusElement } from './focus.ts';
 import { surfaceDocument, surfaceWindow } from './surface-context.ts';
 
 /** `@decky/api` `FileSelectionType`: 0 selects a file, 1 a folder. */
@@ -119,12 +120,53 @@ function abortError(): Error {
 interface ActivePicker {
   readonly owner: object | undefined;
   readonly cancel: () => void;
+  readonly focus: () => void;
 }
 
 /** Open dialogs, so their owner or a host teardown can dismiss them. */
 const activePickers = new Set<ActivePicker>();
 const requestOwners = new WeakMap<FilePickerRequest, object>();
 let currentPickerOwner: object | undefined;
+
+function topmostPicker(): ActivePicker | undefined {
+  let topmost: ActivePicker | undefined;
+  for (const picker of activePickers) topmost = picker;
+  return topmost;
+}
+
+function isVisibleControl(element: HTMLElement): boolean {
+  const view = element.ownerDocument?.defaultView;
+  for (let node: HTMLElement | null = element; node; node = node.parentElement) {
+    if (node.hidden === true || node.hasAttribute?.('hidden')) return false;
+    if (node.style?.display === 'none' || node.style?.visibility === 'hidden') return false;
+    if (typeof view?.getComputedStyle === 'function') {
+      const style = view.getComputedStyle(node);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+    }
+  }
+  return true;
+}
+
+function focusableControls(panel: HTMLElement): HTMLElement[] {
+  const selector = [
+    'button:not([disabled]):not([aria-disabled="true"]):not([hidden]):not([tabindex="-1"])',
+    '[href]:not([aria-disabled="true"]):not([hidden]):not([tabindex="-1"])',
+    '[tabindex]:not([tabindex="-1"]):not([disabled]):not([aria-disabled="true"]):not([hidden])',
+  ].join(', ');
+  return [...panel.querySelectorAll<HTMLElement>(selector)].filter(isVisibleControl);
+}
+
+function restorePickerFocus(previous: HTMLElement | null, document: Document): void {
+  const candidates = [
+    previous && previous !== document.body ? previous : null,
+    document.querySelector<HTMLElement>('[data-testid="zerodeck-qam-toggle"]'),
+    document.querySelector<HTMLElement>('[data-testid="zerodeck-qam-native-landing"] button'),
+    document.getElementById('zerodeck-qam-panel'),
+  ];
+  for (const candidate of candidates) {
+    if (candidate && focusElement(candidate)) return;
+  }
+}
 
 /**
  * Associates an owner with the picker call to follow, including async wrappers that open the
@@ -176,12 +218,14 @@ export function openFilePicker(
     let listing: PickerListing | undefined;
     let loadId = 0;
     let navigating = false;
+    let hasRendered = false;
     let registration: ActivePicker | undefined;
     const folderMode = request.select === FOLDER_SELECTION;
     const previousFocus = document.activeElement as HTMLElement | null;
 
     const overlay = document.createElement('div');
     overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
     overlay.setAttribute('aria-label', 'Select a file');
     overlay.style.cssText = [
       'position:fixed',
@@ -200,8 +244,9 @@ export function openFilePicker(
       'background:#1b2838',
       'color:#c6d4df',
       'border-radius:6px',
-      'min-width:420px',
-      'max-width:70vw',
+      'box-sizing:border-box',
+      'min-width: min(420px, calc(100vw - 32px))',
+      'max-width: min(70vw, calc(100vw - 32px))',
       'max-height:80vh',
       'display:flex',
       'flex-direction:column',
@@ -247,13 +292,25 @@ export function openFilePicker(
     panel.append(header, list, notice, errorLine, footer);
     overlay.append(panel);
 
+    const focusCurrentRow = () => {
+      const target =
+        list.querySelector<HTMLElement>('button[data-entry-name]:not([disabled]):not([hidden])') ??
+        panel;
+      focusElement(target);
+    };
+
     const close = (result?: FilePickerResult, error?: Error) => {
       if (settled) return;
       settled = true;
+      const wasTopmost = registration ? topmostPicker() === registration : true;
       if (registration) activePickers.delete(registration);
       window.removeEventListener('keydown', onKeyDown, true);
       overlay.remove();
-      previousFocus?.focus?.();
+      if (wasTopmost) {
+        const nextTopmost = topmostPicker();
+        if (nextTopmost) nextTopmost.focus();
+        else restorePickerFocus(previousFocus, document);
+      }
       if (result) resolve(result);
       else reject(error ?? abortError());
     };
@@ -262,20 +319,27 @@ export function openFilePicker(
     const setNavigating = (value: boolean) => {
       navigating = value;
       up.disabled = value;
-      confirm.disabled = value;
+      confirm.disabled = value || !listing;
     };
 
     const render = () => {
+      const active = document.activeElement as HTMLElement | null;
+      const focusedEntryName =
+        active && list.contains(active) ? active.getAttribute('data-entry-name') : null;
+      const focusWasInList = Boolean(active && list.contains(active));
       list.textContent = '';
       location.textContent = listing?.path ?? current;
       notice.textContent = listing?.truncated ? 'Only the first entries are shown.' : '';
       confirm.disabled = navigating || !listing;
+      const rowsByName = new Map<string, HTMLButtonElement>();
+      let firstEnabled: HTMLButtonElement | null = null;
       for (const entry of visibleEntries(request, listing?.files ?? [])) {
         const row = document.createElement('button');
         row.type = 'button';
+        row.setAttribute('data-entry-name', entry.name);
         row.textContent = entry.isdir ? `📁 ${entry.name}` : entry.name;
         row.style.cssText =
-          'display:block;width:100%;text-align:left;background:transparent;color:inherit;border:0;padding:6px;cursor:pointer';
+          'display:block;width:100%;text-align:left;background:transparent;color:inherit;border:0;padding:10px 6px;min-height:44px;box-sizing:border-box;cursor:pointer';
         // Folder mode resolves the current directory, so listing a file there must not select it.
         row.disabled = navigating || !isSelectable(request, entry);
         row.addEventListener('click', () => {
@@ -286,7 +350,22 @@ export function openFilePicker(
           }
         });
         list.append(row);
+        if (!rowsByName.has(entry.name)) rowsByName.set(entry.name, row);
+        if (!row.disabled && !firstEnabled) firstEnabled = row;
       }
+      const preserved = focusedEntryName ? rowsByName.get(focusedEntryName) : undefined;
+      const target =
+        preserved && !preserved.disabled
+          ? preserved
+          : !hasRendered ||
+              focusWasInList ||
+              !active ||
+              !active.isConnected ||
+              !panel.contains(active)
+            ? (firstEnabled ?? panel)
+            : null;
+      hasRendered = true;
+      if (target) focusElement(target);
     };
 
     /**
@@ -304,6 +383,8 @@ export function openFilePicker(
         if (settled || id !== loadId) return;
         listing = next;
         current = next.path;
+        navigating = false;
+        setNavigating(false);
         render();
       } catch (err: unknown) {
         if (settled || id !== loadId) return;
@@ -320,12 +401,33 @@ export function openFilePicker(
     };
 
     const onKeyDown = (event: KeyboardEvent) => {
+      if (!registration || topmostPicker() !== registration) return;
       if (event.key === 'Escape') {
         event.preventDefault();
-        // Keep the QAM panel underneath from also closing on the same key press.
+        // Keep underlying pickers and the QAM panel from also handling the same key press.
         event.stopPropagation();
+        event.stopImmediatePropagation();
         close();
+        return;
       }
+      if (event.key !== 'Tab') return;
+      event.preventDefault();
+      event.stopPropagation();
+      const controls = focusableControls(panel);
+      if (controls.length === 0) {
+        focusElement(panel);
+        return;
+      }
+      const active = document.activeElement as HTMLElement | null;
+      const index = active ? controls.indexOf(active) : -1;
+      const nextIndex = event.shiftKey
+        ? index <= 0
+          ? controls.length - 1
+          : index - 1
+        : index === -1 || index >= controls.length - 1
+          ? 0
+          : index + 1;
+      focusElement(controls[nextIndex]);
     };
 
     up.addEventListener('click', () => {
@@ -343,11 +445,11 @@ export function openFilePicker(
       close({ path: confirmed.path, realpath: confirmed.realpath });
     });
 
-    registration = { owner, cancel: cancelDialog };
+    registration = { owner, cancel: cancelDialog, focus: focusCurrentRow };
     activePickers.add(registration);
     document.body.append(overlay);
     window.addEventListener('keydown', onKeyDown, true);
-    panel.focus();
+    focusElement(panel);
     void navigate(current);
   });
 }

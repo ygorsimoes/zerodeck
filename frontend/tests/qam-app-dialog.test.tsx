@@ -321,3 +321,31 @@ test('hiding native visibility resolves the pending confirm and clears its back-
     await app.run(() => app.root.unmount());
   }
 });
+
+test('uninstall dialog renders inline when Steam createPortal is missing', async () => {
+  const scope = globalThis as Record<string, unknown>;
+  const previousReactDom = scope.SP_REACTDOM;
+  scope.SP_REACTDOM = {};
+  const app = await mountApp();
+  try {
+    const uninstall = await openUninstallDialog(app);
+    const dialog = app.document.querySelector('[role="dialog"]');
+    assert.ok(dialog, 'the confirm dialog renders without createPortal');
+    assert.equal(
+      app.document.querySelector('#zerodeck-qam-panel [role="dialog"]'),
+      null,
+      'the fallback dialog is not portaled into the panel',
+    );
+    assert.ok(app.document.getElementById('root')?.contains(dialog));
+    assert.equal(app.document.activeElement?.textContent, 'Cancel');
+
+    await app.run(() => pressEscape(app.window));
+    assert.equal(app.document.querySelector('[role="dialog"]'), null);
+    assert.ok(app.document.querySelector('[data-testid="zerodeck-qam-panel"]'));
+    assert.equal(app.document.activeElement, uninstall, 'focus returns to the uninstall control');
+  } finally {
+    await app.run(() => app.root.unmount());
+    if (previousReactDom === undefined) delete scope.SP_REACTDOM;
+    else scope.SP_REACTDOM = previousReactDom;
+  }
+});

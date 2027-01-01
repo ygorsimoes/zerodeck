@@ -7,9 +7,18 @@
  * actions itself.
  */
 
-import { createElement, Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  createElement,
+  Fragment,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { createPortal } from 'react-dom';
-import { closeAllDflModalHosts } from '../decky/dfl.ts';
+import { closeDflModalHosts } from '../decky/dfl.ts';
 import type { PluginLoader, PluginSnapshot } from '../decky/plugin-loader.ts';
 import { setQuickAccessVisible } from '../decky/visibility.ts';
 import { parseCefStatusReply } from '../protocol/validation.ts';
@@ -74,6 +83,26 @@ export interface QamAppProps {
 }
 
 const CEF_FETCH_TIMEOUT_MS = 5000;
+
+type PortalRenderer = (node: ReactNode, container: Element) => ReactNode;
+
+/**
+ * Resolves Steam's portal helper without requiring the optional `createPortal` export. Production
+ * reads `SP_REACTDOM`; tests without that global keep using React's own renderer.
+ */
+function resolveCreatePortal(): PortalRenderer | undefined {
+  const reactDom = (
+    globalThis as {
+      SP_REACTDOM?: { createPortal?: (node: unknown, container: Element) => unknown };
+    }
+  ).SP_REACTDOM;
+  if (reactDom) {
+    return typeof reactDom.createPortal === 'function'
+      ? (node, container) => reactDom.createPortal?.(node, container) as ReactNode
+      : undefined;
+  }
+  return typeof createPortal === 'function' ? (createPortal as PortalRenderer) : undefined;
+}
 
 /**
  * Fetches `/cef/status` with an abortable deadline. Failures resolve to an unavailable snapshot
@@ -237,7 +266,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       tracker.reset();
       systemController.dispose();
       cancelActivePickers(pickerOwner);
-      closeAllDflModalHosts();
+      closeDflModalHosts();
       setQuickAccessVisible(false);
       onUnmounted.current?.();
     };
@@ -652,21 +681,24 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       : selected && pluginError
         ? { name: selected, message: pluginError }
         : null;
-  const confirmPortalTarget =
-    open && pendingConfirm ? viewDocument.getElementById('zerodeck-qam-panel') : null;
-  const confirmDialog =
-    pendingConfirm && confirmPortalTarget
-      ? createPortal(
-          createElement(ConfirmDialog, {
-            open: true,
-            title: pendingConfirm.message,
-            message: `This removes ${pendingConfirm.name} from ZeroDeck.`,
-            onConfirm: () => finishConfirm(true),
-            onCancel: () => finishConfirm(false),
-          }),
-          confirmPortalTarget,
-        )
+  const confirmDialogElement =
+    open && pendingConfirm
+      ? createElement(ConfirmDialog, {
+          open: true,
+          title: pendingConfirm.message,
+          message: `This removes ${pendingConfirm.name} from ZeroDeck.`,
+          onConfirm: () => finishConfirm(true),
+          onCancel: () => finishConfirm(false),
+        })
       : null;
+  const confirmPortalTarget = confirmDialogElement
+    ? viewDocument.getElementById('zerodeck-qam-panel')
+    : null;
+  const portal = confirmDialogElement ? resolveCreatePortal() : undefined;
+  const confirmDialog =
+    confirmDialogElement && portal && confirmPortalTarget
+      ? portal(confirmDialogElement, confirmPortalTarget)
+      : confirmDialogElement;
   const view = createElement(QamView, {
     open,
     variant,

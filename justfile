@@ -259,9 +259,11 @@ website-blood-build:
     {{ dev_web }} just _website-blood-build _website-blood-search
 
 # Serve the Blood static build locally at http://127.0.0.1:4322/zerodeck/
+# Docker publishes the host port to the container interface, so the container listener binds
+# 0.0.0.0 while native runs keep the safe 127.0.0.1 default in serve_dist.mjs.
 [group('website')]
 website-blood-serve:
-    {{ if native == "true" { "node apps/website/serve_dist.mjs" } else { "docker compose run --rm -p 127.0.0.1:${ZERODECK_WEBSITE_BLOOD_PORT:-4322}:4322 dev node apps/website/serve_dist.mjs" } }}
+    {{ if native == "true" { "node apps/website/serve_dist.mjs" } else { "docker compose run --rm -p 127.0.0.1:${ZERODECK_WEBSITE_BLOOD_PORT:-4322}:4322 dev node apps/website/serve_dist.mjs --host 0.0.0.0" } }}
 
 # Build the Blood site + Pagefind index, then run the dist check and offline HTTP probe
 [group('website')]

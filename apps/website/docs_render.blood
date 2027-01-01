@@ -237,7 +237,15 @@ priv fn emit_inline(
             }
         }
         .Html { text } => {
-            push_escaped_bytes(mut st.out, text)
+            emit_raw_html_fragment(
+                std.text.from_utf8_lossy(text),
+                mut st,
+                source_path.clone(),
+                manifest,
+                repo_root.clone(),
+                base_path.clone(),
+                false,
+            )
         }
         .Autolink { kind, text, safe } => {
             let raw: str = std.text.from_utf8_lossy(text)
@@ -354,6 +362,40 @@ priv fn emit_inline(
             } else {
                 st.out.push_byte(10u8)
             }
+        }
+    }
+}
+
+priv fn emit_raw_html_fragment(
+    fragment: str,
+    mut st: RenderState,
+    source_path: str,
+    manifest: [ManifestEntry],
+    repo_root: str,
+    base_path: str,
+    block: bool,
+) needs { std.sys.Fs } {
+    let res: Result<str, WebsiteError> = try {
+        .Ok(rewrite_raw_html(
+            fragment.clone(),
+            source_path.clone(),
+            manifest,
+            repo_root.clone(),
+            base_path.clone(),
+        )?)
+    } catch {
+        e => .Err(e),
+    }
+    match res {
+        .Ok(html) => {
+            st.out.push_str(html.clone())
+            if block && !html.ends_with("\n") {
+                st.out.push_byte(10u8)
+            }
+        }
+        .Err(err) => {
+            st.has_error = true
+            st.error_message = WebsiteError.message(err)
         }
     }
 }
@@ -729,9 +771,17 @@ priv fn render_batch(
                 emit_code_block(info_s, code_s, mut st)
             }
             .Raw { text } => {
-                // Raw HTML blocks are dropped; doc markdown stays safe.
                 flush_pending_quotes(mut st)
-                let _ = text
+                let raw_text: str = std.text.from_utf8_lossy(text.slice(batch.text))
+                emit_raw_html_fragment(
+                    raw_text,
+                    mut st,
+                    source_path.clone(),
+                    manifest,
+                    repo_root.clone(),
+                    base_path.clone(),
+                    true,
+                )
             }
             .Table { text, layout } => {
                 flush_pending_quotes(mut st)

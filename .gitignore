@@ -41,6 +41,10 @@ website/public/
 website/test-results/
 website/playwright-report/
 website/results/
+website/.benchmarks-latest.json
+
+# Local benchmark runs (never committed; see bench/README.md)
+bench/results/
 
 # Blood build cache
 .blood/

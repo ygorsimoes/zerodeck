@@ -209,10 +209,20 @@ check-python:
 audit-deps:
     {{ dev }} just _audit-deps
 
-# Frontend: oxlint, oxfmt, tsc, build, tests (isolated install for CI jobs)
+# Frontend: Knip, dependency-cruiser, oxlint, oxfmt, tsc, build, tests (isolated install for CI jobs)
 [group('ci')]
 check-frontend:
     {{ dev }} just _fe-deps-filtered _fe-lint _fe-fmt-check _fe-build _fe-build-e2e _fe-test
+
+# Frontend: report unused files, exports, types and dependencies with Knip
+[group('ci')]
+fe-knip:
+    {{ dev }} just _fe-knip
+
+# Frontend: check architecture boundaries with dependency-cruiser
+[group('ci')]
+fe-arch:
+    {{ dev }} just _fe-arch
 
 # Website: biome, Blood static build, Pagefind index, dist checks, unit and Playwright tests
 [group('ci')]
@@ -1621,7 +1631,18 @@ _website-deps:
     if [[ "${ZERODECK_DEPS_READY:-0}" != "1" ]]; then pnpm install --frozen-lockfile --filter zerodeck --filter ".>@biomejs/biome" --config.confirmModulesPurge=false; fi
 
 [private]
-_fe-lint:
+_fe-knip:
+    pnpm --dir frontend unused
+
+[private]
+_fe-arch:
+    pnpm --dir frontend arch
+
+[private]
+_fe-governance: _fe-knip _fe-arch
+
+[private]
+_fe-lint: _fe-governance
     pnpm --dir frontend lint
     pnpm --dir frontend typecheck
 

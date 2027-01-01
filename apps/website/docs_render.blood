@@ -525,13 +525,13 @@ priv fn emit_code_block(
     }
     let code_text: str = code[0u64..text_end].clone()
     if lang == "mermaid" {
-        st.out.push_str("<pre class=\"zd-mermaid\"><code>")
+        st.out.push_str("<pre class=\"zd-mermaid\" tabindex=\"0\"><code>")
         let bs: [u8] = code_text
         push_escaped_bytes(mut st.out, bs)
         st.out.push_str("</code></pre>\n")
         return
     }
-    st.out.push_str("<pre class=\"zd-code\"")
+    st.out.push_str("<pre class=\"zd-code\" tabindex=\"0\"")
     if lang.len() > 0u64 {
         st.out.push_str(" data-lang=\"")
         push_escaped_str(mut st.out, lang.clone())
@@ -596,7 +596,7 @@ priv fn emit_table(
     base_path: str,
 ) needs { std.sys.Fs } {
     let tbl: [u8] = text.slice(batch.text)
-    st.out.push_str("<div class=\"zd-table-wrap\"><table class=\"zd-table\">\n<thead>\n<tr>\n")
+    st.out.push_str("<div class=\"zd-table-wrap\" tabindex=\"0\"><table class=\"zd-table\">\n<thead>\n<tr>\n")
     let c: u64 = layout.start
     while c < layout.end {
         let col: md.TableColumn = batch.columns[c]

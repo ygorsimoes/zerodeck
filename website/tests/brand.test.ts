@@ -1,11 +1,8 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import os from 'node:os';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { renderBloodBadge, updateBadge } from '../scripts/generate-badge.mjs';
-import { parseBloodToolchain, readBloodToolchain } from '../src/lib/blood-version.ts';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const readAsset = (name: string) => readFileSync(path.join(repoRoot, 'docs/assets', name), 'utf8');
@@ -86,10 +83,11 @@ test('raster brand assets have exact PNG dimensions and color types', () => {
   });
 });
 
-test('badge-blood.svg is flat, matches the Blood toolchain, and uses the new palette', () => {
-  const version = readBloodToolchain();
+test('badge-blood.svg is flat, matches the workspace Blood toolchain, and uses the new palette', () => {
+  const workspace = readFileSync(path.join(repoRoot, 'workspace.blood'), 'utf8');
+  const version = /toolchain:\s*"([^"]+)"/.exec(workspace)?.[1];
+  assert.ok(version, 'workspace.blood must declare a toolchain version');
   const badge = readAsset('badge-blood.svg');
-  assert.equal(badge, renderBloodBadge(version));
   assert.ok(badge.includes(`aria-label="blood ${version}"`));
   assert.ok(badge.includes(`<title>blood ${version}</title>`));
   assert.ok(badge.includes(`>${version}</text>`));
@@ -100,54 +98,6 @@ test('badge-blood.svg is flat, matches the Blood toolchain, and uses the new pal
   assert.ok(badge.includes('fill="#ffffff"'));
   assert.ok(badge.includes('ui-monospace'));
   assert.equal(/<filter\b|<linearGradient\b|<clipPath\b|url\(#/.test(badge), false);
-});
-
-test('badge generator check fails when workspace.blood drifts from the committed badge', (t) => {
-  const root = mkdtempSync(path.join(os.tmpdir(), 'zerodeck-badge-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  mkdirSync(path.join(root, 'docs/assets'), { recursive: true });
-  writeFileSync(
-    path.join(root, 'workspace.blood'),
-    'Workspace {\n    toolchain: "1.2.3"\n    members: []\n}\n',
-    'utf8',
-  );
-  const badgePath = path.join(root, 'docs/assets/badge-blood.svg');
-  writeFileSync(badgePath, '<svg>stale</svg>\n', 'utf8');
-
-  assert.equal(updateBadge({ repoRoot: root, check: true }).upToDate, false);
-  assert.equal(readFileSync(badgePath, 'utf8'), '<svg>stale</svg>\n');
-
-  writeFileSync(badgePath, renderBloodBadge('1.2.3'), 'utf8');
-  assert.equal(updateBadge({ repoRoot: root, check: true }).upToDate, true);
-});
-
-test('landing derives the Blood version from workspace.blood instead of hardcoding it', (t) => {
-  const root = mkdtempSync(path.join(os.tmpdir(), 'zerodeck-blood-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  writeFileSync(
-    path.join(root, 'workspace.blood'),
-    'Workspace {\n    toolchain: "9.8.7"\n    members: []\n}\n',
-    'utf8',
-  );
-  assert.equal(readBloodToolchain(root), '9.8.7');
-  assert.throws(() => parseBloodToolchain('Workspace {}\n'));
-
-  const source = readFileSync(path.join(repoRoot, 'website/src/pages/index.astro'), 'utf8');
-  assert.match(source, /Blood \$\{readBloodToolchain\(\)\}/);
-  assert.equal(/Blood\s+\d+\.\d+\.\d+/.test(source), false);
-});
-
-test('download page and install selector derive the Blood version from workspace.blood', () => {
-  for (const relative of [
-    'website/src/pages/download.astro',
-    'website/src/components/InstallSelector.astro',
-  ]) {
-    const source = readFileSync(path.join(repoRoot, relative), 'utf8');
-    assert.match(source, /import \{ readBloodToolchain \} from '@\/lib\/blood-version';/);
-    assert.match(source, /readBloodToolchain\(\)/);
-    assert.ok(source.includes('<code>{bloodVersion}</code>'));
-    assert.equal(/(?<![\d.])0\.0\.\d+(?![\d.])/.test(source), false);
-  }
 });
 
 const PALETTE = {

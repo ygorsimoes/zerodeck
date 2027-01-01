@@ -457,11 +457,11 @@ test "markdown renders syntax highlighting, mermaid, tables, inline code and ale
         assert rendered.html.contains("<p class=\"zd-alert-title\">Warning</p>")
         assert rendered.html.contains("<table class=\"zd-table\">")
         assert rendered.html.contains("<code>x</code>")
-        assert rendered.html.contains("<pre class=\"zd-code\" data-lang=\"bash\"><code>")
+        assert rendered.html.contains("<pre class=\"zd-code\" tabindex=\"0\" data-lang=\"bash\"><code>")
         assert rendered.html.contains("zd-tok-keyword")
-        assert rendered.html.contains("<pre class=\"zd-code\" data-lang=\"json\"><code>")
-        assert rendered.html.contains("<pre class=\"zd-code\" data-lang=\"text\"><code>plain &lt;tag&gt;</code></pre>")
-        assert rendered.html.contains("<pre class=\"zd-mermaid\"><code>graph TD")
+        assert rendered.html.contains("<pre class=\"zd-code\" tabindex=\"0\" data-lang=\"json\"><code>")
+        assert rendered.html.contains("<pre class=\"zd-code\" tabindex=\"0\" data-lang=\"text\"><code>plain &lt;tag&gt;</code></pre>")
+        assert rendered.html.contains("<pre class=\"zd-mermaid\" tabindex=\"0\"><code>graph TD")
         assert rendered.html.contains("A --&gt; B")
         assert !rendered.html.contains("<script")
         assert rendered.toc.len() == 1u64
@@ -537,7 +537,7 @@ test "real docs render every meta.json page, rewritten links, sitemap, llms and 
         assert !index_html.contains("blood-tap")
 
         let quickstart: str = std.sys.Fs.read_text("${out_dir}/docs/guides/quickstart/index.html")?
-        assert quickstart.contains("<pre class=\"zd-code\" data-lang=\"bash\"><code>")
+        assert quickstart.contains("<pre class=\"zd-code\" tabindex=\"0\" data-lang=\"bash\"><code>")
         assert quickstart.contains("zd-tok-keyword")
         assert quickstart.contains("class=\"zd-heading\"")
         assert quickstart.contains("class=\"zd-pagination\"")
@@ -545,7 +545,7 @@ test "real docs render every meta.json page, rewritten links, sitemap, llms and 
         assert !quickstart.contains(" style=")
 
         let threat: str = std.sys.Fs.read_text("${out_dir}/docs/architecture/threat-model/index.html")?
-        assert threat.contains("<pre class=\"zd-mermaid\"><code>")
+        assert threat.contains("<pre class=\"zd-mermaid\" tabindex=\"0\"><code>")
         assert threat.contains("<html lang=\"en\" data-theme=\"dark\">")
         assert threat.contains("<script>(function(){var k='zd-theme'")
         assert !threat.contains("blood-tap")

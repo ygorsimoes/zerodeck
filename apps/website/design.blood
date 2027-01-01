@@ -347,7 +347,7 @@ pub fn render_landing(
 
     out.push_str("<div class=\"zd-code-block\">\n<div class=\"zd-code-head\"><span>KONSOLE · DESKTOP MODE</span><a href=\"")
     push_html_escaped(mut out, dev_script_url())
-    out.push_str("\">scripts/dev</a></div>\n<pre class=\"zd-code-surface\"><code id=\"install-command\" data-testid=\"install-command\">")
+    out.push_str("\">scripts/dev</a></div>\n<pre class=\"zd-code-surface\"><code id=\"install-command\" data-testid=\"install-command\" tabindex=\"0\">")
     push_html_escaped(mut out, install_cmd.clone())
     out.push_str("</code></pre>\n<div class=\"zd-code-actions\"><button type=\"button\" class=\"zd-copy-button\" data-bw-tap=\"copy\" data-bw-copy=\"")
     push_html_attr_escaped(mut out, install_cmd.clone())

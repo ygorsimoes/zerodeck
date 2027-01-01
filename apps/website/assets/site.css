@@ -1609,8 +1609,8 @@ html[data-theme="light"] .zd-search-dialog::backdrop {
   *,
   *::before,
   *::after {
-    scroll-behavior: auto;
-    animation: none;
-    transition: none;
+    scroll-behavior: auto !important;
+    animation: none !important;
+    transition: none !important;
   }
 }

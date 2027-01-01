@@ -132,7 +132,7 @@ fmt:
 # Lint everything without running tests
 [group('dev')]
 lint:
-    {{ dev }} just _blood-lint _py-lint _deps _fe-lint
+    {{ dev }} just _blood-lint _py-lint _deps _fe-lint _website-lint
 
 # Run Blood (native + VM lane), Python worker host and frontend tests (excludes website)
 [group('dev')]

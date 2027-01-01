@@ -106,11 +106,13 @@ A call that does not finish within the daemon's fixed call budget (`contracts.li
   `REPLY`/`ERROR`/`DISCARD` frame is returned immediately without re-executing the call.
 - If the daemon has no recorded outcome (restart, TTL expiry, capacity eviction, or a
   `RECEIVED_RESPONSE` acknowledgment), a replay executes only when its route is in the
-  side-effect-free allowlist: `utilities/ping`, `utilities/filepicker`, `loader/get_plugins`, and
-  `loader/get_settings`. Every other route, including all plugin methods, is treated as potentially
-  mutating and answered with `ERROR (-1)` named `IndeterminateCallOutcome`, whose message says the
-  call may already have been applied. That error is not cached, so an explicit `CALL` with the same
-  id can still execute as a new request.
+  side-effect-free allowlist (`contracts.routes.REPLAY_SAFE_ROUTES` is the source of truth):
+  `utilities/ping`, `utilities/filepicker`, `loader/get_plugins`, `loader/get_settings`,
+  `zerodeck/health`, `zerodeck/update_status`, `zerodeck/system/status`, and
+  `zerodeck/system/operation`. Every other route, including all plugin methods, is treated as
+  potentially mutating and answered with `ERROR (-1)` named `IndeterminateCallOutcome`, whose
+  message says the call may already have been applied. That error is not cached, so an explicit
+  `CALL` with the same id can still execute as a new request.
 - The frontend negotiates `full-sync-at-most-once` from `/auth/token` before replaying. Calls created
   while the socket was down were never sent and go out as `CALL`, not as `FULL_SYNC`. When a daemon
   does not advertise the capability, the frontend rejects locally the sent calls whose connection

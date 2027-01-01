@@ -146,6 +146,7 @@ priv fn pir_assert_concurrent(root: str, first_hint: str, second_hint: str) need
     pir_prepare(root.clone())?
     let (zip, sha) = pir_fixture_zip(root.clone())?
     let coord = pir_coord(root.clone())
+    defer coord.release()
     let jobs = Vec.new_linear<PluginInstallJob>()
     defer dispose_plugin_install_jobs(move jobs)
     let workers = Vec.new_linear<PluginWorker>()
@@ -238,6 +239,7 @@ test "failed async install before and after journal releases reservation and con
         pir_prepare(root.clone())?
         let (zip, sha) = pir_fixture_zip(root.clone())?
         let coord = pir_coord(root.clone())
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         let jobs = Vec.new_linear<PluginInstallJob>()
         defer dispose_plugin_install_jobs(move jobs)
         let workers = Vec.new_linear<PluginWorker>()
@@ -323,6 +325,7 @@ test "failed async install before and after journal releases reservation and con
 test "directory reservation applies to every name reservation held by the same job" {
     provide { std.sys.Host } {
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         match reserve_plugin_install_name(mut coord, "OldName", "job-1") {
             .Ok(()) => {}
             .Err(_) => {
@@ -348,7 +351,7 @@ test "directory reservation applies to every name reservation held by the same j
         assert coord.plugin_install_reservations.len() == 2u64
         assert coord.plugin_install_reservations[0u64].directory == "PlugDir"
         assert coord.plugin_install_reservations[1u64].directory == "PlugDir"
-        assert install_reservation_blocks(coord.clone(), "PlugDir") is true
+        assert install_reservation_blocks(coord, "PlugDir") is true
 
         match reserve_plugin_install_name(mut coord, "OtherName", "job-2") {
             .Ok(()) => {}
@@ -378,6 +381,7 @@ test "uninstall reload and disable racing an in-flight install fail closed then 
         pir_prepare(root.clone())?
         let (zip, sha) = pir_fixture_zip(root.clone())?
         let coord = pir_coord(root.clone())
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         let jobs = Vec.new_linear<PluginInstallJob>()
         defer dispose_plugin_install_jobs(move jobs)
         let workers = Vec.new_linear<PluginWorker>()

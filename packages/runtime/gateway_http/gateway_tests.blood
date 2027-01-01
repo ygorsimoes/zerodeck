@@ -650,7 +650,7 @@ test "loopback server multiplexes two simultaneous WS clients with ping/pong and
         defer ws_loop.close()
 
         let reactor = http.Reactor.open(http.Config {}, lraw, 16u64)?
-        let transport = http.SocketTransport { listener: lraw }
+        let transport = http.SocketTransport { listener: listener.borrow() }
         defer reactor.close_sockets(transport)
 
         // Open two simultaneous loopback TCP clients and send HTTP/1.1 WS upgrade requests.
@@ -807,7 +807,7 @@ test "GatewayStreamAppWithQueue records validated query session into WsLoop.sess
         defer ws_loop.close()
 
         let reactor = http.Reactor.open(http.Config {}, lraw, 8u64)?
-        let transport = http.SocketTransport { listener: lraw }
+        let transport = http.SocketTransport { listener: listener.borrow() }
         defer reactor.close_sockets(transport)
 
         let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
@@ -857,7 +857,7 @@ test "unauthenticated /ws is rejected with 403 before capacity admission" {
         defer queue_for_app.release()
 
         let reactor = http.Reactor.open(http.Config {}, lraw, 8u64)?
-        let transport = http.SocketTransport { listener: lraw }
+        let transport = http.SocketTransport { listener: listener.borrow() }
         defer reactor.close_sockets(transport)
 
         let c1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?

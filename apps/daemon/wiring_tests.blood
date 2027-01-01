@@ -500,6 +500,7 @@ test "live daemon WS plugin install/list/disable/enable/uninstall with fixture z
             let workers = Vec.new_linear<PluginWorker>()
             defer stop_all_workers(move workers)
             let coord = w_loader(cfg.clone(), true, false)
+            defer { provide { std.sys.Net.Live } { coord.release() } }
             let .Some(server) = w_open_server(queue) else {
                 assert false
                 return
@@ -649,6 +650,7 @@ test "live daemon WS admin routes plan-window authorize apply-env operation and 
             let workers = Vec.new_linear<PluginWorker>()
             defer stop_all_workers(move workers)
             let coord = w_loader(cfg.clone(), false, false)
+            defer { provide { std.sys.Net.Live } { coord.release() } }
             coord.systemctl_path = systemctl.clone()
             assert coord.admin_available
             assert coord.admin_authorization == "cli-only"
@@ -840,6 +842,7 @@ test "live daemon WS cef confirm/heartbeat driven by cef_cdp against loopback fa
             let workers = Vec.new_linear<PluginWorker>()
             defer stop_all_workers(move workers)
             let coord = w_loader(cfg.clone(), false, true)
+            defer { provide { std.sys.Net.Live } { coord.release() } }
             assert coord.cef_available
             let .Some(server) = w_open_server(queue) else {
                 assert false
@@ -1002,6 +1005,7 @@ test "live daemon WS remote plugin install enforces SHA-256 policy and downloads
             let workers = Vec.new_linear<PluginWorker>()
             defer stop_all_workers(move workers)
             let coord = w_loader(cfg.clone(), false, false)
+            defer { provide { std.sys.Net.Live } { coord.release() } }
             coord.fetch_config_override = .Some(gateway_fetch.FetchConfig.for_loopback_ports_for_testing([http_port]))
             let .Some(server) = w_open_server(queue) else {
                 assert false
@@ -1081,6 +1085,7 @@ test "live daemon WS remote plugin install resolves DNS hostname via SystemResol
             let workers = Vec.new_linear<PluginWorker>()
             defer stop_all_workers(move workers)
             let coord = w_loader(cfg.clone(), false, false)
+            defer { provide { std.sys.Net.Live } { coord.release() } }
             coord.fetch_config_override = .Some(gateway_fetch.FetchConfig.for_loopback_ports_for_testing([http_port]))
             let .Some(server) = w_open_server(queue) else {
                 assert false
@@ -1115,6 +1120,7 @@ test "admin status projects public-status document, preview and available target
         let public_raw = std.sys.Fs.read("tests/fixtures/status/public_full.json")?
         std.sys.Fs.write("${root}/public-status.json", public_raw)?
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         coord.update_root = root.clone()
         coord.admin_available = true
         coord.admin_authorization = "cli-only".clone()

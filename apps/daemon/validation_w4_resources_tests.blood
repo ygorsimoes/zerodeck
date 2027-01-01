@@ -45,6 +45,7 @@ test "P1-10 admin command timeout must terminate the detached child process" {
         chmod_path(fake_ctl.clone(), 0o755u32)
 
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         coord.admin_available = true
         coord.update_root = root.clone()
         coord.controller_path = fake_ctl
@@ -188,6 +189,7 @@ test "W4-PERF-8 blocking HTTP plugin RPC must not accumulate pending_events with
         let _ = try std.sys.Net.send(peer_fd, std.bytes.to_str(batch.view_of()) ?? "")
 
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         coord.plugins.push(plugin)
 
         let reply = backend_call_plugin_locked(

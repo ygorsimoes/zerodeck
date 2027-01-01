@@ -295,18 +295,19 @@ test "W3-2.10 install_plugin_managed must not install swapped archive after sha2
         sp.arg(evil_path)
         sp.arg(target_path)
         sp.arg(stop_flag)
-        let swapper = sp.spawn()?
+        let (swapper_pid, swapper_out, swapper_err) = sp.spawn()?.into_parts()
         defer {
             let _ = try std.sys.Fs.write(stop_flag, std.bytes.of_str("1"))
-            let _ = try processes.wait_kill_timeout(swapper.pid, 9i32, 2000u64)
-            std.sys.Net.close_quiet(move std.os.from_raw(swapper.out_fd))
-            std.sys.Net.close_quiet(move std.os.from_raw(swapper.err_fd))
+            let _ = try processes.wait_kill_timeout(swapper_pid, 9i32, 2000u64)
+            std.sys.Net.close_quiet(move swapper_out)
+            std.sys.Net.close_quiet(move swapper_err)
         }
 
         let reproduced = false
         let reproduced_at = 0u64
         for attempt in 1u64..201u64 {
             let coord = CallCoordinator.new()
+            defer { provide { std.sys.Net.Live } { coord.release() } }
             coord.plugins_dir = plugins_dir.clone()
             coord.settings_dir = settings_dir.clone()
             coord.filepicker_roots = [src_dir.clone()]

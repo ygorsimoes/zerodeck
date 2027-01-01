@@ -269,7 +269,7 @@ priv fn g_rules() -> GraphRuleSet {
         g_set("packages/lifecycle/recover_reader", gp_str_list(["Fs"])),
         g_set("packages/lifecycle/state", gp_str_list(["Fs"])),
         g_set("packages/platform/notify", gp_str_list(["Fs"])),
-        g_set("packages/platform/processes", gp_str_list(["Fs", "Clock", "Process"])),
+        g_set("packages/platform/processes", gp_str_list(["Fs", "Clock", "Process", "Net"])),
         g_set("packages/platform/tls_native", gp_str_list([
             "Net", "Clock", "Fs", "Process", "Scheduler",
         ])),

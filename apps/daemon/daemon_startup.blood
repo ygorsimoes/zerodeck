@@ -278,6 +278,7 @@ priv fn run_check_config(cfg: DaemonConfig, probe_id: ProbeIdentity) -> i32 need
     std.sys.Net,
     std.sys.Process,
     std.sys.Clock,
+    std.sys.Unix,
     processes.SpawnHost,
     storage.SafeFs,
 } {

@@ -349,7 +349,13 @@ priv fn close_conn(
 
 /// Converts a `http.DetachedConn` to `http.Duplex` and registers it into `l`.
 priv fn WsLoop.adopt(mut l: WsLoop, move detached: http.DetachedConn, now_ns: u64) -> std.sys.Token needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { std.sys.IoError } {
-    let duplex = http.Duplex.from_detached(move detached)
+    let duplex = match http.Duplex.from_detached(move detached) {
+        .Ok(d) => move d,
+        .Err(back) => {
+            back.close()
+            fail std.sys.io(std.sys.IoKind.Invalid, "detached connection has no owned socket")
+        },
+    }
     l.adopt_duplex(move duplex, now_ns)?
 }
 

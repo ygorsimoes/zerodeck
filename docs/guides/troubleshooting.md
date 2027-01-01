@@ -161,11 +161,11 @@ curl -fsS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
 
 ## SteamOS immutable root or missing toolchain
 
-- **Symptom:** running `./scripts/dev` without Blood `0.0.28` or Docker exits `1` with:
+- **Symptom:** running `./scripts/dev` without Blood `0.0.29` or Docker exits `1` with:
 
   ```text
-  dev: error: no Blood 0.0.28 on PATH; no Docker CLI on PATH
-    next: run ./scripts/dev bootstrap to install a runtime (or install Blood 0.0.28 / Docker)
+  dev: error: no Blood 0.0.29 on PATH; no Docker CLI on PATH
+    next: run ./scripts/dev bootstrap to install a runtime (or install Blood 0.0.29 / Docker)
     hint: run ./scripts/dev doctor for a full diagnostics report
   ```
 
@@ -176,14 +176,14 @@ curl -fsS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
   `or start a working Docker daemon before ./scripts/dev bootstrap --docker`.
   `./scripts/dev doctor` also ends with one concrete `Next step` (or states that Docker/Distrobox
   is required when Docker is absent).
-- **Cause:** stock SteamOS ships neither Blood `0.0.28` nor Docker, and its root filesystem is
+- **Cause:** stock SteamOS ships neither Blood `0.0.29` nor Docker, and its root filesystem is
   read-only and reset across SteamOS updates.
 - **Fix:**
   - Do **not** run `steamos-readonly disable` or `pacman -S`.
-  - **Option A — user-space bootstrap or native Blood `0.0.28`:** when host Clang >= 16, `lld`,
+  - **Option A — user-space bootstrap or native Blood `0.0.29`:** when host Clang >= 16, `lld`,
     `libssl-dev`, `libsodium-dev`, and `git` are present, run `./scripts/dev bootstrap` to verify
-    and install `blood-0.0.28-linux-x86_64.tar.gz` (SHA-256
-    `6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b`) under
+    and install `blood-0.0.29-linux-x86_64.tar.gz` (SHA-256
+    `9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083`) under
     `${XDG_DATA_HOME:-$HOME/.local/share}/zerodeck`. See the copy-paste user-space recipe in
     [`tools/blood/README.md`](../../tools/blood/README.md#native-blood-linux-x86_64).
   - **Option B — Docker on another machine (prebuilt bundle path):** build on a Linux `x86_64`
@@ -241,14 +241,14 @@ curl -fsS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
 
     ```bash
     docker build --build-arg DEV_UID="$(id -u)" --build-arg DEV_GID="$(id -g)" \
-      -t zerodeck-blood-dev:0.0.28 -f tools/blood/Dockerfile tools/blood
+      -t zerodeck-blood-dev:0.0.29 -f tools/blood/Dockerfile tools/blood
     ```
 
   - Never share the dev cache with `--user 0:0` (`just test-privileged` uses its own named volume).
 
 ### Cache inside the checkout rejected
 
-- **Cause:** Blood `0.0.28` rejects a package cache located inside the repository checkout.
+- **Cause:** Blood `0.0.29` rejects a package cache located inside the repository checkout.
 - **Fix:** keep `BLOOD_CACHE_DIR` / `ZERODECK_BLOOD_CACHE` outside the checkout (default
   `$HOME/.cache/blood`).
 
@@ -304,7 +304,7 @@ curl -fsS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
   **1269 MiB (1.24 GiB) RSS** and took ~19.0 s on a cold workspace cache (~0.1 s on a warm cache
   hit), measured in `zerodeck-blood-dev:0.0.28`.
 - **Fix:**
-  - On tight storage (such as a 64 GB Steam Deck), prefer native Blood `0.0.28`, a prebuilt runtime
+  - On tight storage (such as a 64 GB Steam Deck), prefer native Blood `0.0.29`, a prebuilt runtime
     payload (`~7.74 MB` binaries plus Python host and frontend), or pass `--no-frontend` to `./scripts/dev` to skip building
     `zerodeck-frontend-build:local`.
   - Clean local state and compose volumes with `just clean` or `./scripts/dev clean --yes`.

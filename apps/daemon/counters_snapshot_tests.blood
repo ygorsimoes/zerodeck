@@ -33,6 +33,7 @@ test "F37 counters increment on settings persist failure and indeterminate commi
     defer fs_layer.release()
     provide { std.sys.MemFs, FailFs(fs_layer), std.sys.Stdio.Capture } {
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         coord.settings_dir = "/settings"
         coord.settings_json = "{\"demo\":{\"x\":1}}"
         coord.settings_dirty = true
@@ -81,6 +82,7 @@ test "F37 counters increment on uninstall partial purge and settings route error
         gateway_fetch.DisabledFetchTls,
     } {
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         pu_seed(mut coord, "Demo", "Demo")?
         fs.add_rule("remove_tree", "/plugins/Demo", 1u64, std.os.EACCES)
         let act = coord.handle_call(

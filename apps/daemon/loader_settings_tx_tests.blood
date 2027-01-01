@@ -40,6 +40,7 @@ test "F04 disable persist failure leaves state, revision and events unchanged; r
     defer fs_layer.release()
     provide { std.sys.MemFs, FailFs(fs_layer) } {
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         lt_seed(mut coord, "Demo")?
         lt_pending_call(mut coord, "Demo")
         let rev0 = coord.inventory_revision
@@ -90,6 +91,7 @@ test "F04 order persist failure leaves order, revision and events unchanged; ret
     defer fs_layer.release()
     provide { std.sys.MemFs, FailFs(fs_layer) } {
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         lt_seed(mut coord, "Demo")?
         let rev0 = coord.inventory_revision
         let settings_before = coord.settings_json.clone()
@@ -136,6 +138,7 @@ test "F04 post-rename durability failure reports indeterminate commit without mu
     defer fs_layer.release()
     provide { std.sys.MemFs, FailFs(fs_layer) } {
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         lt_seed(mut coord, "Demo")?
         let rev0 = coord.inventory_revision
         let settings_before = coord.settings_json.clone()
@@ -172,6 +175,7 @@ test "F04 dirty settings tick retries with backoff, logs stable codes, and bound
     defer fs_layer.release()
     provide { std.sys.MemFs, FailFs(fs_layer), std.sys.Stdio.Capture } {
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         coord.settings_dir = "/settings"
         coord.settings_json = "{\"demo\":{\"x\":1}}"
         coord.settings_dirty = true
@@ -224,6 +228,7 @@ test "F04 dirty settings tick retry persists durable state after transient failu
     defer fs_layer.release()
     provide { std.sys.MemFs, FailFs(fs_layer), std.sys.Stdio.Capture } {
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         coord.settings_dir = "/settings"
         coord.settings_json = "{\"demo\":{\"x\":1}}"
         coord.settings_dirty = true
@@ -264,6 +269,7 @@ priv fn settings_fake_failure(mut res_sink: std.sync.Sink<SettingsWriteResult>, 
 test "R1-01 async settings writer retries a new mutation after retry exhaustion" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         coord.settings_dir = "/settings"
         coord.settings_json = "{\"demo\":{\"x\":1}}"
         coord.settings_dirty = true
@@ -339,6 +345,7 @@ test "R1-01 async settings writer retries a new mutation after retry exhaustion"
 test "R1-01 shutdown attempts a final flush even after retry abandonment" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         coord.settings_dir = "/settings"
         coord.settings_json = "{\"demo\":{\"x\":1}}"
         coord.settings_dirty = true
@@ -411,6 +418,7 @@ test "R1-04 loader/set_setting defers ACK until durable writer success" {
         std.sys.Stdio.Capture,
     } {
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         coord.settings_dir = "/settings"
         coord.settings_json = "{}"
         let scope = replay.SyncScope.Session("r1-04-success")
@@ -491,6 +499,7 @@ test "R1-04 loader/set_setting returns an error ACK after retry exhaustion" {
         std.sys.Stdio.Capture,
     } {
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         coord.settings_dir = "/settings"
         coord.settings_json = "{}"
         let scope = replay.SyncScope.Session("r1-04-failure")
@@ -560,6 +569,7 @@ test "R1-02 newer mutation stays dirty and defers its own ACK across a stale asy
         std.sys.Stdio.Capture,
     } {
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         coord.settings_dir = "/settings"
         coord.settings_json = "{}"
         let scope = replay.SyncScope.Session("r1-02-ordering")

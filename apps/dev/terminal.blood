@@ -94,7 +94,7 @@ pub fn compute_term_style(
 }
 
 /// Probes stdout TTY state, width and environment to build the active `TermStyle`.
-pub fn detect_term_style(flag: ColorFlag) -> TermStyle needs { std.sys.Env, std.sys.Stdio, std.sys.Tty } {
+pub fn detect_term_style(flag: ColorFlag) -> TermStyle needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } {
     let is_tty: bool = std.sys.Stdio.is_tty(1i32)
     let no_color: bool = match std.sys.Env.var("NO_COLOR") {
         .Some(v) => v.len > 0u64,
@@ -124,12 +124,16 @@ pub fn detect_term_style(flag: ColorFlag) -> TermStyle needs { std.sys.Env, std.
             .None => {}
         }
         if cols == 0u64 {
-            let fd: std.os.Fd = std.os.from_raw(1i32)
-            let size: Option<std.sys.Winsize> = (try std.sys.Tty.winsize(fd)).ok()
-            let _ = std.os.into_raw(move fd)
-            match size {
-                .Some(ws) => if ws.cols > 0u16 { cols = ws.cols.to_u64() },
-                .None => {}
+            match (try std.sys.Fs.open("/dev/stdout", .Read)) {
+                .Ok(fd) => {
+                    let size: Option<std.sys.Winsize> = (try std.sys.Tty.winsize(fd)).ok()
+                    std.sys.Fs.close_quiet(move fd)
+                    match size {
+                        .Some(ws) => if ws.cols > 0u16 { cols = ws.cols.to_u64() },
+                        .None => {}
+                    }
+                },
+                .Err(_) => {}
             }
         }
         if cols == 0u64 {

@@ -425,6 +425,7 @@ test "daemon HTTP routes, auth token, readiness and plugin asset with real loopb
             let workers = Vec.new_linear<PluginWorker>()
             defer stop_all_workers(move workers)
             let coord = CallCoordinator.new()
+            defer { provide { std.sys.Net.Live } { coord.release() } }
             let .Some(server) = move open_test_server(queue) else {
                 assert false
                 return
@@ -571,6 +572,7 @@ test "daemon WS auth, handshake, utilities/ping, health, plugins and ci-echo wor
             workers.push_linear(move w)
             defer stop_all_workers(move workers)
             let coord = CallCoordinator.new()
+            defer { provide { std.sys.Net.Live } { coord.release() } }
             let .Some(server) = move open_test_server(queue) else {
                 assert false
                 return
@@ -708,6 +710,7 @@ test "scenario ID 41 with real clients: drop after admission, FULL_SYNC reattach
             // Single execution permit: the mutation is admitted while call 1 owns the permit,
             // so it stays InFlight with has_permit=false when the connection drops.
             let coord = CallCoordinator.with_limits(256u64, 300_000_000_000u64, 1u64, 16u64, 1u64)
+            defer { provide { std.sys.Net.Live } { coord.release() } }
             let .Some(server) = move open_test_server(queue) else {
                 assert false
                 return
@@ -853,8 +856,7 @@ test "daemon shuts down on SIGTERM within 12 seconds and stops its Python worker
         // path), records CLOCK_MONOTONIC, and sends SIGTERM only once the daemon has installed
         // its signal watcher and listener. No fixed startup sleep or early-signal race.
         let (ready_tx, ready_rx) = std.sys.Unix.pair()?
-        let ready_tx_raw = std.os.into_raw(move ready_tx)
-        let ready_rx_raw = std.os.into_raw(move ready_rx)
+        let ready_rx_raw = ready_rx.borrow().raw_fd()
         // `spawn.c` moves inherited descriptors 0..2 to fd 3 before execve.
         let pass_ready_rx = if ready_rx_raw <= 2i32 { 3i32 } else { ready_rx_raw }
         let req = processes.SpawnRequest.new("/usr/bin/python3")
@@ -864,15 +866,23 @@ test "daemon shuts down on SIGTERM within 12 seconds and stops its Python worker
         req.arg("${pass_ready_rx}")
         req.env("PATH", "/usr/bin:/bin")
         req.inherit_fd(ready_rx_raw)
-        let child = req.spawn()?
-        std.sys.Net.close_quiet(std.os.from_raw(ready_rx_raw))
-        std.sys.Net.close_quiet(std.os.from_raw(child.out_fd))
-        std.sys.Net.close_quiet(std.os.from_raw(child.err_fd))
+        let spawned = match (try { req.spawn()? }) {
+            .Ok(sp) => sp,
+            .Err(err) => {
+                std.sys.Net.close_quiet(move ready_tx)
+                std.sys.Net.close_quiet(move ready_rx)
+                fail err
+            },
+        }
+        let (child_pid, child_out, child_err) = spawned.into_parts()
+        std.sys.Net.close_quiet(move ready_rx)
+        std.sys.Net.close_quiet(move child_out)
+        std.sys.Net.close_quiet(move child_err)
 
-        let exit_code = run_daemon_with_ready(cfg, ready_tx_raw)
+        let exit_code = run_daemon_with_ready(cfg, .Some(move ready_tx))
         let after_ns = std.sys.Clock.now()
         let wait_sig = if exit_code == 0i32 { 0i32 } else { 15i32 }
-        let _ = processes.wait_kill(child.pid, wait_sig)?
+        let _ = processes.wait_kill(child_pid, wait_sig)?
         assert exit_code == 0i32
 
         let sig_text = std.sys.Fs.read_text(sig_path)?
@@ -913,7 +923,7 @@ test "busy port fails before plugin discovery spawns workers" {
         let cfg = integration_config(root.clone())
         cfg.port = port
         let start = std.sys.Clock.now()
-        let exit_code = run_daemon_with_ready(cfg, -1i32)
+        let exit_code = run_daemon_with_ready(cfg, .None)
         let elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000u64
         std.sys.Net.close_quiet(move listener)
         assert exit_code == 1i32
@@ -1040,6 +1050,7 @@ test "daemon HTTP loopback surface serves static, plugin scopes, legacy methods 
             let workers = Vec.new_linear<PluginWorker>()
             defer stop_all_workers(move workers)
             let coord = CallCoordinator.new()
+            defer { provide { std.sys.Net.Live } { coord.release() } }
             let .Some(server) = move open_test_server(queue) else {
                 assert false
                 return
@@ -1348,6 +1359,7 @@ test "gateway /fetch with empty fetch_resolver_entries uses injected SystemResol
                             .Some(server) => {
                                 let workers = Vec.new_linear<PluginWorker>()
                                 let coord = CallCoordinator.new()
+                                defer { provide { std.sys.Net.Live } { coord.release() } }
                                 let port = server.port()
 
                                 let ok_resp = http_once_test(
@@ -1482,6 +1494,7 @@ test "HTTP GET /plugins/<n>/dist/passwd returns 403/404 when dist symlinks to /e
             let workers = Vec.new_linear<PluginWorker>()
             defer stop_all_workers(move workers)
             let coord = CallCoordinator.new()
+            defer { provide { std.sys.Net.Live } { coord.release() } }
             let .Some(server) = move open_test_server(queue) else {
                 assert false
                 return

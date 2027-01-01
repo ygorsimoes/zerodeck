@@ -60,8 +60,13 @@ priv extern service SpawnSys {
         inherit_fd: i32,
         drop_privs: i32,
         daemon_pid: i64,
+        out_read_fd: i32,
+        out_write_fd: i32,
+        err_read_fd: i32,
+        err_write_fd: i32,
         mut result: SpawnResult,
     ) -> i32 = "zc_spawn";
+    fn close_fd(fd: i32) -> i32 = "close";
     fn wait_kill(pid: i32, sig: i32, mut status_out: i32) -> i32 = "zc_wait_kill";
     fn wait_kill_timeout(pid: i32, sig: i32, timeout_ms: u64, mut status_out: i32) -> i32 = "zc_wait_kill_timeout";
     fn wait_try(pid: i32, mut status_out: i32) -> i32 = "zc_wait_try";
@@ -188,19 +193,37 @@ pub fn SpawnRequest.drop_privs(mut req: SpawnRequest, uid: u32, gid: u32, groups
     }
 }
 
-/// A running child: its pid plus the parent-owned stdout and stderr pipe descriptors. The caller
-/// owns `out_fd` and `err_fd` and must close them.
-@derive(std.Eq, std.Show, Copy)
-pub struct Spawned {
+/// A running child: its pid plus the parent-owned stdout and stderr descriptor handles. The
+/// caller owns `out_fd` and `err_fd` and must close or consume them.
+pub linear struct Spawned {
     pub pid: i32,
-    pub out_fd: i32,
-    pub err_fd: i32,
+    pub out_fd: std.os.Fd,
+    pub err_fd: std.os.Fd,
+}
+
+/// Destructures a `Spawned` handle into its pid and owned capture descriptors.
+pub fn Spawned.into_parts(move s: Spawned) -> (i32, std.os.Fd, std.os.Fd) {
+    let Spawned { pid, out_fd, err_fd } = move s
+    (pid, out_fd, err_fd)
+}
+
+/// Consumes a descriptor handle after the C shim already closed or transferred it.
+priv fn discard_fd(move fd: std.os.Fd) {
+    let _ = std.os.into_raw(move fd)
+}
+
+/// Closes a descriptor handle created inside this package.
+priv fn close_fd(move fd: std.os.Fd) needs { SpawnSys } {
+    let raw = std.os.into_raw(move fd)
+    if raw >= 0i32 {
+        let _ = SpawnSys.close_fd(raw)
+    }
 }
 
 /// Spawns the request. Fails with the child's pre-exec errno (for example `NotFound` for a
 /// missing executable or `Other { code: 3 }` for a failed parent check); a failed child is reaped
 /// before this returns, so no zombie is left behind.
-pub fn SpawnRequest.spawn(req: SpawnRequest) -> Spawned needs { SpawnSys } fails { std.sys.IoError } {
+pub fn SpawnRequest.spawn(req: SpawnRequest) -> Spawned needs { SpawnSys, std.sys.Unix } fails { std.sys.IoError } {
     if !(std.os.target() is .Linux) { fail std.sys.io_of(std.os.ENOSYS, req.path) }
     if req.path.len == 0u64 || has_nul(req.path) { fail invalid(req.path) }
     if has_nul(req.cwd) { fail invalid(req.cwd) }
@@ -230,6 +253,25 @@ pub fn SpawnRequest.spawn(req: SpawnRequest) -> Spawned needs { SpawnSys } fails
     }
     let gslice: [u32] = req.groups.view_of();
 
+    let out_pair = match (try { std.sys.Unix.pair()? }) {
+        .Ok(p) => p,
+        .Err(err) => fail err,
+    }
+    let (out_read, out_write) = move out_pair
+    let err_pair = match (try { std.sys.Unix.pair()? }) {
+        .Ok(p) => p,
+        .Err(err) => {
+            close_fd(move out_read)
+            close_fd(move out_write)
+            fail err
+        },
+    }
+    let (err_read, err_write) = move err_pair
+    let out_read_raw: i32 = out_read.borrow().raw_fd()
+    let out_write_raw: i32 = out_write.borrow().raw_fd()
+    let err_read_raw: i32 = err_read.borrow().raw_fd()
+    let err_write_raw: i32 = err_write.borrow().raw_fd()
+
     let result: SpawnResult = SpawnResult { pid: -1i64, out_fd: -1i32, err_fd: -1i32, status: 0i32 };
     let rc: i32 = SpawnSys.spawn(
         path_b.view_of(),
@@ -244,15 +286,23 @@ pub fn SpawnRequest.spawn(req: SpawnRequest) -> Spawned needs { SpawnSys } fails
         req.inherit_fd,
         if req.drop_privs { 1i32 } else { 0i32 },
         req.daemon_pid,
+        out_read_raw,
+        out_write_raw,
+        err_read_raw,
+        err_write_raw,
         mut result,
     );
-    if result.status != 0i32 {
-        fail std.sys.io_of(result.status, req.path)
+    if result.status != 0i32 || rc != 0i32 || result.pid <= 0i64 {
+        discard_fd(move out_read)
+        discard_fd(move out_write)
+        discard_fd(move err_read)
+        discard_fd(move err_write)
+        let code: i32 = if result.status != 0i32 { result.status } else { std.os.EIO }
+        fail std.sys.io_of(code, req.path)
     }
-    if rc != 0i32 || result.pid <= 0i64 {
-        fail std.sys.io_of(std.os.EIO, req.path)
-    }
-    Spawned { pid: result.pid.to_i32(), out_fd: result.out_fd, err_fd: result.err_fd }
+    discard_fd(move out_write)
+    discard_fd(move err_write)
+    Spawned { pid: result.pid.to_i32(), out_fd: move out_read, err_fd: move err_read }
 }
 
 /// Signals `pid` with `sig` when `sig > 0` (0 only waits), then reaps it. Returns the decoded exit

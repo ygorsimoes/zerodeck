@@ -167,6 +167,7 @@ test "F12 hung worker becomes degraded after threshold while healthy worker keep
         workers.push_linear(move healthy_worker)
 
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         let scope = replay.SyncScope.Session("wd-f12")
         let t0: u64 = 1_000_000_000_000u64
         let hung_ids = Vec.new<str>()
@@ -309,6 +310,7 @@ test "R1-03 worker io pollers are closed on stop without fd growth" {
     } {
         let before = wd_fd_count()?
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         let i: u64 = 0u64
         while i < 12u64 {
             let (worker, peer) = wd_spawn_fake("Poller-${i}".clone())?

@@ -237,6 +237,7 @@ test "W3-2.4 reconciliation restarts worker when catalog revision changes in sam
         let new_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
         let coord = vl_coord_for(cfg.clone())
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         coord.python_host_ready = true
         replace_plugin_entry(mut coord, DiscoveredPlugin {
             name: "ValidationRevision",
@@ -269,7 +270,7 @@ test "W3-2.4 reconciliation restarts worker when catalog revision changes in sam
         reconcile_plugin_workers(mut coord, mut workers, cfg.clone())
 
         if workers.len_linear() != 1u64 {
-            let reason = plugin_failure_reason(coord.clone(), "ValidationRevision") ?? "<none>"
+            let reason = plugin_failure_reason(coord, "ValidationRevision") ?? "<none>"
             std.test.fail_msg("reconciled revision update left ${workers.len_linear()} workers (failure=${reason}); expected one new worker")
             return
         }
@@ -294,6 +295,7 @@ test "W3-2.5 failed upgrade backend startup rolls back to previous plugin tree" 
         let cfg = vl_config(root.clone())
         vl_prepare_dirs(root.clone())?
         let coord = vl_coord_for(cfg.clone())
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         coord.filepicker_roots.push(root.clone())
 
         let v1_zip = "${root}/v1.zip"
@@ -351,7 +353,7 @@ test "W3-2.5 failed upgrade backend startup rolls back to previous plugin tree" 
             .Err(_) => {}
         }
 
-        let installed_version = match find_known_plugin(coord.clone(), "ValidationInstall") {
+        let installed_version = match find_known_plugin(coord, "ValidationInstall") {
             .Some(p) => match p.version {
                 .Some(v) => v,
                 .None => "",
@@ -384,6 +386,7 @@ test "W3-2.6 in-flight plugin call times out and releases pending execution reso
         let t0: u64 = 1_000_000_000_000u64
         let deadline_ns: u64 = 60_000_000_000u64
         let coord = CallCoordinator.with_limits(256u64, 300_000_000_000u64, 1u64, 16u64, 1u64)
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         let scope = replay.SyncScope.Session("val-w3-26")
         let plugin_dir = "/var/tmp/val-w3-26-plugin"
 
@@ -490,6 +493,7 @@ test "W3-2.9 dead worker triggers automatic reconciliation without catalog mutat
         cfg.python_bin = "/bin/false"
         vl_prepare_dirs(root.clone())?
         let coord = vl_coord_for(cfg.clone())
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         coord.python_host_ready = true
         coord.plugin_mutation_dirty = false
         coord.plugins.push(DiscoveredPlugin {
@@ -521,7 +525,7 @@ test "W3-2.9 dead worker triggers automatic reconciliation without catalog mutat
 
         reconcile_plugin_workers(mut coord, mut workers, cfg.clone())
 
-        if coord.plugin_generation == 0u64 && plugin_failure_reason(coord.clone(), "RecoveryPlug") is .None {
+        if coord.plugin_generation == 0u64 && plugin_failure_reason(coord, "RecoveryPlug") is .None {
             std.test.fail_msg("reconciliation returned early for a dead worker with no catalog mutation: generation=0 failure=<none> workers=${workers.len_linear()}")
             return
         }
@@ -542,6 +546,7 @@ test "W3-2.9 repeated worker crashes trip backoff or crash-loop circuit breaker"
         cfg.python_bin = "/bin/false"
         vl_prepare_dirs(root.clone())?
         let coord = vl_coord_for(cfg.clone())
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         coord.python_host_ready = true
         coord.plugins.push(DiscoveredPlugin {
             name: "CrashLoopPlug",

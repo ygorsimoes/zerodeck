@@ -1,6 +1,6 @@
 # Architecture overview
 
-ZeroDeck is a clean-room, MIT-licensed plugin loader for Steam Deck built as one Blood `0.0.28`
+ZeroDeck is a clean-room, MIT-licensed plugin loader for Steam Deck built as one Blood `0.0.29`
 workspace with 45 members: nine apps, 34 packages, `tools/dto_gen` and the non-shipped `bench`
 package.
 Pure domain packages make decisions (`caps: []`) and adapters composed in `main` perform I/O. The

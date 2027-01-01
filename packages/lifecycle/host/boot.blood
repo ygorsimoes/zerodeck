@@ -14,14 +14,14 @@ priv const BOOT_ID_PATH: str = "/proc/sys/kernel/random/boot_id"
 
 /// Parsed boot recovery marker.
 @derive(Eq)
-priv struct BootMarker {
+pub struct BootMarker {
     pub schema: u32,
     pub boot_id: str,
 }
 
 /// Typed refusal reasons returned when `exec-current` cannot safely start.
 @derive(Eq)
-priv enum BootRefusalReason {
+pub enum BootRefusalReason {
     BootIdUnavailable,
     MarkerMissing,
     MarkerMalformed,

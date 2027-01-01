@@ -177,6 +177,7 @@ test "W3-2.7: admin_apply_json blocks calling thread with Clock.sleep(20ms) x 50
         v_write_text("${state_dir}/admin-plan.json", plan_json)?
 
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         coord.update_root = root.clone()
         coord.controller_path = fake_ctl
         coord.systemctl_path = fake_sc
@@ -184,7 +185,7 @@ test "W3-2.7: admin_apply_json blocks calling thread with Clock.sleep(20ms) x 50
         coord.admin_authorization = "cli-only"
 
         let start = std.sys.Clock.now()
-        let res = admin_apply_json(coord, plan_id.clone())
+        let res = admin_apply_json(mut coord, plan_id.clone())
         let elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000u64
         std.sys.Stdio.eprintln("W3-2.7 admin_apply_json: elapsed_ms=${elapsed_ms} is_err=${res is .Err(_)}")
         assert res is .Err(_)
@@ -225,8 +226,7 @@ test "W3-3.x: daemon SIGTERM drops detached WS call still pending in coord.pendi
         let result_path = "${root}/result.txt"
 
         let (ready_tx, ready_rx) = std.sys.Unix.pair()?
-        let ready_tx_raw = std.os.into_raw(move ready_tx)
-        let ready_rx_raw = std.os.into_raw(move ready_rx)
+        let ready_rx_raw = ready_rx.borrow().raw_fd()
         let pass_ready_rx = if ready_rx_raw <= 2i32 { 3i32 } else { ready_rx_raw }
 
         let py_script = "import base64, hashlib, json, os, signal, socket, struct, sys, time\nport = int(sys.argv[1])\nready_fd = int(sys.argv[2])\nmarker = sys.argv[3]\nresult_path = sys.argv[4]\nppid = os.getppid()\ndef write_res(ok, detail):\n    with open(result_path, 'w') as f:\n        f.write(('OK ' if ok else 'FAIL ') + detail)\ndata = os.read(ready_fd, 16)\nif not data.startswith(b'READY'):\n    write_res(False, 'bad_ready'); os.kill(ppid, signal.SIGTERM); sys.exit(1)\ns = socket.create_connection(('127.0.0.1', port), timeout=5)\ns.sendall(f'GET /auth/token HTTP/1.1\\r\\nHost: 127.0.0.1:{port}\\r\\nConnection: close\\r\\n\\r\\n'.encode())\ntok_resp = b''\nwhile True:\n    c = s.recv(4096)\n    if not c: break\n    tok_resp += c\ns.close()\ntok = tok_resp.split(b'\\r\\n\\r\\n', 1)[1].decode().strip()\nws = socket.create_connection(('127.0.0.1', port), timeout=5)\nws.settimeout(3.0)\nkey = base64.b64encode(b'0123456789abcdef').decode()\nws.sendall(f'GET /ws?auth={tok} HTTP/1.1\\r\\nHost: 127.0.0.1:{port}\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Version: 13\\r\\nSec-WebSocket-Key: {key}\\r\\n\\r\\n'.encode())\nbuf = b''\nwhile b'\\r\\n\\r\\n' not in buf:\n    c = ws.recv(4096)\n    if not c: break\n    buf += c\nif b'101 ' not in buf:\n    write_res(False, 'no_101'); os.kill(ppid, signal.SIGTERM); sys.exit(1)\nleft = buf.split(b'\\r\\n\\r\\n', 1)[1]\ndef send_text(obj):\n    payload = json.dumps(obj).encode()\n    mask = b'\\x11\\x22\\x33\\x44'\n    hdr = bytearray([0x81])\n    n = len(payload)\n    if n < 126:\n        hdr.append(0x80 | n)\n    else:\n        hdr.append(0x80 | 126)\n        hdr.extend(struct.pack('!H', n))\n    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))\n    ws.sendall(bytes(hdr) + mask + masked)\nsend_text({'type': 0, 'id': 1, 'route': 'loader/call_plugin_method', 'args': ['slow-echo', 'slow', marker]})\ndeadline = time.monotonic() + 5.0\nwhile not os.path.exists(marker) and time.monotonic() < deadline:\n    time.sleep(0.01)\nif not os.path.exists(marker):\n    write_res(False, 'marker_missing'); os.kill(ppid, signal.SIGTERM); sys.exit(1)\nt_sig = time.monotonic_ns()\nos.kill(ppid, signal.SIGTERM)\n# Wait for reply frame (0x81) before EOF\nws_buf = left\ngot = False\ndetail = 'eof_before_reply'\ntry:\n    while time.monotonic() < t_sig/1e9 + 3.0:\n        if len(ws_buf) >= 2:\n            op = ws_buf[0] & 0x0f\n            ln = ws_buf[1] & 0x7f\n            off = 2\n            if ln == 126:\n                if len(ws_buf) < 4: pass\n                else:\n                    ln = struct.unpack('!H', ws_buf[2:4])[0]; off = 4\n            if ln < 126 or (off == 4 and len(ws_buf) >= 4):\n                if len(ws_buf) >= off + ln:\n                    frame = ws_buf[off:off+ln]\n                    ws_buf = ws_buf[off+ln:]\n                    if op == 1 and b'late-ok' in frame:\n                        got = True\n                        detail = f'reply_after_ms={(time.monotonic_ns()-t_sig)//1000000}'\n                        break\n                    elif op == 8:\n                        detail = f'close_frame_after_ms={(time.monotonic_ns()-t_sig)//1000000}'\n                        break\n                    continue\n        c = ws.recv(4096)\n        if not c:\n            detail = f'eof_after_ms={(time.monotonic_ns()-t_sig)//1000000}'\n            break\n        ws_buf += c\nexcept Exception as e:\n    detail = f'err_{type(e).__name__}:{e}'\nwrite_res(got, detail)\nws.close()\n"
@@ -239,14 +239,22 @@ test "W3-3.x: daemon SIGTERM drops detached WS call still pending in coord.pendi
         req.arg(result_path.clone())
         req.env("PATH", "/usr/bin:/bin")
         req.inherit_fd(ready_rx_raw)
-        let child = req.spawn()?
-        std.sys.Net.close_quiet(std.os.from_raw(ready_rx_raw))
-        std.sys.Net.close_quiet(std.os.from_raw(child.out_fd))
-        std.sys.Net.close_quiet(std.os.from_raw(child.err_fd))
+        let spawned = match (try { req.spawn()? }) {
+            .Ok(sp) => sp,
+            .Err(err) => {
+                std.sys.Net.close_quiet(move ready_tx)
+                std.sys.Net.close_quiet(move ready_rx)
+                fail err
+            },
+        }
+        let (child_pid, child_out, child_err) = spawned.into_parts()
+        std.sys.Net.close_quiet(move ready_rx)
+        std.sys.Net.close_quiet(move child_out)
+        std.sys.Net.close_quiet(move child_err)
 
-        let exit_code = run_daemon_with_ready(cfg, ready_tx_raw)
+        let exit_code = run_daemon_with_ready(cfg, .Some(move ready_tx))
         let wait_sig = if exit_code == 0i32 { 0i32 } else { 15i32 }
-        let _ = processes.wait_kill(child.pid, wait_sig)?
+        let _ = processes.wait_kill(child_pid, wait_sig)?
         let outcome = std.sys.Fs.read_text(result_path)?
         std.sys.Stdio.eprintln("W3-3.x pending WS shutdown: exit_code=${exit_code} outcome=${outcome}")
         assert outcome.starts_with("OK ")
@@ -267,8 +275,7 @@ test "W3-3.x: stop_all_workers stops stubborn workers sequentially (N * 2000ms)"
                     fail err
                 }
             }
-            let out_fd = std.os.from_raw(spawned.out_fd)
-            let err_fd = std.os.from_raw(spawned.err_fd)
+            let (spawned_pid, out_fd, err_fd) = spawned.into_parts()
             let ready = std.bytes.Bytes.with_capacity(16u64)
             let _ = try std.sys.Fs.read_some_max(out_fd, mut ready, 16u64)
             let pair = match (try std.sys.Unix.pair_nonblocking()) {
@@ -276,7 +283,7 @@ test "W3-3.x: stop_all_workers stops stubborn workers sequentially (N * 2000ms)"
                 .Err(err) => {
                     std.sys.Net.close_quiet(move out_fd)
                     std.sys.Net.close_quiet(move err_fd)
-                    let _ = try processes.wait_kill_timeout(spawned.pid, 9i32, 1000u64)
+                    let _ = try processes.wait_kill_timeout(spawned_pid, 9i32, 1000u64)
                     stop_all_workers(move workers)
                     fail err
                 }
@@ -293,7 +300,7 @@ test "W3-3.x: stop_all_workers stops stubborn workers sequentially (N * 2000ms)"
                     passive: false,
                     root_flag: false,
                 },
-                pid: spawned.pid,
+                pid: spawned_pid,
                 generation: "gen-stubborn-${i}",
                 state: plugins.PluginState.Running,
                 sock: sock_a,

@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="101" height="18" viewBox="0 0 101 18" role="img" aria-label="blood 0.0.29">
-  <title>blood 0.0.29</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="101" height="18" viewBox="0 0 101 18" role="img" aria-label="blood 0.0.30">
+  <title>blood 0.0.30</title>
   <rect width="45" height="18" rx="0" fill="#0a0a0a"/>
   <rect x="45" width="56" height="18" rx="0" fill="#dc1f3a"/>
   <g text-anchor="middle" font-family="IBM Plex Mono,ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,Liberation Mono,monospace" text-rendering="geometricPrecision" font-size="110">
@@ -7,7 +7,7 @@
       <text x="225" y="130" fill="#f2f2f2" textLength="350">blood</text>
     </g>
     <g transform="scale(.1)">
-      <text x="730" y="130" fill="#ffffff" textLength="460">0.0.29</text>
+      <text x="730" y="130" fill="#ffffff" textLength="460">0.0.30</text>
     </g>
   </g>
 </svg>

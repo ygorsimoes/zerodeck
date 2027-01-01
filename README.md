@@ -34,11 +34,11 @@
 
 ## ✨ Why ZeroDeck
 
-ZeroDeck is a clean-room plugin loader built as one native Blood `0.0.29` daemon. It serves
+ZeroDeck is a clean-room plugin loader built as one native Blood `0.0.30` daemon. It serves
 the authenticated gateway on `127.0.0.1:1337`, renders a React panel in Steam CEF and supervises
 plugin workers without embedding an interpreter in the core.
 
-- 🩸 **One native daemon.** One Blood `0.0.29` binary on `std` and `pkg/http`; no interpreter embedded in the core.
+- 🩸 **One native daemon.** One Blood `0.0.30` binary on `std` and `pkg/http`; no interpreter embedded in the core.
 - 🧱 **Explicit capabilities.** Pure domain packages declare `caps: []`; file, clock and network access live in adapters at the edge.
 - 🛡️ **Least privilege by default.** `SafePath` jails around plugin static, asset and data routes; workers drop root when the plugin does not need it.
 - 🔐 **Verified or refused.** Archives must match SHA-256 (unless developer opt-in); updates are signed and monotonic; rollback works offline.
@@ -63,7 +63,7 @@ state in gitignored `./.dev-home`, and stops cleanly with `Ctrl-C`. Common comma
 
 **Local dev on Steam Deck:** run as your normal desktop user in Konsole and stop Decky Loader first
 (or pass `--port 1338`). Do **not** disable `steamos-readonly` or install packages with
-`pacman -S`: stock SteamOS has neither Docker nor Blood `0.0.29` nor a C/crypto compiler toolchain,
+`pacman -S`: stock SteamOS has neither Docker nor Blood `0.0.30` nor a C/crypto compiler toolchain,
 so building from source needs a compiler or Docker (otherwise use the prebuilt bundle path). HTTP/WS
 endpoints work without Steam; the in-Steam QAM tab requires Steam CEF debugging. Back up
 `~/homebrew` before changing an existing setup (see the
@@ -79,7 +79,7 @@ More: [Quickstart](docs/guides/quickstart.md) · [Development](docs/guides/devel
 - Jails every plugin static, asset and data route through `SafePath` and `SafePathSet`.
 - Persists settings and state with durable temp file, `fsync` and rename; remote archives fail closed on SHA-256.
 - Drops workers without the `root` flag to the host user over inherited `socketpair()` file descriptors.
-- Current release binary (Blood `0.0.29`, Linux x86_64, `--release --opt z`, unstripped): **1.89 MiB** `zerodeckd` (`1,978,328` bytes); smoke benchmark and full baseline methodology are documented in [performance budgets](docs/architecture/performance-budget.md).
+- Current release binary (Blood `0.0.30`, Linux x86_64, `--release --opt z`, unstripped): **1.90 MiB** `zerodeckd` (`1,994,824` bytes); smoke benchmark and full baseline methodology are documented in [performance budgets](docs/architecture/performance-budget.md).
 
 ## 🎮 Commands
 

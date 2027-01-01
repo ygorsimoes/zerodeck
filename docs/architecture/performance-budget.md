@@ -18,15 +18,33 @@ never gate a merge or a channel.
 | Launch to first `/healthz` reply | **62 ms p95** | pre-Blood baseline, p95 over 20 runs, empty plugin directory |
 | Idle memory (RSS) | **9.4 MiB** | pre-Blood baseline, no plugin workers, CEF disabled for isolation |
 
-## Release binary sizes (Blood 0.0.29, Linux x86_64)
+## Release binary sizes (Blood 0.0.30, Linux x86_64)
 
-Current measurements. All seven release binaries built inside `zerodeck-blood-dev:0.0.29` with
+Current measurements. All seven release binaries built inside `zerodeck-blood-dev:0.0.30` with
 `blood build --release --opt z <entry> -o <out>` at commit
+`21c4051410d62b598047599dcf9b3b63c0bdc1d6` on 2027-01-01 (Linux x86_64, Ubuntu 26.04.1;
+unstripped, matching `Dockerfile`). These baseline sizes are committed in
+`bench/binary-size-budget.json` (`measured_with`, `binaries`, and `total`), which `just bench-gate`
+enforces in the required `blood` CI job with a `+5%` or `+64 KiB` limit (whichever is larger). The
+runtime baseline lives in `bench/baseline.json`.
+
+| Binary | Blood 0.0.30 `--opt z` | Baseline bytes | Gate limit bytes |
+|---|---:|---:|---:|
+| `zerodeckd` | **1.90 MiB** | `1,994,824` | `2,094,566` |
+| `zerodeckctl` | **1.79 MiB** | `1,876,480` | `1,970,304` |
+| `zerodeck-release` | **2.22 MiB** | `2,324,360` | `2,440,578` |
+| `zerodeck-install` | **1.24 MiB** | `1,298,136` | `1,363,672` |
+| `zerodeck` | **0.73 MiB** | `760,824` | `826,360` |
+| `zerodeck-recover` | **489 KiB** | `500,752` | `566,288` |
+| `zerodeck-signer` | **459 KiB** | `469,544` | `535,080` |
+| **Total** | **8.80 MiB** | **`9,224,920`** | **`9,686,166`** |
+
+## Historical release binary sizes (Blood 0.0.29, Linux x86_64)
+
+Historical record from the Blood 0.0.29 upgrade cycle. All seven release binaries built inside
+`zerodeck-blood-dev:0.0.29` with `blood build --release --opt z <entry> -o <out>` at commit
 `876c70d0afe209340242a78b3811d01926149c9f` on 2027-01-01 (Linux x86_64, Ubuntu 26.04.1;
-unstripped, matching `Dockerfile`) using `just bench-baseline`. These baseline sizes are committed
-in `bench/binary-size-budget.json` (`measured_with`, `binaries`, and `total`), which `just
-bench-gate` enforces in the required `blood` CI job with a `+5%` or `+64 KiB` limit (whichever is
-larger). The runtime baseline from the same toolchain lives in `bench/baseline.json`.
+unstripped, matching `Dockerfile`) using `just bench-baseline`.
 
 | Binary | Blood 0.0.29 `--opt z` | Baseline bytes | Gate limit bytes |
 |---|---:|---:|---:|

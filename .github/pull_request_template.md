@@ -39,7 +39,7 @@
 > [!TIP]
 > Run `just check` before pushing: it validates Blood, policy, Python, frontend, website, `docs-links` and release scripts inside the pinned Docker images. `just ci` adds the Python matrix, infra lint, runtime smoke and root-only tests (`docs-links` already runs inside both `just check` and `just ci`), but neither runs Docker `check-runtime`, lifecycle/recovery/qualification, clean-host or `bench-smoke`. `.github/workflows/ci.yml` is the authoritative job list; run the relevant recipes for your change.
 
-- [ ] 🩸 **Blood:** `blood check` and `blood test --engine native` pass (Blood `0.0.29`; `blood lint` is advisory only and not a merge gate)
+- [ ] 🩸 **Blood:** `blood check` and `blood test --engine native` pass (Blood `0.0.30`; `blood lint` is advisory only and not a merge gate)
 - [ ] 🐍 **Python:** `unittest`, `ruff check hosts/python`, and `pyright --project hosts/python` (strict) pass
 - [ ] 🎮 **Frontend:** `just check-frontend` passes (or `pnpm --dir frontend check`, `lint`, `format:check`, `typecheck`, `build`, `build:e2e` and `test` inside `just shell` or on a matching native Node/pnpm; native browser tests need `pnpm --dir frontend exec playwright install chromium`)
 - [ ] 🐳 **Docker / CI:** relevant local recipes pass (`just ci`, lifecycle/recovery/qualification, or `just check-runtime` as needed) when `Dockerfile`, `compose.yaml`, `justfile`, `.devcontainer/` or `.github/**` changed

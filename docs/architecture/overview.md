@@ -1,6 +1,6 @@
 # Architecture overview
 
-ZeroDeck is a clean-room, MIT-licensed plugin loader for Steam Deck built as one Blood `0.0.29`
+ZeroDeck is a clean-room, MIT-licensed plugin loader for Steam Deck built as one Blood `0.0.30`
 workspace whose membership is declared in [`workspace.blood`](../../workspace.blood). Pure domain
 packages make decisions (`caps: []`); I/O adapters carry per-package capability ceilings and are
 composed in `main`. The package graph, capability ceilings, FFI/crypto source rules and lock

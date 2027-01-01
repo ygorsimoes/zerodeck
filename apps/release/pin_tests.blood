@@ -139,9 +139,8 @@ priv fn pt_make_upgrade_fixture(root: str) -> str needs { std.sys.Fs, std.test.A
     pt_write(root.clone(), "docs/architecture/performance-budget.md", "Measured on Blood ${PT_OLD_VERSION} with digest ${PT_OLD_AMD64}.\n")
     pt_write(root.clone(), "tools/blood/README.md", "Pin ${PT_OLD_VERSION}.\nSHA-256: `${PT_OLD_AMD64}` and `${PT_OLD_ARM64}`.\n")
     pt_write(root.clone(), "frontend/src/protocol/README.md", "Host Blood ${PT_OLD_VERSION}.\n")
-    pt_write(root.clone(), "website/src/pages/index.astro", "const v = 'Blood ${PT_OLD_VERSION}';\n")
-    pt_write(root.clone(), "website/src/lib/note.ts", "// Blood ${PT_OLD_VERSION}\n")
-    pt_write(root.clone(), "website/src/lib/image.ts", "export const tag = 'zerodeck-blood-dev:${PT_OLD_VERSION}';\n")
+    // The Astro site (`website/src/**`) was retired with Blood Web; `apps/website` carries no
+    // Blood version literals, so the upgrade rewrite fixture no longer has a website source case.
     pt_write(root.clone(), ".github/actions/blood-image/action.yml", "# tag zerodeck-blood-dev:${PT_OLD_VERSION}\n")
     pt_write(root.clone(), ".github/workflows/ci.yml", "# Blood ${PT_OLD_VERSION}\n")
     pt_write(root.clone(), ".github/ISSUE_TEMPLATE/bug.yml", "description: Blood ${PT_OLD_VERSION}\n")
@@ -782,9 +781,6 @@ test "pin upgrade: rewrites pin workspace and allowlist only" {
             "docs/guides/dev.md",
             "tools/blood/README.md",
             "frontend/src/protocol/README.md",
-            "website/src/pages/index.astro",
-            "website/src/lib/note.ts",
-            "website/src/lib/image.ts",
             ".github/actions/blood-image/action.yml",
             ".github/workflows/ci.yml",
             ".github/ISSUE_TEMPLATE/bug.yml",

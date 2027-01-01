@@ -90,7 +90,7 @@ Usage:
   ./scripts/dev doctor [options]     show a grouped environment diagnostics report
   ./scripts/dev logs [-f]            show (or follow) the dev daemon log
   ./scripts/dev clean [--yes]        stop the dev daemon and remove the dev home
-  ./scripts/dev check                run blood check and available policy gates
+  ./scripts/dev check                fast Blood+policy subset; run `just check` for the full local gate
   ./scripts/dev --help               show this help
 
 Entry point:

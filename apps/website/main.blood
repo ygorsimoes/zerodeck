@@ -1,0 +1,48 @@
+/// `zerodeck-website` entry point: builds the static site into [OUT_DIR] (default `website/dist-blood`).
+namespace website
+
+/// Version line shared with `--version`.
+priv fn version_text() -> str {
+    "zerodeck-website ${contracts.version.DECLARED_VERSION}"
+}
+
+/// Builds the site into `out_dir` and writes the build report to stdout.
+priv fn run_build(out_dir: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let rep = build_site(out_dir)?
+    let text = rep.format_table()
+    let bytes = std.bytes.of_str(text)
+    std.sys.Stdio.write_out(bytes)?
+    true
+}
+
+/// Entry point for `zerodeck-website`: handles `--version`, parses the optional output directory
+/// argument, builds the static site, prints the build report, and exits 0 on success or 1 on an
+/// I/O failure.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        if args.len() > 0u64 && args[0] == "--version" {
+            let line = "${version_text()}\n"
+            let bytes = std.bytes.of_str(line)
+            let ok = try {
+                std.sys.Stdio.write_out(bytes)?
+                true
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("zerodeck-website: ${e}")
+                    false
+                }
+            }
+            if ok { 0u8 } else { 1u8 }
+        } else {
+            let out_dir: str = if args.len() > 0u64 { args[0].clone() } else { DEFAULT_OUT_DIR.clone() }
+            let ok = try { run_build(out_dir)? } catch {
+                e => {
+                    std.sys.Stdio.eprintln("zerodeck-website: ${e}")
+                    false
+                }
+            }
+            if ok { 0u8 } else { 1u8 }
+        }
+    }
+}

@@ -491,7 +491,7 @@ priv fn gp_parse_source(
                         mut errors,
                     )
                     for gf in git_fields.clone() {
-                        if gf.key != "url" && gf.key != "path" {
+                        if gf.key != "url" && gf.key != "path" && gf.key != "rev" {
                             errors.push("${git_ctx}: unexpected field '${gf.key}'")
                         }
                     }
@@ -503,6 +503,17 @@ priv fn gp_parse_source(
                     )
                     if gp_field_index(git_fields.view_of(), "url") is .Some(_) && url.len() == 0u64 {
                         errors.push("${git_ctx}: field 'url' must not be empty")
+                    }
+                    if gp_field_index(git_fields.view_of(), "rev") is .Some(_) {
+                        let rev: str = gp_as_string(
+                            git_fields.view_of(),
+                            "rev",
+                            git_ctx.clone(),
+                            mut errors,
+                        )
+                        if rev.len() == 0u64 {
+                            errors.push("${git_ctx}: field 'rev' must not be empty")
+                        }
                     }
                     if gp_field_index(git_fields.view_of(), "path") is .Some(_) {
                         let path: str = gp_as_string(

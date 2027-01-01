@@ -3,8 +3,8 @@
 /// Mirrors the fail-closed rules from `tools/check-license.sh`.
 namespace policy
 
-/// Human-readable rendering of the only accepted Blood package source.
-priv const ALLOWED_SOURCES_DISPLAY: str = "['https://github.com/anomalyco/blood.git']"
+/// Human-readable rendering of the accepted Blood package sources.
+priv const ALLOWED_SOURCES_DISPLAY: str = "['https://github.com/anomalyco/blood.git', 'https://github.com/anomalyco/blood-web.git']"
 /// Human-readable rendering of the SPDX licenses allowed for locked dependencies.
 priv const ALLOWED_LICENSES_DISPLAY: str = "['Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', 'CDLA-Permissive-2.0', 'ISC', 'MIT', 'Unicode-3.0', 'Zlib']"
 
@@ -50,9 +50,10 @@ priv fn is_allowed_license(lic: str) -> bool {
         || lic == "CDLA-Permissive-2.0"
 }
 
-/// True if `url` is the single pinned Blood package source repository.
+/// True if `url` is one of the pinned Blood package source repositories.
 priv fn is_allowed_source(url: str) -> bool {
     url == "https://github.com/anomalyco/blood.git"
+        || url == "https://github.com/anomalyco/blood-web.git"
 }
 
 /// True for ASCII whitespace bytes.

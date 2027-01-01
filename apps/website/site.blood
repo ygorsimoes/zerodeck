@@ -1,0 +1,40 @@
+/// `website` static-site builder: constructs the Blood Web `Site` for ZeroDeck.
+namespace website
+
+/// Origin and subpath GitHub Pages serves the site from.
+priv const SITE_ORIGIN: str = "https://ygorsimoes.github.io"
+priv const SITE_BASE_PATH: str = "/zerodeck"
+/// Default output directory relative to the repository root.
+pub const DEFAULT_OUT_DIR: str = "website/dist-blood"
+
+/// Draws the minimal ZeroDeck landing page body.
+priv fn draw_index(mut v: web.View<()>) {
+    v.main { v =>
+        v.h1 { v => v.text("ZeroDeck") }
+        v.p { v =>
+            v.link("https://github.com/ygorsimoes/zerodeck") { v =>
+                v.text("ZeroDeck on GitHub")
+            }
+        }
+    }
+}
+
+/// Builds the ZeroDeck static site into `out_dir` using the embedded `web.runtime` runtime.
+pub fn build_site(out_dir: str) -> web.build.Report needs { std.sys.Fs } fails { std.sys.IoError } {
+    let site = web.build.Site.new(out_dir.clone())
+    site.clean = true
+    site.origin = SITE_ORIGIN.clone()
+    site.base_path = SITE_BASE_PATH.clone()
+    site.emit_cf_headers = false
+
+    let canonical = site.canonical("/")
+    let head = web.Head {
+        title: "ZeroDeck",
+        description: "Clean-room Blood replacement for decky-loader on Steam Deck.",
+        canonical,
+        color_scheme: "dark light",
+        theme_color: "#0b0909",
+    }
+    site.add_page("/", head) { v => draw_index(mut v) }
+    site.build()?
+}

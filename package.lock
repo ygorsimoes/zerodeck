@@ -76,6 +76,15 @@ Lock {
       deps: ["ansi", "html"]
     }
     LockedDep {
+      name: "motion"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.29"
+      commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
+      hash: "blake3:e0fbc2433a88a72735f1f34e0edc7455e286ec71bb3fa415cb9e18f02223f40e"
+      path: "pkg/motion"
+    }
+    LockedDep {
       name: "schedule"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -151,6 +160,33 @@ Lock {
       deps: ["git.config"]
       caps: [.Env, .Fs]
       allow_ffi: true
+    }
+    LockedDep {
+      name: "web"
+      url: "https://github.com/anomalyco/blood-web.git"
+      version: "0.1.0"
+      commit: "6584f92cfdea503d8c436a8d6c6c21040738aab4"
+      hash: "blake3:e062f6e1dffabce12b27a1450286afe00e128e13a2762b3a1fb6b29f67453b87"
+      path: "pkg/web"
+      deps: ["motion"]
+    }
+    LockedDep {
+      name: "web.build"
+      url: "https://github.com/anomalyco/blood-web.git"
+      version: "0.1.0"
+      commit: "6584f92cfdea503d8c436a8d6c6c21040738aab4"
+      hash: "blake3:4e69075ff578a2523c367c28711940f226bb1962539fd126a47c60c0d99363cc"
+      path: "pkg/web/build"
+      deps: ["web", "web.runtime"]
+      caps: [.Fs, .Stdio]
+    }
+    LockedDep {
+      name: "web.runtime"
+      url: "https://github.com/anomalyco/blood-web.git"
+      version: "0.1.0"
+      commit: "6584f92cfdea503d8c436a8d6c6c21040738aab4"
+      hash: "blake3:d0b8d0bb0b48ba068c3709dbf53e646070f58ca2f9c7b3977137aeef76206e91"
+      path: "pkg/web/runtime"
     }
   ]
 }

@@ -1,0 +1,22 @@
+/// Tests for the `website` static-site skeleton builder.
+namespace website
+
+test "site build emits index.html with the ZeroDeck title" {
+    provide { std.sys.MemFs } {
+        let out_dir = "website-test-dist"
+        let rep = build_site(out_dir)?
+        assert rep.out_dir == out_dir
+        assert rep.pages.len() == 1u64
+        assert rep.pages[0u64].out_rel == "index.html"
+        assert !rep.runtime_emitted
+        assert !rep.tap_emitted
+
+        let html: str = std.sys.Fs.read_text("${out_dir}/index.html")?
+        assert std.text.contains(html, "<title>ZeroDeck</title>")
+        assert std.text.contains(html, "<h1>ZeroDeck</h1>")
+        assert std.text.contains(html, "https://github.com/ygorsimoes/zerodeck")
+        assert std.text.contains(html, "https://ygorsimoes.github.io/zerodeck/")
+        assert !std.text.contains(html, "<script")
+        assert !std.sys.Fs.exists("${out_dir}/_headers")?
+    }
+}

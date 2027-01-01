@@ -7,8 +7,9 @@ it is never copied into the runtime image or release archives.
 
 The v1 suite executes the `startup`, `idle` and `rpc` scenarios against the qualified ZeroDeck
 target, writes `environment.json`, `results.json` and `report.md` under a unique run directory,
-and keeps every unavailable metric explicit as `null`/`N/A` with a reason. There is no composite
-score, no performance verdict, no threshold gate and no FPS/energy inference.
+and keeps every unavailable metric explicit as `null`/`N/A` with a reason. Raw runs still contain no
+composite score and no FPS/energy inference; the additive `summarize` and `gate` subcommands derive a
+deterministic schema v2 summary and compare it against committed baselines and budgets.
 
 ## V1 scope
 
@@ -33,12 +34,15 @@ In scope for v1:
   tree; CPU via a validated dedicated cgroup v2 only, otherwise `N/A` with an explicit reason.
 - `just bench` / `just bench-smoke` recipes that build the release binaries and run them as a
   non-root container user, plus a `blood` CI smoke step with no thresholds.
+- Additive `summarize` (schema_version 2 `latest.json`) and `gate` (committed baseline + binary
+  size budget, hard deterministic gates, CV-guarded advisory timing) subcommands.
+- `--protocol v2` (1 discarded startup warmup + odd `N = 9` reps) and `--probe common`
+  (cross-target `/auth/token` -> WS -> ping -> `get_plugins` readiness contract).
 
-Explicitly deferred (not in v1): `scale`, `soak`, the `full` profile, third-party target
-qualification and adapters, remote downloads, Cloud/CEF/Game Mode, QAM, FPS/frame time/energy
-measurements, composite scores and performance gates for merge/release. The legacy
-`deploy/perf` shell/Python budget tooling has been retired; `just perf` and `just perf-workload`
-now forward to this suite. `--scenario scale`,
+Explicitly deferred: `scale`, `soak`, the `full` profile, third-party target qualification and
+adapters, remote downloads, Cloud/CEF/Game Mode, QAM, FPS/frame time/energy measurements, composite
+scores and hardware performance gates. The legacy `deploy/perf` shell/Python budget tooling has been
+retired; `just perf` and `just perf-workload` now forward to this suite. `--scenario scale`,
 `--scenario soak`, `--profile full`, and unknown targets/profiles/scenarios are usage errors
 (exit `2`).
 
@@ -46,7 +50,12 @@ now forward to this suite. `--scenario scale`,
 
 ```sh
 zerodeck-bench run [--profile <smoke|quick>] [--targets <list>] \
-    [--scenario <startup|idle|rpc|all>] [--output <dir>]
+    [--scenario <startup|idle|rpc|all>] [--output <dir>] \
+    [--protocol <v1|v2>] [--probe <full|common>]
+zerodeck-bench summarize --input <RAW> [--out <PATH>]
+zerodeck-bench gate [--input <PATH>] [--fresh] [--run-dir <DIR>] \
+    [--baseline <PATH>] [--budget <PATH>] [--bin-dir <DIR>] \
+    [--strict-timing] [--output <DIR>]
 zerodeck-bench runtime-smoke <base-url> <build-id> [ok|fail]
 zerodeck-bench browser-smoke <base-url> [chrome-path]
 zerodeck-bench fake-daemon [--mode <MODE>] [--host <HOST>] [--port <PORT>]
@@ -72,11 +81,26 @@ zerodeck-bench --list-targets
   Unqualified targets are refused during preflight with exit `2` before any directory is created.
 - `--scenario`: `startup`, `idle`, `rpc` or `all`; default `all` (`all` excludes deferred soak).
 - `--output`: non-empty output directory; default `bench/results` (empty/whitespace is exit `2`).
+- `--protocol`: `v1` (default; historical `smoke`/`quick` numbers unchanged) or `v2` (1 discarded
+  startup warmup execution + odd `N = 9` measured startup reps; idle/RPC numbers follow the profile).
+- `--probe`: `full` (default; ZeroDeck `/healthz` + `/auth/token` + `/readyz` + WS + ping +
+  `get_plugins` + echo) or `common` (`/auth/token` -> WS open -> `utilities/ping` ->
+  `loader/get_plugins` polling + echo; no `/healthz`/`/readyz`, so Decky Loader-style targets can
+  satisfy the same contract).
 - `--list-targets`: prints the static registry with display name, protocol family, qualification
   status and refusal reason.
-- Exit codes: `0` valid execution (including `N/A` metrics); `1` scenario or infrastructure
-  errors (partial results are still written when execution produced them); `2` CLI usage or
-  preflight refusal.
+- `summarize --input <RAW> [--out <PATH>]`: converts a raw run directory (or its `results.json`,
+  with sibling `environment.json`) into schema_version 2 JSON; default `--out` is
+  `bench/results/latest.json` (never committed).
+- `gate [--input <PATH>] [--fresh] [--run-dir <DIR>]`: compares a summary JSON (default
+  `bench/results/latest.json`) or a raw run directory against `bench/baseline.json` and
+  `bench/binary-size-budget.json`; `--fresh` first runs a fresh `quick`/`zerodeck`/`all`
+  `protocol v2` `common`-probe run. Prints the Markdown table plus a one-line verdict to stdout.
+  `--strict-timing` promotes `+15%` timing regressions to hard failures; without it they are
+  advisory warnings unless the retry-confirmed backstop is hit.
+- Exit codes: `0` valid execution (including `N/A` metrics) or gate pass/advisory; `1` scenario or
+  infrastructure errors (partial results are still written when execution produced them) or gate
+  hard failure; `2` CLI usage or preflight refusal.
 
 `bench/run.sh` is a thin bootstrap for local use: it resolves the repository root independently
 of the caller's working directory, locates the binary from `ZERODECK_BENCH_BIN` or
@@ -151,7 +175,9 @@ These values are compiled into `ProfileSpec` in `bench/types.blood`.
 
 | Parameter | `smoke` | `quick` |
 |---|---:|---:|
-| Startup repetitions per target/config | 2 | 5 |
+| Startup warmup executions (protocol v2 only) | 1 | 1 |
+| Startup repetitions per target/config (`v1` profiles) | 2 | 5 |
+| Startup measured repetitions (protocol v2) | 9 | 9 |
 | Idle stabilization | 1 s | 5 s |
 | Idle measurement duration | 3 s | 15 s |
 | Independent idle sessions | 1 | 1 |
@@ -165,6 +191,134 @@ These values are compiled into `ProfileSpec` in `bench/types.blood`.
 
 `smoke` and `quick` are not publication-grade populations. Quantiles use nearest-rank and report
 sample count `n` and errors; high quantiles at small `n` are shown honestly as such.
+
+### Measurement protocols (compat v1 and hardened v2)
+
+- **Protocol v1 (`--protocol v1`, default):** preserves the historical `smoke`/`quick` profile
+  numbers in the table above exactly (no startup warmup, `quick` 5 startup reps, `smoke` 2) and the
+  historical `full` readiness probe. Existing commands and artifacts keep their original meaning.
+- **Protocol v2 (`--protocol v2`):** discards one startup warmup execution (to populate the OS page
+  cache), then measures an odd `N = 9` startup repetitions; the reported startup median/p50 uses
+  nearest-rank quantiles and the summary also keeps `min`, `max`, `cv` and `n`. Idle and RPC
+  parameters remain those of the selected `smoke`/`quick` profile. Use `--probe common` to apply the
+  cross-target readiness contract. The schema v2 summary records `protocol_version: 2` and `probe`.
+- **Common readiness probe (`--probe common`):** `exec -> GET /auth/token (200) -> WebSocket open
+  with token -> utilities/ping ("pong") -> loader/get_plugins (poll until expected set present) ->
+  echo verification when fixtures are expected`. It never calls `/healthz` or `/readyz`; Decky
+  Loader has no such routes. The existing `full` probe keeps ZeroDeck's richer
+  `startup_phases` diagnostics (`/healthz`, `/readyz`, daemon phase breakdown).
+- **Statistics:** nearest-rank median/min/max, population standard deviation / mean as `cv`
+  (coefficient of variation), and `n`. Summaries mark any metric with `cv > 0.20` as
+  `"stability": "noisy"`; the gate skips comparing noisy metrics instead of falsely failing on
+  shared-runner variance.
+
+## Gate thresholds and rationale (R3 §3)
+
+`zerodeck-bench gate` enforces deterministic hard gates and CV-guarded timing gates. Constants live
+in `bench/bench_gate.blood`; the exact policy:
+
+| Metric class | Metric | Gate threshold | Absolute floor | Shared-runner behavior |
+|---|---|---:|---:|---|
+| Deterministic | Shipped binary sizes (`zerodeckd` + all 7 binaries + total) | +5% or +64 KiB headroom (whichever larger) in `bench/binary-size-budget.json` | 64 KiB | HARD GATE |
+| Deterministic | Error counts (`errors_total`, `pipeline_errors`) | `> 0` | 0 | HARD GATE |
+| Memory | Idle PSS (`pss_kib_p50`, `pss_kib_max`) | +15% | 1 MiB (1,024 KiB) | HARD GATE |
+| Timing (startup) | `startup_ms_p50` | +15% (CV ≤ 20% guard) | 600 ms delta floor | ADVISORY; hard only with `--strict-timing` or > +40% backstop after retry |
+| Timing (RPC) | `ping_ms_p50`, `echo_ms_p50`, `pipeline_echo_ms_p50` | +15% (CV ≤ 20% guard) | 0.5 ms delta floor | ADVISORY; hard only with `--strict-timing` or > +40% backstop after retry |
+| Throughput | `throughput_rps` | -15% (CV ≤ 20% guard) | 100 req/s | ADVISORY; hard only with `--strict-timing` or < -35% backstop after retry |
+| Required metrics | All gated metrics above + `binary_bytes` | present on baseline and current | N/A | HARD GATE (missing = fail) |
+
+**Rationale (verbatim from R3 §3):**
+
+- **+5% / 64 KiB for binary size** (Audit B §7 suggested `+5–10%`): binary size under pinned Blood
+  `--release --opt z` is byte-deterministic, so a > 5% jump without an intentional
+  `bench/binary-size-budget.json` bump is always a real regression (e.g. accidentally linking an
+  extra dependency or losing `--opt z`).
+- **+15% / 1 MiB for idle PSS:** PSS on Linux is deterministic within ~1–3% for the same binary and
+  `idle_plugin_count` (`docs/architecture/performance-budget.md:94-95` shows `5,608 / 5,608` KiB with
+  zero spread!). +15% catches genuine leaks or bundled bloat with practically zero false positives
+  even on `ubuntu-latest`.
+- **+15% / absolute floor (0.5–15 ms) for timing:** `docs/architecture/performance-budget.md:81-83`
+  observed **125–200 ms** startup spread (~±23%) and a > 750 ms outlier on a shared 2-vCPU VPS.
+  Making a tight `+15%` timing gate **hard** on `ubuntu-latest` **will** cause flaky PR blocks and
+  train contributors to re-run CI blindly. Keep tight `+15%` timing **advisory** on `ubuntu-latest`
+  (with a generous catastrophe backstop at `+40%` after retry), and enable **hard `+15%` timing
+  gates** only when a pinned self-hosted runner is attached (label e.g. `zerodeck-bench`, dedicated
+  bare-metal/pinned VM, isolated CPU cores, no concurrent jobs, `perf_event_paranoid <= 1` for
+  hardware counters).
+
+**Gate semantics implemented here:**
+
+- Hard failures (exit `1`): binary size over budget (per binary or total), idle PSS regression over
+  +15% with more than 1 MiB absolute increase, any `errors_total`/`pipeline_errors > 0`, or a
+  required metric missing from baseline or current summary.
+- Timing comparisons are skipped (`SKIPPED (noisy CV > 20%)`) when either side has
+  `stability: "noisy"` or `cv > 0.20`.
+- Timing regressions beyond `+15%` (or `-15%` for throughput) and above their absolute floor are
+  advisory warnings (exit `0`) unless `--strict-timing` is passed.
+- Catastrophe backstop: latency >= `+40%` or throughput <= `-35%` becomes a hard failure in advisory
+  mode too. `gate --fresh` retries the fresh quick run once; only a retry-confirmed backstop fails.
+  With `--input`/`--run-dir` a single summary is already final, so the backstop is applied directly.
+- Markdown output is a compact `metric | baseline | now | Δ% | verdict |` table followed by one
+  final verdict line (`gate: PASS|FAIL (hard_failures=… advisories=… skipped=…)`), suitable for
+  `GITHUB_STEP_SUMMARY`.
+- `summarize` output is deterministic schema_version 2 JSON (`protocol_version`, `probe`, `commit`,
+  `date`, `measurement_tier`, `runner` including class/OS/kernel/arch/CPUs/memory, `toolchain`,
+  `rivals` (empty until a qualified rival adapter reports), `metrics[]` with unit/median/min/max/cv/n
+  and nested `zerodeck` stats, and `not_measured_in_ci`). Milliseconds and rates are rounded to
+  `0.01`, bytes/KiB/counts to integers, CV to 4 decimals.
+
+## Not measured in CI
+
+These metrics are deliberately absent from CI and from `latest.json` metrics; they are listed in
+`not_measured_in_ci` instead of being fabricated:
+
+- Steam CEF injection & QAM latency (requires Steam Deck hardware)
+- Game Mode FPS / frame time / battery / thermals
+- Idle CPU % (when dedicated cgroup v2 is unavailable on shared runners)
+
+Idle CPU is only reported from a validated dedicated cgroup v2 (`ZERODECK_BENCH_CGROUP`), otherwise
+`N/A` with a reason; Steam Deck hardware QA remains manual in `docs/architecture/qam-qa.md`.
+
+## Committed baselines and deliberate updates
+
+Committed on `main` are two small reviewable files:
+
+- `bench/binary-size-budget.json`: per-binary and total ceilings for the seven shipped `--release
+  --opt z` binaries, with `measured_with` (toolchain/build flags/commit/image/OS), `policy`, baseline
+  bytes and `limit_bytes = baseline_bytes + max(ceil(baseline_bytes * 5 / 100), 65536)`.
+- `bench/baseline.json`: schema_version 2 summary seeded from a real `quick` protocol v2
+  `common`-probe run of `zerodeck` on the pinned 0.0.29 image (`n = 9`, CV, date, commit, runner
+  class `shared-2vcpu`, default `idle_plugin_count = 1`). Any metric with CV > 20% keeps its honest
+  median but is marked `"stability": "noisy"` so the gate skips comparing it.
+
+Deliberate update procedure (never auto-commit generated `latest.json` to `main`):
+
+1. Build release binaries and `zerodeck-bench` with the pinned toolchain (`blood build --release
+   --opt z ...` in `zerodeck-blood-dev:<version>`), including all seven shipped entries.
+2. Run the baseline measurement with matching conditions (`ZERODECK_BENCH_IDLE_PLUGINS=1`,
+   non-root container user, same host/runner class):
+   `./bench/run.sh run --profile quick --targets zerodeck --scenario all --protocol v2 --probe
+   common --output bench/results`
+3. Summarize the run into a candidate file (`./bench/run.sh summarize --input
+   bench/results/<run-id> --out /var/tmp/baseline.json` — output path outside the repo while
+   reviewing), verify `commit`, `date`, `runner.class`, protocol/probe, `n` and CV/stability, then
+   deliberately replace `bench/baseline.json` in a reviewed PR with the reason.
+4. To update a binary ceiling, record the new measured `baseline_bytes` and recomputed
+   `limit_bytes` in `bench/binary-size-budget.json`, update `measured_with`, and explain the
+   intentional change in the PR. A budget bump is a reviewed decision, not a CI artifact.
+
+For gating in CI, build all seven release binaries into `.blood/bin`, then run:
+
+```sh
+./bench/run.sh run --profile quick --targets zerodeck --scenario all \
+    --protocol v2 --probe common --output bench/results
+./bench/run.sh summarize --input bench/results/<run-id> --out bench/results/latest.json
+./bench/run.sh gate --input bench/results/latest.json \
+    --baseline bench/baseline.json --budget bench/binary-size-budget.json \
+    --bin-dir .blood/bin --strict-timing
+```
+
+(or `./bench/run.sh gate --fresh --strict-timing` for the fresh-run path).
 
 ## Output artifacts and schema
 
@@ -282,8 +436,9 @@ Reasons:
 - Presentation rule: p95 is annotated as `(n=<n>, small sample — ≈max)` when `n < 20`, and p99
   is annotated the same way when `n < 100`, so high quantiles are never headlined as reliable on
   small samples.
-- Statuses are `ok`, `error`, `unsupported` and `not_comparable`. There is no composite score,
-  no historical mixing, no fabricated comparison, and no performance gate in CI or releases.
+- Statuses are `ok`, `error`, `unsupported` and `not_comparable`. Raw runs have no composite score,
+  no historical mixing and no fabricated comparison; thresholds live only in the explicit `gate`
+  subcommand described above.
 - Statuses and errors are data: failed scenarios still produce `results.json`/`report.md` (partial
   results) and the process exits `1`.
 
@@ -297,7 +452,9 @@ only CLI/preflight/scenario success and artifact creation are checked. After the
 appends the latest `report.md` (when present) to the GitHub step summary and uploads
 `bench/results/**` as the `bench-smoke-results` artifact (`if: always()`, `if-no-files-found:
 ignore`, 14-day retention) so smoke outputs and sanitized failure logs remain inspectable without
-introducing pass/fail latency gates. Run the same step locally with `just bench-smoke`.
+introducing pass/fail latency gates. Run the same step locally with `just bench-smoke`. The
+`summarize`/`gate` commands above are the intended PR gate wiring (recipes/workflow step are owned
+by the next harness block; this README documents the stable CLI contract).
 
 ## Local run as non-root
 
@@ -325,7 +482,7 @@ executes third-party binaries automatically and refuses unqualified targets at p
 | `bench/package.blood` | Workspace manifest: `entry: "bench.main"`, mirrored `pkg/http` capability set plus `Stdio`/`Env`, `test_caps`, and `contracts` + `http` (`allow_ffi: false`) deps |
 | `bench/main.blood` | `zerodeck-bench` entry point, preflight, summary output and exit-code dispatch |
 | `bench/cli.blood` | Declarative `std.cli` spec and parser adapter, defaults, help/version/registry text |
-| `bench/types.blood` | `Profile`, `Scenario`, `ProfileSpec`, `Config`, `BenchError`, `ResultStatus` |
+| `bench/types.blood` | `Profile`, `Scenario`, `ProfileSpec`, `Config`, `ProtocolVersion`, `ProbeKind`, `BenchError`, `ResultStatus` |
 | `bench/targets.blood` | Static target registry, qualification and preflight refusal |
 | `bench/lifecycle.blood` | Isolated daemon lifecycle, scratch safety and deterministic echo fixtures |
 | `bench/rpc.blood` | Native `pkg/http` loopback HTTP/WebSocket client, reply validation, persistent pipeline and readiness probe with phase breakdown |
@@ -333,6 +490,9 @@ executes third-party binaries automatically and refuses unqualified targets at p
 | `bench/scenarios.blood` | Scenario runners (idle fixture count, startup phase capture), metric builders and raw sample capture |
 | `bench/runner.blood` | Run directory, scratch execution, log retention and report writing |
 | `bench/report.blood` | Environment capture, JSON/Markdown renderers, comparison helpers, atomic writes |
+| `bench/bench_gate.blood` | Schema v2 `summarize` builder/renderer and `gate` evaluation/CLI (size, PSS, errors, CV-guarded timing) |
+| `bench/binary-size-budget.json` | Committed per-binary and total `--release --opt z` ceilings with `measured_with` |
+| `bench/baseline.json` | Committed schema v2 baseline summary (`quick` v2 common probe, `shared-2vcpu`) |
 | `bench/run.sh` | Thin bootstrap locating `.blood/bin/zerodeck-bench` or `$ZERODECK_BENCH_BIN` |
 | `bench/fixtures/echo/` | Cross-loader echo plugin fixture template |
 | `bench/*_tests.blood` | Native tests for CLI, defaults, registry, lifecycle, RPC, metrics, scenarios and reports |
@@ -347,7 +507,15 @@ blood pkg fetch
 blood check
 blood test --engine native bench tools/dto_gen
 bash -n bench/run.sh
-blood build --release bench.main -o .blood/bin/zerodeck-bench
+blood build --release --opt z bench.main -o .blood/bin/zerodeck-bench
+```
+
+Summarize and gate smoke (after a raw run and with release binaries in `.blood/bin`):
+
+```sh
+./bench/run.sh summarize --input bench/results/<run-id> --out bench/results/latest.json
+./bench/run.sh gate --input bench/results/latest.json \
+    --baseline bench/baseline.json --budget bench/binary-size-budget.json --bin-dir .blood/bin
 ```
 
 Smoke-check the built binary:

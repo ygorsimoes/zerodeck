@@ -2139,6 +2139,216 @@ pub fn ready_probe(
     })
 }
 
+/// Dispatches to the selected readiness probe (`Full` Zerodeck-native or `Common` cross-target).
+pub fn ready_probe_selected(
+    probe: ProbeKind,
+    port: u16,
+    expected_plugins: Vec<str>,
+    timeout_ms: u64,
+) -> Result<ReadyInfo, RpcError> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    match probe {
+        .Full => ready_probe(port, expected_plugins, timeout_ms),
+        .Common => ready_probe_common(port, expected_plugins, timeout_ms),
+    }
+}
+
+priv fn common_open_session_retry(
+    port: u16,
+    token: str,
+    deadline_ns: u64,
+    timeout_ms: u64,
+) -> Result<RpcSession, RpcError> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let last_err: Option<RpcError> = .None
+    while std.perf.now_ns() < deadline_ns {
+        let step_ms: u64 = probe_step_timeout(deadline_ns, timeout_ms)
+        match session_open(port, token.clone(), "bench-common-probe", step_ms) {
+            .Ok(s) => return .Ok(move s),
+            .Err(err) => {
+                last_err = .Some(RpcError.new(err.class, redact_token(err.message, token.clone())))
+                std.sys.Clock.sleep(std.time.millis(2i64))
+            }
+        }
+    }
+    match last_err {
+        .Some(e) => .Err(e),
+        .None => .Err(RpcError.new("timeout", "WebSocket open did not complete within ${timeout_ms} ms")),
+    }
+}
+
+/// Runs the cross-target common-denominator readiness handshake within `timeout_ms`:
+/// poll `GET /auth/token` until HTTP 200, open the authenticated WebSocket, verify
+/// `utilities/ping` returns `"pong"`, poll `loader/get_plugins` until the expected plugin set is
+/// present, then echo-verify each expected plugin. It never calls `/healthz` or `/readyz`, so the
+/// same contract works for Decky Loader. Returns `ReadyInfo` (version/build_id empty because the
+/// common probe does not read `/readyz`) and always closes the session.
+pub fn ready_probe_common(
+    port: u16,
+    expected_plugins: Vec<str>,
+    timeout_ms: u64,
+) -> Result<ReadyInfo, RpcError> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let start_ns: u64 = std.perf.now_ns()
+    let deadline_ns: u64 = start_ns + timeout_ms * 1_000_000u64
+    let phases: PhaseTimings = phase_timings_new()
+
+    // 1. Poll GET /auth/token until the HTTP server is bound and returns a token.
+    let token_opt: Option<str> = .None
+    let last_status: u16 = 0u16
+    while std.perf.now_ns() < deadline_ns {
+        let rem_ms: u64 = (deadline_ns - std.perf.now_ns()) / 1_000_000u64
+        let req_timeout: u64 = if rem_ms < 250u64 {
+            if rem_ms == 0u64 { 1u64 } else { rem_ms }
+        } else {
+            250u64
+        }
+        match http_get_with_auth(port, "/auth/token", .None, req_timeout) {
+            .Ok(resp) => {
+                if resp.status == 200u16 {
+                    let t: str = resp.body.trim().clone()
+                    if t.len() == 0u64 {
+                        return .Err(RpcError.new("protocol", "GET /auth/token returned empty token"))
+                    }
+                    token_opt = .Some(t)
+                    break
+                }
+                last_status = resp.status
+            }
+            .Err(_) => {}
+        }
+        if std.perf.now_ns() >= deadline_ns {
+            break
+        }
+        let elapsed_ms: u64 = (std.perf.now_ns() - start_ns) / 1000000u64
+        let delay_ms: u64 = if elapsed_ms < 500u64 { 2u64 } else { 10u64 }
+        std.sys.Clock.sleep(std.time.millis(delay_ms.to_i64()))
+    }
+    let .Some(token) = token_opt else {
+        if last_status != 0u16 {
+            return .Err(RpcError.new("http", "GET /auth/token returned HTTP ${last_status} within ${timeout_ms} ms"))
+        }
+        return .Err(RpcError.new("timeout", "GET /auth/token did not return 200 within ${timeout_ms} ms"))
+    }
+    phases.auth_ns = std.perf.now_ns() - start_ns
+
+    // 2. Open the authenticated WebSocket session (retry until deadline).
+    let open_start_ns: u64 = std.perf.now_ns()
+    let session: RpcSession = match common_open_session_retry(port, token.clone(), deadline_ns, timeout_ms) {
+        .Ok(s) => move s,
+        .Err(err) => return .Err(err),
+    }
+    phases.ws_open_ns = std.perf.now_ns() - open_start_ns
+
+    // 3. Verify utilities/ping -> "pong".
+    let ping_start_ns: u64 = std.perf.now_ns()
+    let step_ping_ms: u64 = probe_step_timeout(deadline_ns, timeout_ms)
+    let ping_sample = call(mut session, "utilities/ping", "[]", step_ping_ms)
+    if !ping_sample.ok {
+        let cls = match ping_sample.error_class { .Some(c) => c, .None => "error".clone() }
+        let msg = match ping_sample.error_json { .Some(j) => j, .None => "ping failed".clone() }
+        return ready_fail(move session, token.clone(), RpcError.new(cls, "utilities/ping failed: ${msg}"))
+    }
+    if is_pong_sample(ping_sample) is .Err(err) {
+        return ready_fail(move session, token.clone(), err)
+    }
+    phases.ping_ns = std.perf.now_ns() - ping_start_ns
+
+    // 4. Poll loader/get_plugins until the expected plugin set is present (or timeout).
+    let plugins_start_ns: u64 = std.perf.now_ns()
+    let expected_count: u64 = expected_plugins.len()
+    let actual_opt: Option<Vec<str>> = .None
+    let last_plugins_err: Option<RpcError> = .None
+    while std.perf.now_ns() < deadline_ns {
+        let step_ms: u64 = probe_step_timeout(deadline_ns, timeout_ms)
+        let plugins_sample = call(mut session, "loader/get_plugins", "[]", step_ms)
+        if !plugins_sample.ok {
+            let cls = match plugins_sample.error_class { .Some(c) => c, .None => "error".clone() }
+            let msg = match plugins_sample.error_json { .Some(j) => j, .None => "get_plugins failed".clone() }
+            return ready_fail(move session, token.clone(), RpcError.new(cls, "loader/get_plugins failed: ${msg}"))
+        }
+        let .Some(plugins_val_json) = plugins_sample.value_json else {
+            return ready_fail(move session, token.clone(), RpcError.new("protocol", "loader/get_plugins missing value"))
+        }
+        let actual_plugins = match parse_plugin_names(plugins_val_json) {
+            .Ok(list) => list,
+            .Err(err) => return ready_fail(move session, token.clone(), err),
+        }
+        match check_plugin_set(actual_plugins.clone(), expected_plugins.clone()) {
+            .Ok(()) => {
+                actual_opt = .Some(actual_plugins.clone())
+                break
+            }
+            .Err(err) => {
+                if expected_count == 0u64 {
+                    return ready_fail(move session, token.clone(), err)
+                }
+                last_plugins_err = .Some(err)
+            }
+        }
+        if std.perf.now_ns() >= deadline_ns {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    let .Some(actual_plugins) = actual_opt else {
+        let err: RpcError = match last_plugins_err {
+            .Some(e) => e,
+            .None => RpcError.new("timeout", "loader/get_plugins did not reach expected plugins within ${timeout_ms} ms"),
+        }
+        return ready_fail(move session, token.clone(), err)
+    }
+    phases.plugins_ns = std.perf.now_ns() - plugins_start_ns
+
+    // 5. Echo-verify every expected plugin with a deterministic 64-byte JSON payload. A plugin
+    // may be listed before its Python worker finishes loading, so retry transient errors until the
+    // probe deadline (mirrors polling `/readyz` for `plugins_ready` in the full probe).
+    let echo_start_ns: u64 = std.perf.now_ns()
+    let i: u64 = 0u64
+    while i < expected_plugins.len() {
+        let plugin_name = expected_plugins[i].clone()
+        let payload_json = deterministic_echo_payload(i)
+        let args_json = make_echo_call_args(plugin_name.clone(), payload_json.clone())
+        let echo_ok: bool = false
+        let last_echo_err: Option<RpcError> = .None
+        while std.perf.now_ns() < deadline_ns {
+            let step7_ms: u64 = probe_step_timeout(deadline_ns, timeout_ms)
+            let echo_sample = call(mut session, "loader/call_plugin_method", args_json.clone(), step7_ms)
+            match verify_echo_reply(plugin_name.clone(), payload_json.clone(), echo_sample) {
+                .Ok(()) => {
+                    echo_ok = true
+                    break
+                }
+                .Err(err) => {
+                    last_echo_err = .Some(err)
+                    if std.perf.now_ns() >= deadline_ns {
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.millis(10i64))
+                }
+            }
+        }
+        if !echo_ok {
+            let err: RpcError = match last_echo_err {
+                .Some(e) => e,
+                .None => RpcError.new("timeout", "echo call did not succeed within ${timeout_ms} ms"),
+            }
+            return ready_fail(move session, token.clone(), err)
+        }
+        i = i + 1u64
+    }
+    if expected_plugins.len() > 0u64 {
+        phases.echo_ns = std.perf.now_ns() - echo_start_ns
+    }
+
+    close_session(move session)
+    .Ok(ReadyInfo {
+        version: "".clone(),
+        build_id: "".clone(),
+        python_host_ready: true,
+        frontend_ready: false,
+        plugins: actual_plugins,
+        phases,
+    })
+}
+
 priv fn ready_fail(move session: RpcSession, token: str, err: RpcError) -> Result<ReadyInfo, RpcError>
     needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     close_session(move session)

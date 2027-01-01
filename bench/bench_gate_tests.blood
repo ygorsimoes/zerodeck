@@ -1,0 +1,459 @@
+/// Pure tests for schema v2 summary generation, protocol/probe selection and the gate policy.
+namespace bench
+
+priv fn bg_test_env() -> str {
+    "{\"schema_version\":1,\"created_at\":\"2026-12-31T23:59:00Z\",\"profile\":\"quick\",\"build\":{\"commit\":\"0123456789abcdef0123456789abcdef01234567\",\"binary_size_bytes\":2201320},\"host\":{\"os\":\"Test OS\",\"kernel\":\"6.1.0-test\",\"arch\":\"x86_64\",\"cpus\":2,\"mem_total_kib\":8126108},\"toolchain\":{\"zerodeck_version\":\"0.1.0\",\"blood_version\":\"blood 0.0.29\"}}"
+}
+
+priv fn bg_test_results(startup_count: u64, common_probe: bool) -> str {
+    let healthz: u64 = if common_probe { 0u64 } else { 2_000_000u64 }
+    let readyz: u64 = if common_probe { 0u64 } else { 5_000_000u64 }
+    let startup_ns: Vec<str> = []
+    let i: u64 = 0u64
+    while i < startup_count {
+        startup_ns.push("${(10_000_000u64 + i * 1_000_000u64)}")
+        i = i + 1u64
+    }
+    let startup_arr: str = std.text.join(startup_ns, ",")
+    return "{\"schema_version\":1,\"results\":[{\"target\":\"zerodeck\",\"scenario\":\"startup\",\"profile\":\"quick\",\"status\":\"ok\",\"raw\":{\"startup_ns\":[${startup_arr}],\"startup_phases\":[{\"healthz_ns\":${healthz},\"auth_ns\":1000000,\"readyz_ns\":${readyz},\"ws_open_ns\":2000000,\"ping_ns\":500000,\"plugins_ns\":400000,\"echo_ns\":0,\"daemon_python_probe_ms\":0,\"daemon_python_probe_done\":false}],\"error_counts\":[]}},{\"target\":\"zerodeck\",\"scenario\":\"idle\",\"profile\":\"quick\",\"status\":\"ok\",\"raw\":{\"idle_plugin_count\":1,\"pss_samples\":[{\"timestamp_ns\":1,\"total_kib\":25000,\"processes\":2,\"complete\":true,\"missing_pids\":[]},{\"timestamp_ns\":2,\"total_kib\":25000,\"processes\":2,\"complete\":true,\"missing_pids\":[]},{\"timestamp_ns\":3,\"total_kib\":25000,\"processes\":2,\"complete\":true,\"missing_pids\":[]}],\"error_counts\":[]}},{\"target\":\"zerodeck\",\"scenario\":\"rpc\",\"profile\":\"quick\",\"status\":\"ok\",\"raw\":{\"ping_ns\":[192000,200000,300000],\"echo_ns\":[2600000,2700000,2800000],\"pipeline_echo_ns\":[2700000,2800000,2900000],\"pipeline_window_ns\":1000000000,\"pipeline_successes\":2500,\"pipeline_errors\":0,\"error_counts\":[]}}]}"
+}
+
+priv fn bg_find_metric(metrics: Vec<SummaryMetric>, id: str) -> Option<SummaryMetric> {
+    let i: u64 = 0u64
+    while i < metrics.len() {
+        if metrics[i].id == id {
+            return .Some(metrics[i].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+test "protocol v2 applies startup warmup 1 and odd N=9 without changing v1 profiles" {
+    let quick_v1 = effective_profile_spec(.Quick, .V1)
+    assert quick_v1.startup_warmup == 0u64
+    assert quick_v1.startup_reps == 5u64
+    assert quick_v1.rpc_calls_per_op == 500u64
+    let smoke_v1 = effective_profile_spec(.Smoke, .V1)
+    assert smoke_v1.startup_reps == 2u64
+    let quick_v2 = effective_profile_spec(.Quick, .V2)
+    assert quick_v2.startup_warmup == 1u64
+    assert quick_v2.startup_reps == 9u64
+    assert quick_v2.idle_duration_ms == 15000u64
+    assert quick_v2.rpc_warmup == 50u64
+    assert quick_v2.rpc_calls_per_op == 500u64
+}
+
+test "protocol and probe labels parse strictly" {
+    assert parse_protocol("v1") == .Some(.V1)
+    assert parse_protocol("v2") == .Some(.V2)
+    assert parse_protocol("2") == .Some(.V2)
+    assert parse_protocol("v3") is .None
+    assert parse_probe("full") == .Some(.Full)
+    assert parse_probe("common") == .Some(.Common)
+    assert parse_probe("common-v1") == .Some(.Common)
+    assert parse_probe("bogus") is .None
+    assert ProbeKind.schema_label(.Common) == "common-v1"
+    assert ProbeKind.schema_label(.Full) == "full-v1"
+}
+
+test "summarize builds schema v2 metrics with unit median min max cv n and stability" {
+    match build_summary_from_raw(
+        bg_test_env(),
+        bg_test_results(3u64, true),
+        .Some(.V2),
+        .Some(.Common),
+        .Some("shared-2vcpu".clone()),
+    ) {
+        .Ok(summary) => {
+            assert summary.schema_version == 2u64
+            assert summary.protocol_version == 2u64
+            assert summary.probe == "common-v1"
+            assert summary.runner_class == "shared-2vcpu"
+            assert summary.measurement_tier == "exploratory"
+            assert summary.commit is .Some(_)
+            assert summary.date == "2026-12-31T23:59:00Z"
+            assert summary.metrics.len() == 10u64
+
+            let .Some(startup) = bg_find_metric(summary.metrics.clone(), "startup_ms_p50".clone()) else {
+                assert false
+                return
+            }
+            assert startup.unit == "ms"
+            assert startup.n == 3u64
+            assert startup.median == 11.0
+            assert startup.min == 10.0
+            assert startup.max == 12.0
+            assert startup.cv == 0.0742
+            assert startup.stability == "ok"
+
+            let .Some(pss) = bg_find_metric(summary.metrics.clone(), "pss_kib_p50".clone()) else {
+                assert false
+                return
+            }
+            assert pss.unit == "KiB"
+            assert pss.median == 25000.0
+            assert pss.cv == 0.0
+            assert pss.stability == "ok"
+
+            let .Some(rps) = bg_find_metric(summary.metrics.clone(), "throughput_rps".clone()) else {
+                assert false
+                return
+            }
+            assert rps.unit == "req/s"
+            assert rps.median == 2500.0
+            assert rps.n == 1u64
+
+            let .Some(errors) = bg_find_metric(summary.metrics.clone(), "errors_total".clone()) else {
+                assert false
+                return
+            }
+            assert errors.median == 0.0
+            let .Some(bin) = bg_find_metric(summary.metrics, "binary_bytes".clone()) else {
+                assert false
+                return
+            }
+            assert bin.median == 2201320.0
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "summarize marks CV > 20% as noisy and infers protocol/probe from raw samples" {
+    // 3 startup samples with huge spread => CV > 0.20; 9 reps inference -> protocol 2.
+    let spread: str = "{\"schema_version\":1,\"results\":[{\"target\":\"zerodeck\",\"scenario\":\"startup\",\"profile\":\"quick\",\"status\":\"ok\",\"raw\":{\"startup_ns\":[9000000,20000000,90000000,10000000,11000000,12000000,13000000,14000000,15000000],\"startup_phases\":[{\"healthz_ns\":0,\"auth_ns\":1,\"readyz_ns\":0,\"ws_open_ns\":1,\"ping_ns\":1,\"plugins_ns\":1,\"echo_ns\":0,\"daemon_python_probe_ms\":0,\"daemon_python_probe_done\":false}],\"error_counts\":[]}}]}"
+    match build_summary_from_raw(bg_test_env(), spread, .None, .None, .None) {
+        .Ok(summary) => {
+            assert summary.protocol_version == 2u64
+            assert summary.probe == "common-v1"
+            let .Some(startup) = bg_find_metric(summary.metrics, "startup_ms_p50".clone()) else {
+                assert false
+                return
+            }
+            assert startup.stability == "noisy"
+            assert startup.cv > 0.20
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "render_summary_json is deterministic with schema fields in fixed order" {
+    match build_summary_from_raw(
+        bg_test_env(),
+        bg_test_results(3u64, false),
+        .Some(.V2),
+        .Some(.Full),
+        .Some("shared-2vcpu".clone()),
+    ) {
+        .Ok(summary) => {
+            let text: str = render_summary_json(summary)
+            assert text.starts_with("{\n  \"schema_version\": 2,")
+            assert text.contains("\"protocol_version\": 2,")
+            assert text.contains("\"probe\": \"full-v1\"")
+            assert text.contains("\"rivals\": []")
+            assert text.contains("\"not_measured_in_ci\": [")
+            assert text.contains("\"stability\": \"ok\"")
+            let order_schema: u64 = text.find("\"schema_version\"") ?? 0u64
+            let order_protocol: u64 = text.find("\"protocol_version\"") ?? 0u64
+            let order_runner: u64 = text.find("\"runner\"") ?? 0u64
+            let order_toolchain: u64 = text.find("\"toolchain\"") ?? 0u64
+            let order_metrics: u64 = text.find("\"metrics\"") ?? 0u64
+            let order_not_measured: u64 = text.find("\"not_measured_in_ci\"") ?? 0u64
+            assert order_schema < order_protocol
+            assert order_protocol < order_runner
+            assert order_runner < order_toolchain
+            assert order_toolchain < order_metrics
+            assert order_metrics < order_not_measured
+            assert parse_json_text(text.clone(), "summary") is .Ok { .. }
+        }
+        .Err(_) => assert false,
+    }
+}
+
+priv fn bg_gate_summary_text(
+    startup: f64,
+    pss: f64,
+    ping: f64,
+    echo: f64,
+    pipeline: f64,
+    rps: f64,
+    errors: u64,
+    cv: f64,
+    stability: str,
+) -> str {
+    let metric = "{\"id\":\"ID\",\"unit\":\"UNIT\",\"direction\":\"DIR\",\"median\":VAL,\"min\":VAL,\"max\":VAL,\"cv\":CV,\"n\":9,\"stability\":\"STAB\"}"
+    let _ = metric
+    "{\"schema_version\":2,\"protocol_version\":2,\"probe\":\"common-v1\",\"commit\":\"abc\",\"date\":\"2027-01-01T00:00:00Z\",\"runner\":{\"class\":\"shared-2vcpu\"},\"metrics\":[{\"id\":\"binary_bytes\",\"unit\":\"bytes\",\"direction\":\"lower_is_better\",\"median\":2201320,\"min\":2201320,\"max\":2201320,\"cv\":0.0,\"n\":1,\"stability\":\"ok\"},{\"id\":\"startup_ms_p50\",\"unit\":\"ms\",\"direction\":\"lower_is_better\",\"median\":${startup},\"min\":${startup},\"max\":${startup},\"cv\":${cv},\"n\":9,\"stability\":\"${stability}\"},{\"id\":\"pss_kib_p50\",\"unit\":\"KiB\",\"direction\":\"lower_is_better\",\"median\":${pss},\"min\":${pss},\"max\":${pss},\"cv\":${cv},\"n\":15,\"stability\":\"${stability}\"},{\"id\":\"pss_kib_max\",\"unit\":\"KiB\",\"direction\":\"lower_is_better\",\"median\":${pss},\"min\":${pss},\"max\":${pss},\"cv\":${cv},\"n\":15,\"stability\":\"${stability}\"},{\"id\":\"ping_ms_p50\",\"unit\":\"ms\",\"direction\":\"lower_is_better\",\"median\":${ping},\"min\":${ping},\"max\":${ping},\"cv\":${cv},\"n\":500,\"stability\":\"${stability}\"},{\"id\":\"echo_ms_p50\",\"unit\":\"ms\",\"direction\":\"lower_is_better\",\"median\":${echo},\"min\":${echo},\"max\":${echo},\"cv\":${cv},\"n\":500,\"stability\":\"${stability}\"},{\"id\":\"pipeline_echo_ms_p50\",\"unit\":\"ms\",\"direction\":\"lower_is_better\",\"median\":${pipeline},\"min\":${pipeline},\"max\":${pipeline},\"cv\":${cv},\"n\":500,\"stability\":\"${stability}\"},{\"id\":\"throughput_rps\",\"unit\":\"req/s\",\"direction\":\"higher_is_better\",\"median\":${rps},\"min\":${rps},\"max\":${rps},\"cv\":${cv},\"n\":1,\"stability\":\"${stability}\"},{\"id\":\"pipeline_errors\",\"unit\":\"count\",\"direction\":\"lower_is_better\",\"median\":${errors},\"min\":${errors},\"max\":${errors},\"cv\":0.0,\"n\":1,\"stability\":\"ok\"},{\"id\":\"errors_total\",\"unit\":\"count\",\"direction\":\"lower_is_better\",\"median\":${errors},\"min\":${errors},\"max\":${errors},\"cv\":0.0,\"n\":1,\"stability\":\"ok\"}]}"
+}
+
+priv fn bg_parse_summary(text: str) -> ParsedSummary {
+    match parse_summary_json(text, "test summary") {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert false
+            ParsedSummary {
+                protocol_version: .None,
+                probe: .None,
+                runner_class: .None,
+                commit: .None,
+                date: .None,
+                metrics: [],
+            }
+        }
+    }
+}
+
+priv fn bg_clean_summary() -> ParsedSummary {
+    bg_parse_summary(bg_gate_summary_text(100.0, 25000.0, 0.5, 2.5, 3.0, 2500.0, 0u64, 0.05, "ok"))
+}
+
+priv fn bg_test_budget() -> BinaryBudget {
+    let text: str = "{\"schema_version\":1,\"measured_with\":{\"blood_version\":\"0.0.29\",\"commit\":\"abc\"},\"binaries\":{\"zerodeckd\":{\"baseline_bytes\":1000,\"limit_bytes\":1100},\"zerocli\":{\"baseline_bytes\":500,\"limit_bytes\":800}},\"total\":{\"baseline_bytes\":1500,\"limit_bytes\":1550}}"
+    match parse_binary_budget_json(text, "test budget") {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            BinaryBudget {
+                measured_blood: .None,
+                measured_commit: .None,
+                entries: [],
+                total_baseline_bytes: 0u64,
+                total_limit_bytes: 0u64,
+            }
+        }
+    }
+}
+
+priv fn bg_sizes(a: u64, b: u64) -> Vec<NamedSize> {
+    [
+        NamedSize { name: "zerodeckd".clone(), bytes: a },
+        NamedSize { name: "zerocli".clone(), bytes: b },
+    ]
+}
+
+priv fn bg_has_verdict(report: GateReport, needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < report.rows.len() {
+        if report.rows[i].verdict.contains(needle.clone()) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+test "gate clean run passes with binary budget and emits markdown table" {
+    let report = evaluate_gate(
+        bg_clean_summary(),
+        bg_clean_summary(),
+        bg_test_budget(),
+        bg_sizes(1000u64, 500u64),
+        false,
+        true,
+    )
+    assert gate_hard_failures(report.clone()) == 0u64
+    assert gate_advisories(report.clone()) == 0u64
+    assert gate_skipped(report.clone()) == 0u64
+    let md: str = render_gate_markdown(report)
+    assert md.contains("| metric | baseline | now | Δ% | verdict |")
+    assert md.contains("| binary:zerodeckd (bytes) | 1000 | 1000 | +0.00% |")
+    assert md.contains("| binary:total (bytes) | 1500 | 1500 | +0.00% |")
+    assert md.contains("| startup_ms_p50 (ms) |")
+    assert md.contains("gate: PASS (hard_failures=0 advisories=0 skipped=0)")
+}
+
+test "gate timing regressions are advisory unless --strict-timing" {
+    let base = bg_parse_summary(bg_gate_summary_text(100.0, 25000.0, 5.0, 2.5, 3.0, 2500.0, 0u64, 0.05, "ok"))
+    let regressed = bg_parse_summary(bg_gate_summary_text(100.0, 25000.0, 6.0, 2.5, 3.0, 2500.0, 0u64, 0.05, "ok"))
+    let advisory = evaluate_gate(
+        regressed.clone(),
+        base.clone(),
+        bg_test_budget(),
+        bg_sizes(1000u64, 500u64),
+        false,
+        true,
+    )
+    assert gate_hard_failures(advisory.clone()) == 0u64
+    assert gate_advisories(advisory.clone()) >= 1u64
+    assert bg_has_verdict(advisory, "WARN")
+    let strict = evaluate_gate(
+        regressed,
+        base,
+        bg_test_budget(),
+        bg_sizes(1000u64, 500u64),
+        true,
+        true,
+    )
+    assert gate_hard_failures(strict.clone()) >= 1u64
+    assert bg_has_verdict(strict, "FAIL")
+}
+
+test "gate skips noisy CV > 20% comparisons" {
+    let base = bg_gate_summary_text(100.0, 25000.0, 5.0, 2.5, 3.0, 2500.0, 0u64, 0.25, "noisy")
+    let base_parsed = bg_parse_summary(base.clone())
+    let now = bg_parse_summary(bg_gate_summary_text(100.0, 25000.0, 20.0, 2.5, 3.0, 2500.0, 0u64, 0.25, "noisy"))
+    let report = evaluate_gate(
+        now,
+        base_parsed,
+        bg_test_budget(),
+        bg_sizes(1000u64, 500u64),
+        true,
+        true,
+    )
+    assert gate_hard_failures(report.clone()) == 0u64
+    assert gate_advisories(report.clone()) == 0u64
+    assert gate_skipped(report.clone()) >= 1u64
+    assert bg_has_verdict(report, "SKIPPED")
+}
+
+test "gate backstop is retry-triggered then hard failure in advisory mode" {
+    let base = bg_parse_summary(bg_gate_summary_text(100.0, 25000.0, 5.0, 2.5, 3.0, 2500.0, 0u64, 0.05, "ok"))
+    let backstop = bg_parse_summary(bg_gate_summary_text(100.0, 25000.0, 7.5, 2.5, 3.0, 2500.0, 0u64, 0.05, "ok"))
+    let first = evaluate_gate(
+        backstop.clone(),
+        base.clone(),
+        bg_test_budget(),
+        bg_sizes(1000u64, 500u64),
+        false,
+        false,
+    )
+    assert gate_hard_failures(first.clone()) == 0u64
+    assert gate_needs_retry(first.clone())
+    assert bg_has_verdict(first, "RETRY")
+    let confirmed = evaluate_gate(
+        backstop,
+        base,
+        bg_test_budget(),
+        bg_sizes(1000u64, 500u64),
+        false,
+        true,
+    )
+    assert gate_hard_failures(confirmed.clone()) >= 1u64
+    assert bg_has_verdict(confirmed, "backstop")
+}
+
+test "gate PSS hard threshold honors +15 percent and 1 MiB floor" {
+    let base = bg_parse_summary(bg_gate_summary_text(100.0, 5000.0, 0.5, 2.5, 3.0, 2500.0, 0u64, 0.05, "ok"))
+    // +20% but only +1000 KiB < 1 MiB floor => pass.
+    let within_floor = bg_parse_summary(bg_gate_summary_text(100.0, 6000.0, 0.5, 2.5, 3.0, 2500.0, 0u64, 0.05, "ok"))
+    let r1 = evaluate_gate(
+        within_floor,
+        base.clone(),
+        bg_test_budget(),
+        bg_sizes(1000u64, 500u64),
+        false,
+        true,
+    )
+    assert gate_hard_failures(r1) == 0u64
+
+    let base_big = bg_parse_summary(bg_gate_summary_text(100.0, 25000.0, 0.5, 2.5, 3.0, 2500.0, 0u64, 0.05, "ok"))
+    let over = bg_parse_summary(bg_gate_summary_text(100.0, 29000.0, 0.5, 2.5, 3.0, 2500.0, 0u64, 0.05, "ok"))
+    let r2 = evaluate_gate(
+        over,
+        base_big,
+        bg_test_budget(),
+        bg_sizes(1000u64, 500u64),
+        false,
+        true,
+    )
+    assert gate_hard_failures(r2.clone()) >= 1u64
+    assert bg_has_verdict(r2, "FAIL")
+}
+
+test "gate errors, missing metrics and binary budget failures are hard failures" {
+    let clean = bg_clean_summary();
+    let with_errors = bg_parse_summary(bg_gate_summary_text(100.0, 25000.0, 0.5, 2.5, 3.0, 2500.0, 2u64, 0.05, "ok"))
+    let err_report = evaluate_gate(
+        with_errors,
+        clean.clone(),
+        bg_test_budget(),
+        bg_sizes(1000u64, 500u64),
+        false,
+        true,
+    )
+    assert gate_hard_failures(err_report.clone()) >= 1u64
+    assert bg_has_verdict(err_report, "errors > 0")
+
+    let empty = bg_parse_summary("{\"schema_version\":2,\"metrics\":[]}")
+    let missing_report = evaluate_gate(
+        empty,
+        clean.clone(),
+        bg_test_budget(),
+        bg_sizes(1000u64, 500u64),
+        false,
+        true,
+    )
+    assert gate_hard_failures(missing_report.clone()) >= 9u64
+    assert bg_has_verdict(missing_report, "MISSING")
+
+    let binary_over = evaluate_gate(
+        clean.clone(),
+        clean.clone(),
+        bg_test_budget(),
+        bg_sizes(1200u64, 500u64),
+        false,
+        true,
+    )
+    assert gate_hard_failures(binary_over.clone()) >= 1u64
+    assert bg_has_verdict(binary_over, "FAIL (over")
+
+    let total_over = evaluate_gate(
+        clean.clone(),
+        clean.clone(),
+        bg_test_budget(),
+        bg_sizes(1000u64, 650u64),
+        false,
+        true,
+    )
+    assert gate_hard_failures(total_over) >= 1u64
+
+    let missing_binary = evaluate_gate(
+        clean.clone(),
+        clean,
+        bg_test_budget(),
+        [NamedSize { name: "zerodeckd".clone(), bytes: 1000u64 }],
+        false,
+        true,
+    )
+    assert gate_hard_failures(missing_binary.clone()) >= 2u64
+    assert bg_has_verdict(missing_binary, "MISSING (binary")
+}
+
+test "gate throughput regression is advisory with -35% backstop" {
+    let base = bg_parse_summary(bg_gate_summary_text(100.0, 25000.0, 0.5, 2.5, 3.0, 2500.0, 0u64, 0.05, "ok"))
+    let slower = bg_parse_summary(bg_gate_summary_text(100.0, 25000.0, 0.5, 2.5, 3.0, 2000.0, 0u64, 0.05, "ok"))
+    let warn = evaluate_gate(
+        slower.clone(),
+        base.clone(),
+        bg_test_budget(),
+        bg_sizes(1000u64, 500u64),
+        false,
+        true,
+    )
+    assert gate_hard_failures(warn.clone()) == 0u64
+    assert gate_advisories(warn.clone()) >= 1u64
+    assert bg_has_verdict(warn, "WARN")
+
+    let collapse = bg_parse_summary(bg_gate_summary_text(100.0, 25000.0, 0.5, 2.5, 3.0, 1500.0, 0u64, 0.05, "ok"))
+    let hard = evaluate_gate(
+        collapse,
+        base,
+        bg_test_budget(),
+        bg_sizes(1000u64, 500u64),
+        false,
+        true,
+    )
+    assert gate_hard_failures(hard.clone()) >= 1u64
+    assert bg_has_verdict(hard, "backstop -35%")
+}
+
+test "formatting helpers round ms to 0.01 and format signed deltas" {
+    assert format_fixed(1.2345, 2u64) == "1.23"
+    assert format_fixed(1.236, 2u64) == "1.24"
+    assert format_fixed(-0.005, 2u64) == "-0.01"
+    assert format_unit_value("ms".clone(), 12.345) == "12.35"
+    assert format_unit_value("KiB".clone(), 25000.6) == "25001"
+    assert format_signed_percent(.Some(12.345)) == "+12.35%"
+    assert format_signed_percent(.Some(-5.5)) == "-5.50%"
+    assert format_signed_percent(.None) == "N/A"
+}

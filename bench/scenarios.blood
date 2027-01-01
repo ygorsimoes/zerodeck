@@ -594,23 +594,28 @@ priv fn run_startup_scenario(
     spec: ProfileSpec,
     daemon_bin: str,
     scratch_root: str,
+    probe: ProbeKind,
 ) -> ScenarioResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let raw: RawData = empty_raw_data()
     let first_err_class: Option<str> = .None
     let first_err_detail: Option<str> = .None
     let target_name: str = TargetId.as_str(target)
 
+    let total_reps: u64 = spec.startup_warmup + spec.startup_reps
     let rep: u64 = 0u64
-    while rep < spec.startup_reps {
+    while rep < total_reps {
+        let is_warmup: bool = rep < spec.startup_warmup
         let home: str = "${scratch_root}/startup/${target_name}/${rep}"
-        let label: str = "startup-${target_name}-rep${rep}"
+        let label: str = if is_warmup { "startup-${target_name}-warmup${rep}" } else { "startup-${target_name}-rep${rep}" }
         match prepare_scratch(home.clone()) {
             .Ok(()) => {}
             .Err(err) => {
-                raw.error_counts = add_error_count(raw.error_counts, "scratch")
-                if first_err_class is .None {
-                    first_err_class = .Some("scratch")
-                    first_err_detail = .Some(trim_detail(err.message))
+                if !is_warmup {
+                    raw.error_counts = add_error_count(raw.error_counts, "scratch")
+                    if first_err_class is .None {
+                        first_err_class = .Some("scratch")
+                        first_err_detail = .Some(trim_detail(err.message))
+                    }
                 }
                 rep = rep + 1u64
                 continue
@@ -630,11 +635,13 @@ priv fn run_startup_scenario(
         let launched = match move launched_res {
             .Ok(t) => t,
             .Err(err) => {
-                let cls: str = classify_launch_error(err.message.clone())
-                raw.error_counts = add_error_count(raw.error_counts, cls.clone())
-                if first_err_class is .None {
-                    first_err_class = .Some(cls)
-                    first_err_detail = .Some(trim_detail(err.message))
+                if !is_warmup {
+                    let cls: str = classify_launch_error(err.message.clone())
+                    raw.error_counts = add_error_count(raw.error_counts, cls.clone())
+                    if first_err_class is .None {
+                        first_err_class = .Some(cls)
+                        first_err_detail = .Some(trim_detail(err.message))
+                    }
                 }
                 cleanup_rep(scratch_root, home, label, true)
                 rep = rep + 1u64
@@ -644,7 +651,7 @@ priv fn run_startup_scenario(
 
         let port: u16 = launched.port
         let expected_plugins: Vec<str> = []
-        let probe_res = ready_probe(port, expected_plugins, spec.startup_timeout_ms)
+        let probe_res = ready_probe_selected(probe, port, expected_plugins, spec.startup_timeout_ms)
         let t1: u64 = monotonic_now_ns()
 
         let stop_res = stop_target(move launched, spec.stop_timeout_ms)
@@ -652,10 +659,11 @@ priv fn run_startup_scenario(
 
         match probe_res {
             .Ok(info) => {
-                if t1 >= t0 {
+                if !is_warmup && t1 >= t0 {
                     raw.startup_ns.push(t1 - t0)
                 }
-                raw.startup_phases.push(StartupPhasesRaw {
+                if !is_warmup {
+                    raw.startup_phases.push(StartupPhasesRaw {
                     healthz_ns: info.phases.healthz_ns,
                     auth_ns: info.phases.auth_ns,
                     readyz_ns: info.phases.readyz_ns,
@@ -669,20 +677,23 @@ priv fn run_startup_scenario(
                     daemon_python_probe_ms: info.phases.daemon.python_probe_ms,
                     daemon_workers_spawn_ms: info.phases.daemon.workers_spawn_ms,
                     daemon_workers_ready_ms: info.phases.daemon.workers_ready_ms,
-                    daemon_python_probe_done: info.phases.daemon.python_probe_done,
-                })
-                if raw.ready_version is .None {
-                    raw.ready_version = .Some(info.version)
-                    raw.ready_build_id = .Some(info.build_id)
+                        daemon_python_probe_done: info.phases.daemon.python_probe_done,
+                    })
+                    if raw.ready_version is .None && info.version.len > 0u64 {
+                        raw.ready_version = .Some(info.version)
+                        raw.ready_build_id = .Some(info.build_id)
+                    }
                 }
             }
             .Err(err) => {
                 rep_failed = true
-                let cls: str = if err.class == "timeout" { "timeout" } else { "ready" }
-                raw.error_counts = add_error_count(raw.error_counts, cls.clone())
-                if first_err_class is .None {
-                    first_err_class = .Some(cls)
-                    first_err_detail = .Some(trim_detail(err.message))
+                if !is_warmup {
+                    let cls: str = if err.class == "timeout" { "timeout" } else { "ready" }
+                    raw.error_counts = add_error_count(raw.error_counts, cls.clone())
+                    if first_err_class is .None {
+                        first_err_class = .Some(cls)
+                        first_err_detail = .Some(trim_detail(err.message))
+                    }
                 }
             }
         }
@@ -691,10 +702,12 @@ priv fn run_startup_scenario(
             .Ok(_) => {}
             .Err(err) => {
                 rep_failed = true
-                raw.error_counts = add_error_count(raw.error_counts, "stop")
-                if first_err_class is .None {
-                    first_err_class = .Some("stop")
-                    first_err_detail = .Some(trim_detail(err.message))
+                if !is_warmup {
+                    raw.error_counts = add_error_count(raw.error_counts, "stop")
+                    if first_err_class is .None {
+                        first_err_class = .Some("stop")
+                        first_err_detail = .Some(trim_detail(err.message))
+                    }
                 }
             }
         }
@@ -728,6 +741,7 @@ priv fn run_idle_scenario(
     spec: ProfileSpec,
     daemon_bin: str,
     scratch_root: str,
+    probe: ProbeKind,
 ) -> ScenarioResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let raw: RawData = empty_raw_data()
     let target_name: str = TargetId.as_str(target)
@@ -823,11 +837,13 @@ priv fn run_idle_scenario(
     let root_pid: u64 = launched.pid.to_u64()
     let root_starttime: u64 = launched.starttime
     let expected_plugins: Vec<str> = echo_plugin_names(plugin_count)
-    let probe_res = ready_probe(port, expected_plugins, spec.startup_timeout_ms)
+    let probe_res = ready_probe_selected(probe, port, expected_plugins, spec.startup_timeout_ms)
     match probe_res {
         .Ok(info) => {
-            raw.ready_version = .Some(info.version)
-            raw.ready_build_id = .Some(info.build_id)
+            if info.version.len > 0u64 {
+                raw.ready_version = .Some(info.version)
+                raw.ready_build_id = .Some(info.build_id)
+            }
         }
         .Err(err) => {
             let _ = stop_target(move launched, spec.stop_timeout_ms)
@@ -1062,6 +1078,7 @@ priv fn run_rpc_scenario(
     spec: ProfileSpec,
     daemon_bin: str,
     scratch_root: str,
+    probe: ProbeKind,
 ) -> ScenarioResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let raw: RawData = empty_raw_data()
     let target_name: str = TargetId.as_str(target)
@@ -1136,10 +1153,12 @@ priv fn run_rpc_scenario(
 
     let port: u16 = launched.port
     let expected_plugins: Vec<str> = [ECHO_FIXTURE_PLUGIN]
-    match ready_probe(port, expected_plugins, spec.startup_timeout_ms) {
+    match ready_probe_selected(probe, port, expected_plugins, spec.startup_timeout_ms) {
         .Ok(info) => {
-            raw.ready_version = .Some(info.version)
-            raw.ready_build_id = .Some(info.build_id)
+            if info.version.len > 0u64 {
+                raw.ready_version = .Some(info.version)
+                raw.ready_build_id = .Some(info.build_id)
+            }
         }
         .Err(err) => {
             let _ = stop_target(move launched, spec.stop_timeout_ms)
@@ -1373,7 +1392,8 @@ pub fn execute(
 } {
     let checked: Config = preflight(config)?
     let daemon_bin: str = resolve_daemon_bin()
-    let spec: ProfileSpec = profile_spec(checked.profile)
+    let spec: ProfileSpec = effective_profile_spec(checked.profile, checked.protocol)
+    let probe: ProbeKind = checked.probe
     let scenarios: Vec<Scenario> = selected_scenarios(checked.scenario)
     let results: Vec<ScenarioResult> = []
 
@@ -1384,9 +1404,9 @@ pub fn execute(
         while si < scenarios.len() {
             let scenario: Scenario = scenarios[si]
             let res: ScenarioResult = match scenario {
-                .Startup => run_startup_scenario(target, spec, daemon_bin, scratch_root),
-                .Idle => run_idle_scenario(target, spec, daemon_bin, scratch_root),
-                .Rpc => run_rpc_scenario(target, spec, daemon_bin, scratch_root),
+                .Startup => run_startup_scenario(target, spec, daemon_bin, scratch_root, probe),
+                .Idle => run_idle_scenario(target, spec, daemon_bin, scratch_root, probe),
+                .Rpc => run_rpc_scenario(target, spec, daemon_bin, scratch_root, probe),
             }
             results.push(res)
             si = si + 1u64

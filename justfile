@@ -244,6 +244,41 @@ _website-preview:
 test-website:
     {{ dev }} just _website-deps _website-build _website-test
 
+# Build the Blood static website and its Pagefind search index into website/dist-blood
+# Manual/e2e verification (offline after the build):
+#   just website-blood-build
+#   just website-blood-check   # HTTP-probes the search asset, pagefind.js and index files
+#   just website-blood-serve   # http://127.0.0.1:4322/zerodeck/
+# Pagefind 1.6.0 has no --base-url flag; search.js passes baseUrl /zerodeck/ at runtime.
+[group('website')]
+website-blood-build:
+    {{ dev }} just _website-blood-build _website-blood-search
+
+# Serve the Blood static build locally at http://127.0.0.1:4322/zerodeck/
+[group('website')]
+website-blood-serve:
+    {{ if native == "true" { "node apps/website/serve_dist.mjs" } else { "docker compose run --rm -p 127.0.0.1:${ZERODECK_WEBSITE_BLOOD_PORT:-4322}:4322 dev node apps/website/serve_dist.mjs" } }}
+
+# Build the Blood site + Pagefind index and run the offline HTTP probe (no browser or network)
+[group('website')]
+website-blood-check:
+    {{ dev }} just _website-blood-build _website-blood-search _website-blood-probe
+
+[private]
+_website-blood-build:
+    blood pkg fetch
+    mkdir -p .blood/bin
+    blood build website.main -o .blood/bin/zerodeck-website
+    ./.blood/bin/zerodeck-website website/dist-blood
+
+[private]
+_website-blood-search:
+    tools/website-assets/pagefind.sh --site website/dist-blood --output-subdir pagefind
+
+[private]
+_website-blood-probe:
+    node apps/website/check_search_index.mjs --dir website/dist-blood
+
 # Python worker host tests on one interpreter, in the official python image (e.g. `just py-test-on 3.10`)
 [group('ci')]
 py-test-on version:
@@ -1494,6 +1529,29 @@ _toolchain-sync: _blood-build-release
     playwright="$(sed -n 's/^ARG PLAYWRIGHT_VERSION=//p' Dockerfile)"
     expect "website @playwright/test catalog vs Dockerfile PLAYWRIGHT_VERSION" "${playwright}" \
         "$(sed -n 's/^  "@playwright\/test": \^//p' pnpm-workspace.yaml)"
+    # Pagefind standalone indexer pin: tools/website-assets/pagefind.env is the source for the
+    # Dockerfile toolchain ARGs and the user-space fallback in tools/website-assets/pagefind.sh.
+    pagefind_env="tools/website-assets/pagefind.env"
+    if [[ ! -f "${pagefind_env}" ]]; then
+        echo "error: missing ${pagefind_env}" >&2
+        fail=1
+    else
+        pagefind_version="$(sed -n 's/^PAGEFIND_VERSION=//p' "${pagefind_env}" | head -n1)"
+        pagefind_amd64="$(sed -n 's/^PAGEFIND_SHA256_AMD64=//p' "${pagefind_env}" | head -n1)"
+        pagefind_arm64="$(sed -n 's/^PAGEFIND_SHA256_ARM64=//p' "${pagefind_env}" | head -n1)"
+        expect "Dockerfile PAGEFIND_VERSION vs ${pagefind_env}" "${pagefind_version}" \
+            "$(sed -n 's/^ARG PAGEFIND_VERSION=//p' Dockerfile | head -n1)"
+        expect "Dockerfile PAGEFIND_SHA256_AMD64 vs ${pagefind_env}" "${pagefind_amd64}" \
+            "$(sed -n 's/^ARG PAGEFIND_SHA256_AMD64=//p' Dockerfile | head -n1)"
+        expect "Dockerfile PAGEFIND_SHA256_ARM64 vs ${pagefind_env}" "${pagefind_arm64}" \
+            "$(sed -n 's/^ARG PAGEFIND_SHA256_ARM64=//p' Dockerfile | head -n1)"
+        for digest in "${pagefind_amd64}" "${pagefind_arm64}"; do
+            if [[ ! "${digest}" =~ ^[0-9a-f]{64}$ ]]; then
+                echo "error: ${pagefind_env} has an invalid Pagefind SHA-256 digest: ${digest}" >&2
+                fail=1
+            fi
+        done
+    fi
     # Node.js tarball pin: tools/node-toolchain.env is the source for `scripts/dev` user-space
     # downloads and must match the ARGs checked by the frontend-build stage.
     node_env="tools/node-toolchain.env"
@@ -1548,7 +1606,7 @@ _toolchain-sync: _blood-build-release
             fi
         done < <(sed -nE 's/^FROM[[:space:]]+([^[:space:]]+).*/\1/p' "${df}")
     done
-    [[ "${fail}" -eq 0 ]] && echo "toolchain pins in sync (blood ${blood}, pnpm ${pnpm}, node ${node_version:-missing}, ${ubuntu_main})"
+    [[ "${fail}" -eq 0 ]] && echo "toolchain pins in sync (blood ${blood}, pnpm ${pnpm}, node ${node_version:-missing}, pagefind ${pagefind_version:-missing}, ${ubuntu_main})"
     exit "${fail}"
 
 [private]

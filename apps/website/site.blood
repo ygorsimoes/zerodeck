@@ -343,11 +343,12 @@ priv fn render_doc_page_html(
     toc_html: str,
     markdown_href: str,
     pagination_html: str,
+    search_js_url: str,
     revision: str,
 ) -> str {
-    let out = std.bytes.Bytes.with_capacity(content_html.len() + sidebar_html.len() + toc_html.len() + 4096u64)
+    let out = std.bytes.Bytes.with_capacity(content_html.len() + sidebar_html.len() + toc_html.len() + 6144u64)
     out.push_str("<a class=\"zd-skip-link\" href=\"#zd-main\">Skip to content</a>\n")
-    out.push_str(render_header(SITE_BASE_PATH.clone(), "docs"))
+    out.push_str(render_header(SITE_BASE_PATH.clone(), "docs", search_js_url))
     out.push_str("<div class=\"zd-docs-layout\">\n")
     out.push_str("<details class=\"zd-sidebar-mobile\"><summary class=\"zd-sidebar-mobile-summary\">docs menu</summary>\n")
     out.push_str(sidebar_html.clone())
@@ -555,6 +556,7 @@ pub fn build_site_at(
         SITE_BASE_PATH.clone(),
         revision.clone(),
         binary_budget.clone(),
+        assets.search_js_url.clone(),
     )
     add_site_page(mut site, "/", landing_head, landing_body, true)
 
@@ -565,7 +567,11 @@ pub fn build_site_at(
         true,
         assets.clone(),
     )
-    let not_found_body: str = render_not_found(SITE_BASE_PATH.clone(), revision.clone())
+    let not_found_body: str = render_not_found(
+        SITE_BASE_PATH.clone(),
+        revision.clone(),
+        assets.search_js_url.clone(),
+    )
     add_site_page(mut site, "/404.html", not_found_head, not_found_body, false)
 
     let page_order: Vec<u64> = sorted_page_order(docs.pages.view_of())
@@ -602,6 +608,7 @@ pub fn build_site_at(
             toc_html,
             markdown_href,
             pagination_html,
+            assets.search_js_url.clone(),
             revision.clone(),
         )
         add_site_page(mut site, route, head, doc_body, true)

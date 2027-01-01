@@ -62,6 +62,21 @@ priv fn find_stylesheet_url(html: str) -> Option<str> {
     }
 }
 
+priv fn find_search_script_url(html: str) -> Option<str> {
+    let marker: str = "data-zd-search-script=\""
+    match find_sub(html.clone(), marker.clone(), 0u64) {
+        .Some(pos) => {
+            let start: u64 = pos + marker.len()
+            let end: u64 = start
+            while end < html.len() && html.byte(end) != 34u8 {
+                end += 1u64
+            }
+            .Some(html[start..end].clone())
+        }
+        .None => .None,
+    }
+}
+
 priv fn dir_has_asset(dir: str, prefix: str, suffix: str) -> bool needs { std.sys.Fs } {
     let entries = try {
         std.sys.Fs.list(dir)?
@@ -237,6 +252,7 @@ priv fn write_build_fixture(root: str, quickstart_heading: bool) -> () needs { s
     test_write_file(root.clone(), "apps/website/assets/fonts/ibm-plex-mono-400-latin.woff2", "mono400")?
     test_write_file(root.clone(), "apps/website/assets/fonts/ibm-plex-mono-700-latin.woff2", "mono700")?
     test_write_file(root.clone(), "apps/website/assets/site.css", ":root { --zd-fixture: 1; }\nbody::before { background-image: url(\"data:image/svg+xml,fixture\"); }\n")?
+    test_write_file(root.clone(), "apps/website/assets/search.js", "const PAGEFIND_CONFIG = { bundlePath: \"/zerodeck/pagefind/\", baseUrl: \"/zerodeck/\", script: \"/zerodeck/pagefind/pagefind.js\" };\nasync function init() { const pagefind = await import(PAGEFIND_CONFIG.script); await pagefind.options({ basePath: PAGEFIND_CONFIG.bundlePath, baseUrl: PAGEFIND_CONFIG.baseUrl }); }\n// zd-search-result\n")?
     test_write_file(root.clone(), "docs/README.md", "# Docs\n\n[Steam Deck guide](guides/steamdeck.md)\n")?
     test_write_file(root.clone(), "docs/meta.json", "{\n  \"title\": \"Documentation\",\n  \"pages\": [\"guides\", \"architecture\", \"contributing\", \"security\", \"release\", \"...\"],\n  \"pagesIndex\": \"index\",\n  \"defaultOpen\": true\n}\n")?
     test_write_file(root.clone(), "docs/guides/meta.json", "{\n  \"title\": \"Guides\",\n  \"icon\": \"book-open\",\n  \"defaultOpen\": true,\n  \"pages\": [\"quickstart\", \"development\", \"troubleshooting\", \"steamdeck\", \"...\"]\n}\n")?
@@ -347,6 +363,60 @@ test "fixture build renders every page, sidebar order, links, sitemap, llms, rob
         assert not_found.contains("<html lang=\"en\" data-theme=\"dark\">")
         assert not_found.contains("zd-theme-toggle")
         assert !not_found.contains(" style=")
+    }
+}
+
+test "search dialog markup and hashed lazy script asset are emitted" {
+    provide { std.sys.MemFs } {
+        let root: str = "/zc-search-fixture"
+        let out_dir: str = "/zc-search-out"
+        write_build_fixture(root.clone(), true)?
+        let rep = build_site_at(root.clone(), out_dir.clone(), "rev-test")?
+        assert rep.pages.len() == 13u64
+
+        let docs_index: str = std.sys.Fs.read_text("${out_dir}/docs/index.html")?
+        assert docs_index.contains("data-testid=\"search-trigger\"")
+        assert docs_index.contains("<a class=\"zd-nav-link zd-search-trigger\" href=\"/zerodeck/docs/\"")
+        assert docs_index.contains("aria-haspopup=\"dialog\"")
+        assert docs_index.contains("aria-controls=\"zd-search-dialog\"")
+        assert docs_index.contains(">search</a>")
+        assert docs_index.contains("<dialog id=\"zd-search-dialog\" class=\"zd-search-dialog\" data-zd-search-dialog data-zd-search-script=\"/zerodeck/assets/search.")
+        assert docs_index.contains("aria-labelledby=\"zd-search-title\"")
+        assert docs_index.contains("data-zd-search-input")
+        assert docs_index.contains("data-zd-search-form")
+        assert docs_index.contains("data-zd-search-close")
+        assert docs_index.contains("data-zd-search-status")
+        assert docs_index.contains("aria-live=\"polite\"")
+        assert docs_index.contains("data-zd-search-results")
+        assert docs_index.contains("role=\"listbox\"")
+        assert docs_index.contains("<script>(function(){var loaded=false;")
+
+        let script_url: str = find_search_script_url(docs_index.clone()) ?? "".clone()
+        assert script_url.starts_with("/zerodeck/assets/search.")
+        assert script_url.ends_with(".js")
+        assert dir_has_asset("${out_dir}/assets", "search.".clone(), ".js".clone())
+        let script_rel: str = script_url[10u64..script_url.len()].clone()
+        assert test_exists("${out_dir}/${script_rel}")
+        let script: str = std.sys.Fs.read_text("${out_dir}/${script_rel}")?
+        assert script.contains("/zerodeck/pagefind/pagefind.js")
+        assert script.contains("bundlePath: \"/zerodeck/pagefind/\"")
+        assert script.contains("baseUrl: \"/zerodeck/\"")
+        assert script.contains("pagefind.options")
+        assert script.contains("zd-search-result")
+
+        // Index hygiene: docs articles are indexed; landing, 404, header and footer are excluded.
+        assert docs_index.contains("<article class=\"zd-docs-article\" data-pagefind-body>")
+        assert docs_index.contains("<header class=\"zd-site-header\" data-pagefind-ignore=\"all\">")
+        assert docs_index.contains("<footer class=\"zd-footer\" data-testid=\"site-footer\" data-pagefind-ignore=\"all\">")
+        let landing: str = std.sys.Fs.read_text("${out_dir}/index.html")?
+        assert landing.contains("<main id=\"zd-main\" class=\"zd-landing\" data-pagefind-ignore=\"all\">")
+        assert !landing.contains("data-pagefind-body")
+        assert landing.contains("data-testid=\"search-trigger\"")
+        assert landing.contains("data-zd-search-dialog")
+        let not_found: str = std.sys.Fs.read_text("${out_dir}/404.html")?
+        assert not_found.contains("<main id=\"zd-main\" class=\"zd-not-found\" data-pagefind-ignore=\"all\">")
+        assert !not_found.contains("data-pagefind-body")
+        assert not_found.contains("data-zd-search-dialog")
     }
 }
 
@@ -501,6 +571,8 @@ test "real docs render every meta.json page, rewritten links, sitemap, llms and 
         assert not_found.contains("noindex")
         assert not_found.contains("<html lang=\"en\" data-theme=\"dark\">")
         assert not_found.contains("zd-theme-toggle")
+        assert not_found.contains("data-pagefind-ignore=\"all\"")
+        assert !not_found.contains("data-pagefind-body")
         assert !not_found.contains(" style=")
         assert check_emitted_asset_links(not_found.clone(), out_dir.clone()) >= 1u64
 
@@ -542,10 +614,29 @@ test "real docs render every meta.json page, rewritten links, sitemap, llms and 
         assert landing.contains("/zerodeck/assets/barlow-condensed-700-latin.")
         assert landing.contains("/zerodeck/assets/ibm-plex-mono-400-latin.")
         assert landing.contains("blood-tap")
+        assert landing.contains("data-pagefind-ignore=\"all\"")
+        assert !landing.contains("data-pagefind-body")
+        assert landing.contains("data-testid=\"search-trigger\"")
+        assert landing.contains("data-zd-search-dialog")
         assert !landing.contains(" style=")
         assert check_emitted_asset_links(landing.clone(), out_dir.clone()) >= 6u64
         assert check_emitted_asset_links(index_html.clone(), out_dir.clone()) >= 4u64
         assert check_emitted_asset_links(quickstart.clone(), out_dir.clone()) >= 4u64
+
+        // Real search asset is hashed, emitted, and points at the Pagefind subpath bundle.
+        let search_url: str = find_search_script_url(index_html.clone()) ?? "".clone()
+        assert search_url.starts_with("/zerodeck/assets/search.")
+        assert search_url.ends_with(".js")
+        assert dir_has_asset("${out_dir}/assets", "search.".clone(), ".js".clone())
+        let search_rel: str = search_url[10u64..search_url.len()].clone()
+        let search_script: str = std.sys.Fs.read_text("${out_dir}/${search_rel}")?
+        assert search_script.contains("/zerodeck/pagefind/pagefind.js")
+        assert search_script.contains("bundlePath: \"/zerodeck/pagefind/\"")
+        assert search_script.contains("baseUrl: \"/zerodeck/\"")
+        assert search_script.contains("pagefind.options")
+        assert search_script.contains("ArrowDown")
+        assert search_script.contains("Escape")
+        assert index_html.contains("data-pagefind-body")
 
         // All six shared docs/assets files are copied with content hashes.
         assert dir_has_asset("${out_dir}/assets", "logo.".clone(), ".svg".clone())
@@ -598,6 +689,9 @@ test "real docs render every meta.json page, rewritten links, sitemap, llms and 
         assert css.contains("text-transform: uppercase")
         assert css.contains("letter-spacing: 0.04em")
         assert css.contains("--zd-touch: 2.75rem")
+        assert css.contains(".zd-search-dialog")
+        assert css.contains(".zd-search-result--active")
+        assert css.contains("border-radius: 0;")
         assert !css.contains("__ZD_FONT_")
 
         let _ = try { std.sys.Fs.remove_tree(out_dir)? }

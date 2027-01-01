@@ -102,6 +102,17 @@ test "design tokens meet WCAG AA contrast in dark and light themes" {
     assert dt_contrast("#c1121f", "#f6f1ea") >= 4.5f64
     assert dt_contrast("#f6f1ea", "#c1121f") >= 4.5f64
     assert dt_contrast("#6e6e6e", "#f6f1ea") >= 3.0f64
+
+    // Search dialog elevated surfaces: dark #0c0c0c, light #f0e9df, with >=3:1 control borders.
+    assert dt_contrast("#f2f2f2", "#0c0c0c") >= 4.5f64
+    assert dt_contrast("#e2e2e2", "#0c0c0c") >= 4.5f64
+    assert dt_contrast("#9a9a9a", "#0c0c0c") >= 4.5f64
+    assert dt_contrast("#ff4258", "#0c0c0c") >= 4.5f64
+    assert dt_contrast("#6e6e6e", "#0c0c0c") >= 3.0f64
+    assert dt_contrast("#141013", "#f0e9df") >= 4.5f64
+    assert dt_contrast("#5a544f", "#f0e9df") >= 4.5f64
+    assert dt_contrast("#c1121f", "#f0e9df") >= 4.5f64
+    assert dt_contrast("#6e6e6e", "#f0e9df") >= 3.0f64
 }
 
 test "stylesheet exposes the checked tokens and no microcopy below 0.72rem" {
@@ -124,6 +135,9 @@ test "stylesheet exposes the checked tokens and no microcopy below 0.72rem" {
         assert css.contains(".zd-feature {\n  display: flex;\n  flex-direction: column;")
         assert css.contains("margin-top: auto;")
         assert css.contains(".zd-section-title--why")
+        assert css.contains(".zd-search-dialog")
+        assert css.contains(".zd-search-result--active")
+        assert css.contains("border-radius: 0;")
         match dt_min_rem_font_size(css.clone()) {
             .Some(min_rem) => {
                 assert min_rem >= 72u64

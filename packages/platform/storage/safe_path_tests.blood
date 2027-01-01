@@ -203,6 +203,14 @@ test "opened path read_all accepts exact max_bytes and rejects growth past it" {
     }
 }
 
+test "native fstat and pread retry only EINTR" {
+    assert retry_on_eintr(std.os.EINTR)
+    assert !retry_on_eintr(std.os.EIO)
+    assert !retry_on_eintr(std.os.EINVAL)
+    assert !retry_on_eintr(0i32)
+    assert !retry_on_eintr(0i32 - std.os.EINTR)
+}
+
 test "safe_path open rejects symlinks, symlinked parents, parent traversal, and broken symlink as Io" {
     provide { SafeFsHost, std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/jail/real")?

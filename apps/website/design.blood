@@ -316,7 +316,7 @@ pub fn render_landing(
     push_html_escaped(mut out, quickstart.clone())
     out.push_str("\">quickstart guide →</a></div>\n</div>\n")
 
-    out.push_str("<div class=\"zd-code-block\">\n<div class=\"zd-code-head\"><span>konsole · desktop mode</span><a href=\"")
+    out.push_str("<div class=\"zd-code-block\">\n<div class=\"zd-code-head\"><span>KONSOLE · DESKTOP MODE</span><a href=\"")
     push_html_escaped(mut out, dev_script_url())
     out.push_str("\">scripts/dev</a></div>\n<pre class=\"zd-code-surface\"><code id=\"install-command\" data-testid=\"install-command\">")
     push_html_escaped(mut out, install_cmd.clone())
@@ -326,7 +326,7 @@ pub fn render_landing(
 
     // Download
     out.push_str("<section id=\"download\" class=\"zd-section\" aria-labelledby=\"download-title\">\n<div class=\"zd-container zd-columns\">\n<div class=\"zd-col\">\n")
-    out.push_str("<p class=\"zd-eyebrow\">// download</p>\n<h2 id=\"download-title\">Build from source (pre-release)</h2>\n")
+    out.push_str("<p class=\"zd-eyebrow\">// download</p>\n<h2 id=\"download-title\">Build from source <span class=\"zd-title-tag\">pre-release</span></h2>\n")
     out.push_str("<p class=\"zd-section-lead\">No Blood-era ZeroDeck release archive has been published yet; legacy pre-Blood <code>v0.1.x</code> builds are historical only. Build from <code>main</code> with <code>./scripts/dev</code>, or copy a prebuilt runtime bundle into <code>~/.local/share/zerodeck</code>.</p>\n")
     out.push_str("<p class=\"zd-note\">Stock SteamOS ships neither Docker nor a Blood compiler. Never run <code>steamos-readonly disable</code> or install packages with <code>pacman -S</code>; a main build is not a managed system install.</p>\n")
     out.push_str("<p class=\"zd-budget\">")
@@ -409,21 +409,21 @@ pub fn render_landing(
     })
 
     out.push_str("<section id=\"why-zerodeck\" class=\"zd-section\" aria-labelledby=\"why-title\">\n<div class=\"zd-container\">\n")
-    out.push_str("<p class=\"zd-eyebrow\">// why zerodeck</p>\n<h2 id=\"why-title\">A smaller core, with the guardrails built in.</h2>\n")
-    out.push_str("<p class=\"zd-section-lead\">runs decky plugins on a native blood core, without copying decky loader code.</p>\n")
+    out.push_str("<p class=\"zd-eyebrow\">// why zerodeck</p>\n<h2 id=\"why-title\" class=\"zd-section-title zd-section-title--why\">A smaller core,<br>with the guardrails built&nbsp;in.</h2>\n")
+    out.push_str("<p class=\"zd-section-lead\">Runs Decky plugins on a native Blood core, without copying Decky Loader code.</p>\n")
     out.push_str("<ol class=\"zd-features\">\n")
     for feature in features {
-        out.push_str("<li class=\"zd-feature\"><span class=\"zd-index\">")
+        out.push_str("<li class=\"zd-feature\"><div class=\"zd-feature-head\"><span class=\"zd-index\">")
         push_html_escaped(mut out, feature.index)
-        out.push_str("</span><div class=\"zd-feature-body\"><h3>")
+        out.push_str("</span><h3>")
         push_html_escaped(mut out, feature.title)
-        out.push_str("</h3><p>")
+        out.push_str("</h3></div><p>")
         out.push_str(feature.body)
         out.push_str("</p><a href=\"")
         push_html_escaped(mut out, feature.href)
         out.push_str("\">")
         push_html_escaped(mut out, feature.label)
-        out.push_str(" →</a></div></li>\n")
+        out.push_str(" →</a></li>\n")
     }
     out.push_str("</ol>\n</div>\n</section>\n</main>\n")
     out.push_str(render_footer(base, revision))

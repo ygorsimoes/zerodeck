@@ -406,9 +406,30 @@ priv fn g_rules() -> GraphRuleSet {
     }
 }
 
-/// Checks the static package-graph policy under `root` without invoking `blood map`.
+/// Checks the static package-graph policy and manifest headers under `root` without invoking
+/// `blood map` or matrix hygiene (used by unit tests with small synthetic workspaces).
 priv fn check_graph_files(root: str) -> GraphReport needs { std.sys.Fs } {
-    g_check_root(root)
+    let report: GraphReport = g_check_root(root.clone())
+    if report.no_manifests {
+        return report
+    }
+    for err in g_check_manifest_headers(root) {
+        report.errors.push(err.clone())
+    }
+    report
+}
+
+/// Checks the full CLI graph policy under `root`: static graph, manifest headers and static
+/// matrix hygiene, without invoking the `blood map` cross-check.
+priv fn check_graph_cli_static(root: str) -> GraphReport needs { std.sys.Fs } {
+    let report: GraphReport = check_graph_files(root.clone())
+    if report.no_manifests {
+        return report
+    }
+    for err in check_matrix_hygiene(root) {
+        report.errors.push(err.clone())
+    }
+    report
 }
 
 /// Checks the static package-graph policy under `root_in` and, if `blood` is available,
@@ -421,7 +442,7 @@ priv fn check_graph_with_blood_map(root_in: str) -> GraphReport needs {
     } catch {
         std.sys.IoError { .. } => root_in.clone(),
     }
-    let report: GraphReport = g_check_root(root_abs.clone())
+    let report: GraphReport = check_graph_cli_static(root_abs.clone())
     if report.no_manifests {
         return report
     }

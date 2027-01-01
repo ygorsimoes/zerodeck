@@ -542,6 +542,28 @@ priv fn g_collect_manifest_rels(root_abs: str, mut errors: Vec<str>) -> Vec<str>
     g_sort_paths(manifest_rels)
 }
 
+/// Reports workspace manifests that do not start with a non-empty `///` responsibility header.
+priv fn g_check_manifest_headers(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    let root_abs: str = try {
+        std.sys.Fs.resolve(root.clone())?
+    } catch {
+        std.sys.IoError { .. } => root.clone(),
+    }
+    let manifest_rels: Vec<str> = g_collect_manifest_rels(root_abs.clone(), mut errors)
+    for rel in manifest_rels {
+        match g_read_text(g_join(root_abs.clone(), rel.clone())) {
+            .Err(_) => {}
+            .Ok(text) => {
+                if !gp_manifest_has_header(text) {
+                    errors.push("${rel}: package.blood must start with a '///' responsibility doc header on its first line")
+                }
+            }
+        }
+    }
+    errors
+}
+
 /// Returns package indices sorted by directory path for deterministic map output.
 priv fn g_sorted_package_dir_indices(packages: [GraphPackage]) -> Vec<u64> {
     let idxs: Vec<u64> = []

@@ -39,6 +39,10 @@ priv fn gt_contracts_manifest(test_caps: str, verify_caps: str) -> str {
     "/// contracts: synthetic test package.\nPackage {\n    name: \"contracts\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: ${test_caps}\n    test_deps: [Dep { name: \"verify\", source: .Blood, caps: ${verify_caps} }]\n}\n"
 }
 
+priv fn gt_contracts_manifest_no_header(test_caps: str, verify_caps: str) -> str {
+    "Package {\n    name: \"contracts\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: ${test_caps}\n    test_deps: [Dep { name: \"verify\", source: .Blood, caps: ${verify_caps} }]\n}\n"
+}
+
 priv fn gt_workspace(members: str, extra_grant: str) -> str {
     let tls_io: str = std.text.concat("tls", ".io")
     "Workspace {\n    toolchain: \"0.0.24\"\n    members: ${members}\n    grants: [\n        Grant { source: .Blood, via: [\"http\", \"schedule\"], caps: [.Clock] }\n        Grant { source: .Blood, via: [\"http\", \"${tls_io}\"], caps: [.Fs, .Net] }\n${extra_grant}    ]\n}\n"
@@ -131,6 +135,55 @@ test "graph json emits ok false with errors and map for synthetic cycle" {
         assert std.text.contains(js.clone(), "\"dir\":\"packages/runtime/loop\"")
         assert std.text.contains(js.clone(), "{\"from\":\"loop\",\"to\":\"contracts\"}")
         assert std.text.contains(js.clone(), "{\"from\":\"loop\",\"to\":\"loop\"}")
+    }
+}
+
+test "graph requires a responsibility doc header on every manifest" {
+    provide { std.sys.MemFs } {
+        let td: str = "/zd-policy-graph-header"
+        let root: str = td
+        gt_setup(root.clone())
+        gt_write_file(
+            root.clone(),
+            "packages/contracts/package.blood",
+            gt_contracts_manifest_no_header("[]", "[]"),
+        )
+        let report: GraphReport = check_graph_files(root)
+        assert !report.is_ok()
+        assert gt_errors_contain(
+            report.errors.view_of(),
+            "packages/contracts/package.blood: package.blood must start with a '///' responsibility doc header on its first line",
+        )
+
+        gt_write_file(
+            root.clone(),
+            "packages/contracts/package.blood",
+            "/// \nPackage {\n    name: \"contracts\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n}\n",
+        )
+        let empty_doc: GraphReport = check_graph_files(root)
+        assert !empty_doc.is_ok()
+        assert gt_errors_contain(
+            empty_doc.errors.view_of(),
+            "packages/contracts/package.blood: package.blood must start with a '///' responsibility doc header on its first line",
+        )
+    }
+}
+
+test "graph cli path runs matrix hygiene and fails on stale rows" {
+    provide { std.sys.MemFs } {
+        let td: str = "/zd-policy-graph-cli-hygiene"
+        let root: str = td
+        gt_setup(root.clone())
+        let report: GraphReport = check_graph_cli_static(root)
+        assert !report.is_ok()
+        assert gt_errors_contain(
+            report.errors.view_of(),
+            "allowed_deps row 'packages/lifecycle/activation' has no matching package.blood",
+        )
+        assert gt_errors_contain(
+            report.errors.view_of(),
+            "apps/cli allowed_deps entry 'contracts' is unused by any package.blood dep/test_dep",
+        )
     }
 }
 

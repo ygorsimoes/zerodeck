@@ -9,36 +9,36 @@
 /// Pure domain module (`caps: []`, no sockets, no threads, no real clock, no `needs`).
 namespace replay
 
-/// Wire discriminators for `/ws` messages, matching `packages/contracts/wire.blood`.
+/// Wire discriminators for `/ws` messages, sourced from `packages/contracts/wire.blood`.
 /// Error frame for a rejected or failed request.
-pub const WS_CODE_ERROR: i16 = -1i16
+pub const WS_CODE_ERROR: i16 = contracts.wire.WsCode.wire(.Error)
 /// Client `CALL` request frame; admitted by the replay machine.
-pub const WS_CODE_CALL: i16 = 0i16
+pub const WS_CODE_CALL: i16 = contracts.wire.WsCode.wire(.Call)
 /// Server `REPLY` response frame.
-pub const WS_CODE_REPLY: i16 = 1i16
+pub const WS_CODE_REPLY: i16 = contracts.wire.WsCode.wire(.Reply)
 /// Server `DISCARD` frame telling the client to drop a pending call id.
-pub const WS_CODE_DISCARD: i16 = 2i16
+pub const WS_CODE_DISCARD: i16 = contracts.wire.WsCode.wire(.Discard)
 /// Client acknowledgement that it received a response, evicting matching completed entries.
-pub const WS_CODE_RECEIVED_RESPONSE: i16 = 3i16
+pub const WS_CODE_RECEIVED_RESPONSE: i16 = contracts.wire.WsCode.wire(.ReceivedResponse)
 /// Client state re-synchronization frame; only replay-safe routes may execute from it.
-pub const WS_CODE_FULL_SYNC: i16 = 4i16
+pub const WS_CODE_FULL_SYNC: i16 = contracts.wire.WsCode.wire(.FullSync)
 /// Server event frame.
-pub const WS_CODE_EVENT: i16 = 5i16
+pub const WS_CODE_EVENT: i16 = contracts.wire.WsCode.wire(.Event)
 
-/// Canonical wire error names shared by `/ws` dispatch and replay admission
-/// (`packages/contracts/error.blood`).
+/// Canonical wire error names shared by `/ws` dispatch and replay admission, indexed from
+/// `contracts.error.WIRE_ERROR_CODES` so the contract array is the single source.
 /// Error name for a `FULL_SYNC` outcome that cannot be answered without executing a non-safe route.
-priv const ERR_INDETERMINATE_CALL_OUTCOME: str = "IndeterminateCallOutcome"
+priv const ERR_INDETERMINATE_CALL_OUTCOME: str = contracts.error.WIRE_ERROR_CODES[12]
 /// Error name when the per-connection pending call queue is full.
-priv const ERR_TOO_MANY_PENDING_CALLS: str = "TooManyPendingCalls"
+priv const ERR_TOO_MANY_PENDING_CALLS: str = contracts.error.WIRE_ERROR_CODES[29]
 /// Error name when a queued call's permit wait exceeds its deadline.
-priv const ERR_CALL_TIMEOUT: str = "CallTimeoutError"
+priv const ERR_CALL_TIMEOUT: str = contracts.error.WIRE_ERROR_CODES[6]
 /// Error name for a malformed or absent-required `session` query parameter.
-priv const ERR_INVALID_SESSION: str = "InvalidSession"
+priv const ERR_INVALID_SESSION: str = contracts.error.WIRE_ERROR_CODES[14]
 /// Error name for `args` JSON that fails parsing or canonicalization.
-priv const ERR_INVALID_ARGS_JSON: str = "InvalidArgsJson"
+priv const ERR_INVALID_ARGS_JSON: str = contracts.error.WIRE_ERROR_CODES[13]
 /// Error name for a wire frame whose code is not valid in the inbound direction.
-priv const ERR_UNEXPECTED_MESSAGE_DIRECTION: str = "UnexpectedMessageDirection"
+priv const ERR_UNEXPECTED_MESSAGE_DIRECTION: str = contracts.error.WIRE_ERROR_CODES[30]
 
 /// Exact 8 side-effect-free routes allowed to re-execute on an unrecorded `FULL_SYNC`
 /// (matching `packages/contracts/routes.blood`).

@@ -1,10 +1,11 @@
 /// Pure HTTP loopback/auth helper predicates shared by `gateway_http` and `gateway_fetch`.
 ///
 /// Implements the pure auth/Host/path predicates without depending on `pkg/http`, sockets, or
-/// capabilities (`caps: []`).
+/// capabilities (`caps: []`). Protocol constants come from `contracts.routes`.
 Package {
     name: "http_policy"
     version: "0.1.0"
     caps: []
+    deps: [Dep { name: "contracts", caps: [] }]
     test_caps: []
 }

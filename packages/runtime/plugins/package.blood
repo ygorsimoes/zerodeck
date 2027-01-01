@@ -3,5 +3,6 @@ Package {
     name: "plugins"
     version: "0.1.0"
     caps: []
+    deps: [Dep { name: "contracts", caps: [] }]
     test_caps: []
 }

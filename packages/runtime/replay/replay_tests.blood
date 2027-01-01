@@ -33,6 +33,42 @@ fn must_key(scope: SyncScope, id: u64, route: str, args_json: str) -> DedupKey {
     }
 }
 
+// --- Contracts parity ---
+
+test "replay WS codes and wire error names match contracts" {
+    assert WS_CODE_ERROR == contracts.wire.WsCode.wire(.Error)
+    assert WS_CODE_CALL == contracts.wire.WsCode.wire(.Call)
+    assert WS_CODE_REPLY == contracts.wire.WsCode.wire(.Reply)
+    assert WS_CODE_DISCARD == contracts.wire.WsCode.wire(.Discard)
+    assert WS_CODE_RECEIVED_RESPONSE == contracts.wire.WsCode.wire(.ReceivedResponse)
+    assert WS_CODE_FULL_SYNC == contracts.wire.WsCode.wire(.FullSync)
+    assert WS_CODE_EVENT == contracts.wire.WsCode.wire(.Event)
+
+    let indeterminate: IndeterminateReason = .IndeterminateCallOutcome
+    let too_many: IndeterminateReason = .TooManyPendingCalls
+    let timeout: IndeterminateReason = .CallTimeoutError
+    let invalid_session: IndeterminateReason = .InvalidSession
+    let invalid_args: IndeterminateReason = .InvalidArgsJson
+    let direction: IndeterminateReason = .UnexpectedMessageDirection { code: WS_CODE_CALL }
+    assert indeterminate.error_name() == "IndeterminateCallOutcome"
+    assert too_many.error_name() == "TooManyPendingCalls"
+    assert timeout.error_name() == "CallTimeoutError"
+    assert invalid_session.error_name() == "InvalidSession"
+    assert invalid_args.error_name() == "InvalidArgsJson"
+    assert direction.error_name() == "UnexpectedMessageDirection"
+    for code in contracts.error.WIRE_ERROR_CODES {
+        // Every code emitted by replay must exist in the contract list; prove membership by
+        // checking the six names above against the shared contract table.
+        assert contracts.error.is_wire_error_code(code)
+    }
+    assert contracts.error.is_wire_error_code(indeterminate.error_name())
+    assert contracts.error.is_wire_error_code(too_many.error_name())
+    assert contracts.error.is_wire_error_code(timeout.error_name())
+    assert contracts.error.is_wire_error_code(invalid_session.error_name())
+    assert contracts.error.is_wire_error_code(invalid_args.error_name())
+    assert contracts.error.is_wire_error_code(direction.error_name())
+}
+
 // --- Session scope validation (`scope.blood`) ---
 
 test "parse_session_param accepts legacy and valid ASCII/hyphen ids and rejects invalid values" {

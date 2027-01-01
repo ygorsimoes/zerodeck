@@ -313,14 +313,209 @@ test "traversal tokens are rejected with 403" {
     }
 }
 
-test "tokens_match is exact and log redaction hides auth token" {
-    assert tokens_match("abc-123", "abc-123")
-    assert !tokens_match("abc-123", "abc-124")
-    assert !tokens_match("abc-123", "abc-1234")
-    assert !tokens_match("", "abc")
-    assert tokens_match("", "")
+test "loopback Host forms agree between http_policy and gateway_http authorization" {
+    let token = "super-secret-token-xyz"
+    let good: [str; 9] = [
+        "localhost",
+        "LOCALHOST",
+        "LocalHost:1337",
+        "127.0.0.1",
+        "127.0.0.2",
+        "127.255.255.254:8080",
+        "[::1]",
+        "[::1]:1337",
+        "localhost:65535",
+    ]
+    let bad: [str; 16] = [
+        "0.0.0.0",
+        "128.0.0.1",
+        "127.0.0.01",
+        "127.0.0",
+        "127.0.0.1.1",
+        "256.0.0.1",
+        "127.0.0.1:",
+        "127.0.0.1:abc",
+        "localhost:12x",
+        "example.com",
+        "localhost.evil",
+        "127.0.0.1.nip.io",
+        "[::2]",
+        "[::1]extra",
+        "[::ffff:127.0.0.1]",
+        "::1",
+    ]
+    provide { QueryAuthProbeApp(token, true) } {
+        for host in good {
+            assert http_policy.is_loopback_host(host)
+            let headers = "Host: ${host}\r\nX-Decky-Auth: ${token}"
+            let resp = http.call(.Get, "/readyz", headers)
+            assert resp.status == 200u16
+        }
+        for host in bad {
+            assert !http_policy.is_loopback_host(host)
+            let headers = "Host: ${host}\r\nX-Decky-Auth: ${token}"
+            let resp = http.call(.Get, "/readyz", headers)
+            // Syntax-valid non-loopback hosts reach the Host guard (403); malformed Host values
+            // are refused earlier by the HTTP parser (400).
+            assert resp.status == 403u16 || resp.status == 400u16
+        }
+    }
+}
 
-    let redacted = redacted_target("/ws?foo=1&auth=super-secret-token-xyz&bar=2")
+test "path traversal forms agree between http_policy and gateway_http authorization" {
+    let token = "super-secret-token-xyz"
+    let safe: [str; 6] = [
+        "/readyz",
+        "/ws",
+        "/fetch",
+        "/plugins/a.b/main.py",
+        "/a..b/c",
+        "/x%2ey",
+    ]
+    let hostile: [str; 11] = [
+        "/plugins/../secret",
+        "/..",
+        "/a/%2e%2e/b",
+        "/a/%2E%2E/b",
+        "/a/%5cb",
+        "/a/%5Cb",
+        "/a/%00b",
+        "/%2e%2e",
+        "/readyz/%2e%2e/auth/token",
+        "/readyz/%5cfoo",
+        "/readyz/%00bad",
+    ]
+    provide { QueryAuthProbeApp(token, true) } {
+        for path in safe {
+            assert !http_policy.has_unsafe_path_tokens(path)
+            let resp = http.call(.Get, path, "X-Decky-Auth: ${token}")
+            assert resp.status == 200u16
+        }
+        for path in hostile {
+            assert http_policy.has_unsafe_path_tokens(path)
+            let resp = http.call(.Get, path, "X-Decky-Auth: ${token}")
+            assert resp.status == 403u16
+        }
+        // A raw backslash is rejected by the HTTP wire parser (400) before routing, while the
+        // shared path policy still classifies it as unsafe.
+        assert http_policy.has_unsafe_path_tokens("/a\\b")
+        assert http.call(.Get, "/a\\b", "X-Decky-Auth: ${token}").status == 400u16
+    }
+}
+
+test "query auth and token comparison agree between http_policy and gateway_http" {
+    let token = "super-secret-token-xyz"
+    let query_paths: [str; 2] = ["/ws", "/fetch"]
+    let non_query_paths: [str; 5] = [
+        "/readyz",
+        "/healthz",
+        "/auth/token",
+        "/ws/extra",
+        "/fetch/extra",
+    ]
+    let query_gated_paths: [str; 3] = ["/readyz", "/ws/extra", "/fetch/extra"]
+    for path in query_paths {
+        assert http_policy.is_query_auth_path(path)
+        assert is_query_auth_path(path)
+    }
+    for path in non_query_paths {
+        assert !http_policy.is_query_auth_path(path)
+        assert !is_query_auth_path(path)
+    }
+    provide { QueryAuthProbeApp(token, true) } {
+        for path in query_paths {
+            let target = "${path}?auth=${token}"
+            assert http.call(.Get, target).status == 200u16
+        }
+        for path in query_gated_paths {
+            let target = "${path}?auth=${token}"
+            assert http.call(.Get, target).status == 403u16
+        }
+    }
+    provide { QueryAuthProbeApp(token, false) } {
+        for path in query_paths {
+            let target = "${path}?auth=${token}"
+            assert http.call(.Get, target).status == 403u16
+        }
+    }
+
+    let expected_token = "abc-123"
+    let provided_wrong: [str; 5] = ["abc-124", "abc-1234", "ABC-123", "abc-12", "token-0000"]
+    assert http_policy.tokens_match("abc-123", expected_token)
+    assert http_policy.tokens_match("", "")
+    assert !http_policy.tokens_match("", "abc-123")
+    assert !http_policy.tokens_match("abc-123", "")
+    for provided in provided_wrong {
+        assert !http_policy.tokens_match(provided, expected_token)
+    }
+    provide { QueryAuthProbeApp(expected_token, true) } {
+        assert http.call(.Get, "/readyz", "X-Decky-Auth: abc-123").status == 200u16
+        assert http.call(.Get, "/ws?auth=abc-123").status == 200u16
+        assert http.call(.Get, "/fetch?auth=abc-123").status == 200u16
+        for provided in provided_wrong {
+            let headers = "X-Decky-Auth: ${provided}"
+            assert http.call(.Get, "/readyz", headers).status == 403u16
+            let target = "/ws?auth=${provided}"
+            assert http.call(.Get, target).status == 403u16
+        }
+    }
+}
+
+test "gateway and http_policy auth constants match contracts.routes" {
+    assert http_policy.STEAM_ORIGIN == contracts.routes.CORS_ORIGIN
+    assert http_policy.AUTH_HEADER == contracts.routes.AUTH_TOKEN_HEADER
+    assert http_policy.AUTH_TOKEN_QUERY == contracts.routes.AUTH_TOKEN_QUERY
+    assert http_policy.CAPABILITIES_HEADER == contracts.routes.CAPABILITIES_HEADER
+    assert http_policy.CAPABILITIES_VALUE == contracts.routes.CAPABILITIES
+    assert STEAM_ORIGIN == contracts.routes.CORS_ORIGIN
+    assert AUTH_HEADER == contracts.routes.AUTH_TOKEN_HEADER
+    assert CAPABILITIES_HEADER == contracts.routes.CAPABILITIES_HEADER
+    assert CAPABILITIES_VALUE == contracts.routes.CAPABILITIES
+}
+
+test "query extraction and redaction agree between http_policy and gateway_http" {
+    let queries: [str; 9] = [
+        "a=1&auth=token&b=2",
+        "auth=tok",
+        "auth=",
+        "auth",
+        "author=value",
+        "x=auth&auth=tok",
+        "auth=%74ok",
+        "",
+        "a=1&auth=tok&auth=later",
+    ]
+    for query in queries {
+        assert query_param(query, "auth") == http_policy.query_param(query, "auth")
+        assert query_param(query, "auth") == http_policy.query_auth_token(query)
+    }
+    assert query_param("x=1&session=abc", "session") == http_policy.query_param("x=1&session=abc", "session")
+    assert query_param("x=1&session=abc", "session") == .Some("abc")
+
+    let targets: [str; 6] = [
+        "/ws?auth=secret",
+        "/fetch?a=1&auth=secret&b=2",
+        "/ws?auth=one&auth=two",
+        "/ws?author=visible",
+        "/healthz",
+        "/readyz?x=y",
+    ]
+    for target in targets {
+        let redacted = http_policy.redacted_target(target)
+        let expected = "GET ${redacted} -> 200"
+        let line = format_request_log(.Get, target, 200u16)
+        assert line == expected
+    }
+}
+
+test "tokens_match is exact and log redaction hides auth token" {
+    assert http_policy.tokens_match("abc-123", "abc-123")
+    assert !http_policy.tokens_match("abc-123", "abc-124")
+    assert !http_policy.tokens_match("abc-123", "abc-1234")
+    assert !http_policy.tokens_match("", "abc")
+    assert http_policy.tokens_match("", "")
+
+    let redacted = http_policy.redacted_target("/ws?foo=1&auth=super-secret-token-xyz&bar=2")
     assert redacted == "/ws?foo=1&auth=[redacted]&bar=2"
     assert !redacted.contains("super-secret-token-xyz")
 

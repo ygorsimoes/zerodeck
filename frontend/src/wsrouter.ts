@@ -87,7 +87,7 @@ export interface ConnectionMonitor {
 }
 
 /** Page-to-daemon RPC call frame; `args` are already serialized and frozen. */
-export interface CallMessage {
+interface CallMessage {
   type: typeof MessageType.Call;
   args: unknown[];
   route: string;
@@ -95,39 +95,39 @@ export interface CallMessage {
 }
 
 /** Daemon reply frame that settles one pending call with its result. */
-export interface ReplyMessage {
+interface ReplyMessage {
   type: typeof MessageType.Reply;
   result: unknown;
   id: number;
 }
 
 /** Daemon frame confirming a call will never be answered. */
-export interface DiscardMessage {
+interface DiscardMessage {
   type: typeof MessageType.Discard;
   id: number;
 }
 
 /** Acknowledgement that a reply/error/discard was received so the daemon can evict its entry. */
-export interface ReceivedResponseMessage {
+interface ReceivedResponseMessage {
   type: typeof MessageType.ReceivedResponse;
   id: number;
 }
 
 /** Replay frame sent after reconnect; empty unless the daemon advertised at-most-once replay. */
-export interface FullSyncMessage {
+interface FullSyncMessage {
   type: typeof MessageType.FullSync;
   messages: CallMessage[];
 }
 
 /** Daemon error frame carrying the backend error name, message and optional traceback. */
-export interface ErrorMessage {
+interface ErrorMessage {
   type: typeof MessageType.Error;
   error: { name: string; error: string; traceback: string | null };
   id: number;
 }
 
 /** Daemon-pushed event frame delivered to listeners registered for `event`. */
-export interface EventMessage {
+interface EventMessage {
   type: typeof MessageType.Event;
   event: string;
   args: unknown[];
@@ -372,7 +372,7 @@ const DEFAULT_RECONNECT_JITTER_RATIO = 0.2;
  * Per-route page deadlines. Every deadline stays above the daemon's own budget so the server can
  * answer before the client aborts and turns a slow reply into an indeterminate outcome.
  */
-export const DEFAULT_ROUTE_TIMEOUTS_MS: Record<string, number> = {
+const DEFAULT_ROUTE_TIMEOUTS_MS: Record<string, number> = {
   'loader/install_plugin': DEFAULT_ADMIN_CALL_TIMEOUT_MS,
   'utilities/install_plugin': DEFAULT_ADMIN_CALL_TIMEOUT_MS,
   'loader/uninstall_plugin': DEFAULT_ADMIN_CALL_TIMEOUT_MS,

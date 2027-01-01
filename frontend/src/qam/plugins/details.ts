@@ -10,7 +10,7 @@ import { PanelBoundary } from '../boundary.ts';
 import type { QamHealthEntry, QamPluginEntry, QamViewProps } from '../view.ts';
 
 /** Formats a worker sample for the panel; `null` when the platform exposes no metrics. */
-export function formatHealth(entry: QamHealthEntry | undefined): string | null {
+function formatHealth(entry: QamHealthEntry | undefined): string | null {
   if (!entry) return null;
   const parts: string[] = [];
   if (typeof entry.rss_bytes === 'number') {

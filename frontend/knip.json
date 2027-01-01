@@ -1,0 +1,30 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "entry": [
+    "src/index.ts",
+    "src/bootstrap.ts",
+    "src/fallback.ts",
+    "src/ui/index.ts",
+    "tests/**/*.test.{ts,tsx}",
+    "e2e/**/*.ts",
+    "scripts/**/*.{ts,mjs,js}",
+    "vite.config.ts",
+    "vite.e2e.config.ts",
+    "playwright.config.ts"
+  ],
+  "project": [
+    "src/**/*.{ts,tsx}",
+    "tests/**/*.{ts,tsx}",
+    "e2e/**/*.ts",
+    "scripts/**/*.{ts,mjs,js}"
+  ],
+  "ignoreIssues": {
+    "src/protocol/generated/**": ["exports", "types", "enumMembers", "namespaceMembers"],
+    "src/steam/contract.ts": ["exports", "types"],
+    "src/decky/**": ["exports", "types"]
+  },
+  "rules": {
+    // The pnpm catalog lives in ../pnpm-workspace.yaml, outside this frontend-scoped Knip run.
+    "catalogReferences": "off"
+  }
+}

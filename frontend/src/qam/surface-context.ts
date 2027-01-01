@@ -20,11 +20,6 @@ export function setSurfaceContext(context: QamContext | null): void {
   current = context;
 }
 
-/** Returns the currently mounted visible surface, if any. */
-export function surfaceContext(): QamContext | null {
-  return current;
-}
-
 /** Document that owns panel/plugin DOM, falling back to the current global document. */
 export function surfaceDocument(): Document {
   return current?.document ?? globalThis.document;

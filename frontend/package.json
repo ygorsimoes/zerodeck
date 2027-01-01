@@ -16,7 +16,9 @@
     "format:check": "vp fmt --check",
     "check": "vp check",
     "test": "vp test",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "unused": "knip --no-gitignore --no-config-hints",
+    "arch": "depcruise --config .dependency-cruiser.cjs src"
   },
   "devDependencies": {
     "@playwright/test": "catalog:",
@@ -24,7 +26,9 @@
     "@types/node": "catalog:",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.1.0",
+    "dependency-cruiser": "18.9.1",
     "jsdom": "^31.3.0",
+    "knip": "6.59.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "typescript": "catalog:",

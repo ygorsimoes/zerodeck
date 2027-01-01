@@ -1,7 +1,7 @@
 /** Detects the UI runtime without executing modules or mutating the page. */
 
 /** UI module runtime detected in the Steam page. */
-export type SteamRuntimeKind = 'webpack' | 'vite' | 'esm' | 'unknown';
+type SteamRuntimeKind = 'webpack' | 'vite' | 'esm' | 'unknown';
 
 /** Detected runtime kind plus the signals that identified it. */
 export interface SteamRuntime {

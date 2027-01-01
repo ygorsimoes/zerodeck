@@ -209,10 +209,10 @@ check-python:
 audit-deps:
     {{ dev }} just _audit-deps
 
-# Frontend: biome, tsc, build, tests (isolated install for CI jobs)
+# Frontend: oxlint, oxfmt, tsc, build, tests (isolated install for CI jobs)
 [group('ci')]
 check-frontend:
-    {{ dev }} just _fe-deps-filtered _fe-lint _fe-build _fe-build-e2e _fe-test
+    {{ dev }} just _fe-deps-filtered _fe-lint _fe-fmt-check _fe-build _fe-build-e2e _fe-test
 
 # Website: biome, Blood static build, Pagefind index, dist checks, unit and Playwright tests
 [group('ci')]
@@ -1217,11 +1217,12 @@ _check-runtime tag image:
 # ─── Implementations (run where the public recipe decided: container or native) ─────────────────
 
 [private]
-_check: _blood-lint _blood-test _dto-check _blood-build _release-security-check _docs-links _py-lint _py-test _deps _fe-lint _fe-build _fe-build-e2e _fe-test _website-lint _website-check _website-test _release-script-checks
+_check: _blood-lint _blood-test _dto-check _blood-build _release-security-check _docs-links _py-lint _py-test _deps _fe-lint _fe-fmt-check _fe-build _fe-build-e2e _fe-test _website-lint _website-check _website-test _release-script-checks
 
 [private]
 _fmt: _deps
-    pnpm exec biome format --write frontend website
+    pnpm --dir frontend format
+    pnpm exec biome format --write website
 
 [private]
 _shellcheck:
@@ -1613,7 +1614,7 @@ _deps:
 
 [private]
 _fe-deps-filtered:
-    pnpm install --frozen-lockfile --filter @zerodeck/frontend... --filter ".>@biomejs/biome" --config.confirmModulesPurge=false
+    pnpm install --frozen-lockfile --filter @zerodeck/frontend... --config.confirmModulesPurge=false
 
 [private]
 _website-deps:
@@ -1623,6 +1624,10 @@ _website-deps:
 _fe-lint:
     pnpm --dir frontend lint
     pnpm --dir frontend typecheck
+
+[private]
+_fe-fmt-check:
+    pnpm --dir frontend format:check
 
 [private]
 _website-lint:
@@ -1651,7 +1656,7 @@ _browser-smoke base: _bench-build
 
 [private]
 _fe-test:
-    node --test frontend/tests/
+    pnpm --dir frontend test
 
 [private]
 _qam-probe *args:

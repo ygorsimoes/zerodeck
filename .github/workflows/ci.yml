@@ -182,7 +182,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/dev-image
-      - name: biome, tsc, build, tests
+      - name: oxlint, oxfmt, tsc, build, tests
         run: just check-frontend
       - name: Production dependency audit (high/critical)
         run: just audit-deps

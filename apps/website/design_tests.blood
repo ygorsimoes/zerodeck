@@ -86,15 +86,15 @@ priv fn dt_min_rem_font_size(css: str) -> Option<u64> {
 }
 
 test "design tokens meet WCAG AA contrast in dark and light themes" {
-    // Dark: body/fg/muted/accent/stamp and a >=3:1 control border.
-    assert dt_contrast("#9a9a9a", "#0a0a0a") >= 5.0f64
+    // Dark: body/fg/muted/accent/stamp and a >=3:1 control border (handover muted #b3b3b3).
+    assert dt_contrast("#b3b3b3", "#0a0a0a") >= 5.0f64
     assert dt_contrast("#8a8a8a", "#0a0a0a") >= 4.5f64
     assert dt_contrast("#f2f2f2", "#0a0a0a") >= 4.5f64
     assert dt_contrast("#e2e2e2", "#0a0a0a") >= 4.5f64
     assert dt_contrast("#ff4258", "#0a0a0a") >= 4.5f64
     assert dt_contrast("#ffffff", "#dc1f3a") >= 4.5f64
     assert dt_contrast("#6e6e6e", "#0a0a0a") >= 3.0f64
-    assert dt_contrast("#9a9a9a", "#090909") >= 4.5f64
+    assert dt_contrast("#b3b3b3", "#090909") >= 4.5f64
 
     // Light: body/fg/muted/accent/stamp and a >=3:1 control border.
     assert dt_contrast("#141013", "#f6f1ea") >= 4.5f64
@@ -106,7 +106,7 @@ test "design tokens meet WCAG AA contrast in dark and light themes" {
     // Search dialog elevated surfaces: dark #0c0c0c, light #f0e9df, with >=3:1 control borders.
     assert dt_contrast("#f2f2f2", "#0c0c0c") >= 4.5f64
     assert dt_contrast("#e2e2e2", "#0c0c0c") >= 4.5f64
-    assert dt_contrast("#9a9a9a", "#0c0c0c") >= 4.5f64
+    assert dt_contrast("#b3b3b3", "#0c0c0c") >= 4.5f64
     assert dt_contrast("#ff4258", "#0c0c0c") >= 4.5f64
     assert dt_contrast("#6e6e6e", "#0c0c0c") >= 3.0f64
     assert dt_contrast("#141013", "#f0e9df") >= 4.5f64
@@ -121,8 +121,10 @@ test "stylesheet exposes the checked tokens and no microcopy below 0.72rem" {
         assert css.contains("--zd-bg: #0a0a0a;")
         assert css.contains("--zd-fg: #f2f2f2;")
         assert css.contains("--zd-body: #e2e2e2;")
-        assert css.contains("--zd-muted: #9a9a9a;")
-        assert css.contains("--zd-border: #2c2c2c;")
+        assert css.contains("--zd-muted: #b3b3b3;")
+        assert css.contains("--zd-border: #242424;")
+        assert !css.contains("#9a9a9a")
+        assert !css.contains("#2c2c2c")
         assert css.contains("--zd-control-border: #6e6e6e;")
         assert css.contains("--zd-accent: #ff4258;")
         assert css.contains("--zd-deep: #dc1f3a;")

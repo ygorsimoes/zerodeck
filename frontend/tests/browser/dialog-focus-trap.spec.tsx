@@ -112,7 +112,12 @@ test('opening focuses the dialog itself when no control is focusable', async () 
 
 test('Tab and Shift+Tab wrap while skipping unavailable controls', async () => {
   const screen = await renderZd(
-    <Dialog open={true} title="Focus trap controls" onClose={() => {}}>
+    <Dialog
+      open={true}
+      title="Focus trap controls"
+      onClose={() => {}}
+      actions={<Button data-testid="done">Done</Button>}
+    >
       <Button data-testid="first">First action</Button>
       <button type="button" disabled data-testid="disabled">
         Disabled
@@ -133,13 +138,18 @@ test('Tab and Shift+Tab wrap while skipping unavailable controls', async () => {
   await assert.visible(screen.getByRole('dialog', { name: 'Focus trap controls' }));
   const first = requireElement<HTMLButtonElement>(screen.container, '[data-testid="first"]');
   const last = requireElement<HTMLButtonElement>(screen.container, '[data-testid="last"]');
+  const done = requireElement<HTMLButtonElement>(screen.container, '[data-testid="done"]');
   assert.equal(document.activeElement, first);
 
   await userEvent.keyboard('{Tab}');
   assert.equal(document.activeElement, last);
   await userEvent.keyboard('{Tab}');
+  assert.equal(document.activeElement, done);
+  await userEvent.keyboard('{Tab}');
   assert.equal(document.activeElement, first);
 
+  await userEvent.keyboard('{Shift>}{Tab}{/Shift}');
+  assert.equal(document.activeElement, done);
   await userEvent.keyboard('{Shift>}{Tab}{/Shift}');
   assert.equal(document.activeElement, last);
   await userEvent.keyboard('{Shift>}{Tab}{/Shift}');

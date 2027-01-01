@@ -4,8 +4,11 @@ import assert from 'node:assert/strict';
 import { test } from 'vite-plus/test';
 
 import { JSDOM } from 'jsdom';
+import { act, type ComponentType, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
 
 import { createLoaderApi, installDeckyApi, type RouterLike } from '../src/decky/api.ts';
+import { DFL, showModal } from '../src/decky/dfl.ts';
 import { PluginLoader, type PluginSummary } from '../src/decky/plugin-loader.ts';
 import { cancelActivePickers, openFilePicker } from '../src/qam/file-picker.ts';
 
@@ -531,5 +534,37 @@ test('unload cancels its unpublished picker without touching another owner', asy
   } finally {
     cancelActivePickers();
     await otherPromise;
+  }
+});
+
+test('releasing a plugin attempt closes its dangling DFL modal host', async () => {
+  const scope = globalThis as Record<string, unknown>;
+  const previousReactDom = scope.SP_REACTDOM;
+  const previousActEnvironment = scope.IS_REACT_ACT_ENVIRONMENT;
+  scope.SP_REACTDOM = { createRoot };
+  scope.IS_REACT_ACT_ENVIRONMENT = true;
+  try {
+    const loader = new PluginLoader({
+      origin: 'http://127.0.0.1:1337',
+      router: new FakeRouter(),
+      getToken: () => 'tok',
+      importModule: async () => ({ default: () => ({ content: 'ok' }) }),
+    });
+    await loader.sync([summary({ name: 'ModalOwner' })]);
+    const ModalRoot = DFL.ModalRoot as ComponentType<Record<string, unknown>>;
+    await act(async () => {
+      showModal(createElement(ModalRoot, null, createElement('button', null, 'Plugin action')));
+    });
+    assert.ok(document.querySelector('.zerodeck-modal-host'));
+
+    await act(async () => {
+      loader.unload('ModalOwner');
+    });
+    assert.equal(document.querySelector('.zerodeck-modal-host'), null);
+  } finally {
+    if (previousReactDom === undefined) delete scope.SP_REACTDOM;
+    else scope.SP_REACTDOM = previousReactDom;
+    if (previousActEnvironment === undefined) delete scope.IS_REACT_ACT_ENVIRONMENT;
+    else scope.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment;
   }
 });

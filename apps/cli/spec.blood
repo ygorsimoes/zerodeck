@@ -3,7 +3,8 @@
 /// Serves as the single source of truth for argument parsing (`parser.blood`) and
 /// generated Bash/Zsh/Fish shell completions (`completions.blood`). Help layout
 /// remains pinned in `render.blood` so the exact operator help contract stays
-/// byte-identical.
+/// byte-identical; `parity_tests.blood` checks every subcommand and alias declared
+/// here against `HelpTarget`, root help and the static Elvish/PowerShell data.
 namespace zerodeck_cli
 
 priv fn spec_flag(

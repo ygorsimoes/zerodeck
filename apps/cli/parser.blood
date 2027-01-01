@@ -357,11 +357,7 @@ priv fn decode_subcommand(
             let target_name = topics[0u64]
             match HelpTarget.parse(target_name) {
                 .Some(target) => .Ok(.Help { flags, target }),
-                .None => if target_name == "help" {
-                    .Ok(.Help { flags, target: .Root })
-                } else {
-                    .Err(unknown_subcommand_error(target_name, .None))
-                },
+                .None => .Err(unknown_subcommand_error(target_name, .None)),
             }
         }
         "qam" => {

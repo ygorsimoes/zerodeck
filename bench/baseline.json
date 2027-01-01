@@ -1,0 +1,296 @@
+{
+  "schema_version": 2,
+  "protocol_version": 2,
+  "probe": "common-v1",
+  "commit": "c62915233542cca2a0841b65011d74545a28f0a9",
+  "date": "2027-01-01T06:16:42Z",
+  "measurement_tier": "exploratory",
+  "runner": {
+    "class": "local-docker",
+    "os": "Ubuntu 26.04.1 LTS",
+    "kernel": "7.0.0-48-generic",
+    "arch": "x86_64",
+    "cpus": 2,
+    "mem_total_kib": 8126108,
+    "noise_floor_cv": null
+  },
+  "runner_classes": {
+    "local-docker": {
+      "description": "Local dev container on this host (transparent huge pages in madvise mode); default baseline measurement.",
+      "calibrated_from": "local quick protocol v2 common-probe run on pinned zerodeck-blood-dev:0.0.30, commit c629152, 2027-01-01",
+      "metrics": {
+        "pss_kib_p50": {
+          "median": 25380,
+          "min": 25336,
+          "max": 25620,
+          "cv": 0.003,
+          "n": 16,
+          "stability": "ok"
+        },
+        "pss_kib_max": {
+          "median": 25620,
+          "min": 25620,
+          "max": 25620,
+          "cv": 0.0,
+          "n": 1,
+          "stability": "ok"
+        }
+      }
+    },
+    "github-ubuntu-latest": {
+      "description": "GitHub-hosted ubuntu-latest runner (kernel transparent huge pages in always mode pad anonymous RSS); memory-only override.",
+      "calibrated_from": "GitHub Actions blood job on ubuntu-latest at commit 0e9a67d: pss_kib_p50 and pss_kib_max measured 29634 KiB (all 16 idle samples identical)",
+      "metrics": {
+        "pss_kib_p50": {
+          "median": 29634,
+          "min": 29634,
+          "max": 29634,
+          "cv": 0.0,
+          "n": 16,
+          "stability": "ok"
+        },
+        "pss_kib_max": {
+          "median": 29634,
+          "min": 29634,
+          "max": 29634,
+          "cv": 0.0,
+          "n": 1,
+          "stability": "ok"
+        }
+      }
+    }
+  },
+  "toolchain": {
+    "zerodeck_version": "0.1.0",
+    "blood_version": "blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)",
+    "build_flags": "--release --opt z"
+  },
+  "rivals": [],
+  "metrics": [
+    {
+      "id": "binary_bytes",
+      "group": "size",
+      "label": "daemon binary",
+      "unit": "bytes",
+      "direction": "lower_is_better",
+      "fairness_note": "zerodeckd uses system Python for plugins; Decky PluginLoader bundles CPython via PyInstaller.",
+      "median": 1994824,
+      "min": 1994824,
+      "max": 1994824,
+      "cv": 0.0,
+      "n": 1,
+      "stability": "ok",
+      "zerodeck": {
+        "median": 1994824,
+        "min": 1994824,
+        "max": 1994824,
+        "cv": 0.0,
+        "n": 1,
+        "stability": "ok"
+      }
+    },
+    {
+      "id": "startup_ms_p50",
+      "group": "timing",
+      "label": "cold start to ready (median)",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "fairness_note": "",
+      "median": 27.02,
+      "min": 21.23,
+      "max": 38.66,
+      "cv": 0.1873,
+      "n": 9,
+      "stability": "ok",
+      "zerodeck": {
+        "median": 27.02,
+        "min": 21.23,
+        "max": 38.66,
+        "cv": 0.1873,
+        "n": 9,
+        "stability": "ok"
+      }
+    },
+    {
+      "id": "pss_kib_p50",
+      "group": "memory",
+      "label": "idle PSS (median)",
+      "unit": "KiB",
+      "direction": "lower_is_better",
+      "fairness_note": "",
+      "median": 25380,
+      "min": 25336,
+      "max": 25620,
+      "cv": 0.003,
+      "n": 16,
+      "stability": "ok",
+      "zerodeck": {
+        "median": 25380,
+        "min": 25336,
+        "max": 25620,
+        "cv": 0.003,
+        "n": 16,
+        "stability": "ok"
+      }
+    },
+    {
+      "id": "pss_kib_max",
+      "group": "memory",
+      "label": "idle PSS (max)",
+      "unit": "KiB",
+      "direction": "lower_is_better",
+      "fairness_note": "",
+      "median": 25620,
+      "min": 25620,
+      "max": 25620,
+      "cv": 0.0,
+      "n": 1,
+      "stability": "ok",
+      "zerodeck": {
+        "median": 25620,
+        "min": 25620,
+        "max": 25620,
+        "cv": 0.0,
+        "n": 1,
+        "stability": "ok"
+      }
+    },
+    {
+      "id": "ping_ms_p50",
+      "group": "rpc",
+      "label": "utilities/ping latency (median)",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "fairness_note": "",
+      "median": 0.09,
+      "min": 0.05,
+      "max": 1.96,
+      "cv": 1.4087,
+      "n": 500,
+      "stability": "noisy",
+      "zerodeck": {
+        "median": 0.09,
+        "min": 0.05,
+        "max": 1.96,
+        "cv": 1.4087,
+        "n": 500,
+        "stability": "noisy"
+      }
+    },
+    {
+      "id": "echo_ms_p50",
+      "group": "rpc",
+      "label": "echo plugin latency (median)",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "fairness_note": "",
+      "median": 2.36,
+      "min": 1.35,
+      "max": 5.56,
+      "cv": 0.2674,
+      "n": 500,
+      "stability": "noisy",
+      "zerodeck": {
+        "median": 2.36,
+        "min": 1.35,
+        "max": 5.56,
+        "cv": 0.2674,
+        "n": 500,
+        "stability": "noisy"
+      }
+    },
+    {
+      "id": "pipeline_echo_ms_p50",
+      "group": "rpc",
+      "label": "pipelined echo latency (median)",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "fairness_note": "",
+      "median": 2.82,
+      "min": 1.59,
+      "max": 5.34,
+      "cv": 0.1932,
+      "n": 500,
+      "stability": "ok",
+      "zerodeck": {
+        "median": 2.82,
+        "min": 1.59,
+        "max": 5.34,
+        "cv": 0.1932,
+        "n": 500,
+        "stability": "ok"
+      }
+    },
+    {
+      "id": "throughput_rps",
+      "group": "rpc",
+      "label": "pipelined echo throughput",
+      "unit": "req/s",
+      "direction": "higher_is_better",
+      "fairness_note": "",
+      "median": 2606.34,
+      "min": 2606.34,
+      "max": 2606.34,
+      "cv": 0.0,
+      "n": 1,
+      "stability": "ok",
+      "zerodeck": {
+        "median": 2606.34,
+        "min": 2606.34,
+        "max": 2606.34,
+        "cv": 0.0,
+        "n": 1,
+        "stability": "ok"
+      }
+    },
+    {
+      "id": "pipeline_errors",
+      "group": "errors",
+      "label": "pipeline errors",
+      "unit": "count",
+      "direction": "lower_is_better",
+      "fairness_note": "",
+      "median": 0,
+      "min": 0,
+      "max": 0,
+      "cv": 0.0,
+      "n": 1,
+      "stability": "ok",
+      "zerodeck": {
+        "median": 0,
+        "min": 0,
+        "max": 0,
+        "cv": 0.0,
+        "n": 1,
+        "stability": "ok"
+      }
+    },
+    {
+      "id": "errors_total",
+      "group": "errors",
+      "label": "total scenario errors",
+      "unit": "count",
+      "direction": "lower_is_better",
+      "fairness_note": "",
+      "median": 0,
+      "min": 0,
+      "max": 0,
+      "cv": 0.0,
+      "n": 1,
+      "stability": "ok",
+      "zerodeck": {
+        "median": 0,
+        "min": 0,
+        "max": 0,
+        "cv": 0.0,
+        "n": 1,
+        "stability": "ok"
+      }
+    }
+  ],
+  "not_measured_in_ci": [
+    "Steam CEF injection & QAM latency (requires Steam Deck hardware)",
+    "Game Mode FPS / frame time / battery / thermals",
+    "Idle CPU % (when dedicated cgroup v2 is unavailable on shared runners)"
+  ]
+}

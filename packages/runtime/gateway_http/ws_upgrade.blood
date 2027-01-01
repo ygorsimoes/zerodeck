@@ -312,7 +312,13 @@ pub layer GatewayStreamApp(cfg: GatewayConfig): http.StreamApp needs { std.sys.N
     fn on_stream_close(_id: http.ConnId, _reason: http.StreamCloseReason) {}
 
     fn on_upgrade_detach(move detached: http.DetachedConn) {
-        let duplex = http.Duplex.from_detached(move detached)
+        let duplex = match http.Duplex.from_detached(move detached) {
+            .Ok(d) => move d,
+            .Err(back) => {
+                back.close()
+                return
+            },
+        }
         let session = ws_session.Session.new(ws_session.Config.default())
         let now_ns: u64 = std.sys.Clock.now()
         let rx_buf = std.bytes.Bytes.new()

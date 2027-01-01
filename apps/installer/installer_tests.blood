@@ -1158,6 +1158,9 @@ layer LowSpaceSafeFs(free_bytes: u64): storage.SafeFs {
         free_bytes_out = free_bytes
         0i32
     }
+    fn fstat_raw(_fd: i32, mut _st: std.sys.Stat) -> i32 { -std.os.ENOSYS }
+    fn pread_raw(_fd: i32, mut _buf: [u8], _offset: i64) -> i64 { -std.os.ENOSYS.to_i64() }
+    fn close_fd(_fd: i32) {}
 }
 
 test "host install refuses when statvfs reports insufficient free disk space" {

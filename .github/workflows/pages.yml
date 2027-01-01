@@ -15,7 +15,7 @@ jobs:
   build:
     name: website-build
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       contents: read
       pages: read
@@ -23,15 +23,41 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: ./.github/actions/web-deps
-        with:
-          deps: website
-      - name: Build and validate the static website
-        run: ZERODECK_NATIVE=1 just check-website
+      - name: Fetch published benchmark results
+        id: bench
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          dest="website/.benchmarks-latest.json"
+          rm -f "${dest}"
+          api="${GITHUB_API_URL:-https://api.github.com}"
+          if ! curl -fsSL --retry 3 --retry-all-errors --retry-delay 3 \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github.raw+json" \
+              "${api}/repos/${GITHUB_REPOSITORY}/contents/latest.json?ref=benchmarks" \
+              -o "${dest}"; then
+            rm -f "${dest}"
+            echo "benchmarks/latest.json unavailable on the benchmarks branch; falling back to bench/baseline.json"
+            exit 0
+          fi
+          if ! python3 -c 'import json,sys; doc=json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if doc.get("schema_version") == 2 else 1)' "${dest}"; then
+            rm -f "${dest}"
+            echo "benchmarks/latest.json is not a schema v2 summary; falling back to bench/baseline.json"
+            exit 0
+          fi
+          echo "using published benchmarks/latest.json"
+          echo "ZERODECK_BENCH_RESULTS=${dest}" >> "${GITHUB_ENV}"
+      - uses: ./.github/actions/dev-image
+      - name: Build and validate the Blood static website
+        run: just check-website
+      - name: Remove fetched benchmark results scratch
+        if: always()
+        run: rm -f website/.benchmarks-latest.json
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5
         with:
-          path: website/dist
+          path: website/dist-blood
 
   deploy:
     name: deploy
@@ -54,9 +80,20 @@ jobs:
           PAGE_URL: ${{ steps.deployment.outputs.page_url }}
         run: |
           set -euo pipefail
-          for path in "" "docs/" "download/" "api/search" "llms.txt" "sitemap-index.xml"; do
+          for path in "" "docs/" "benchmarks/" "benchmarks/latest.json" "pagefind/pagefind.js" "pagefind/pagefind-entry.json" "sitemap.xml"; do
             curl -fsS --retry 8 --retry-all-errors --retry-delay 5 "${PAGE_URL}${path}" >/dev/null
           done
           asset="$(curl -fsS "${PAGE_URL}" | sed -nE 's/.*src="([^"]+\.js)".*/\1/p' | head -n1)"
           [[ -n "${asset}" ]] || { echo "no script asset found on landing page" >&2; exit 1; }
           curl -fsS "${PAGE_URL%/}/${asset#/zerodeck/}" >/dev/null
+          meta_hash="$(curl -fsS "${PAGE_URL}pagefind/pagefind-entry.json" | sed -nE 's/.*"en":\{"hash":"([^"]+)".*/\1/p')"
+          [[ -n "${meta_hash}" ]] || { echo "no English Pagefind metadata hash" >&2; exit 1; }
+          index_candidates="$(curl -fsS "${PAGE_URL}pagefind/pagefind.${meta_hash}.pf_meta" | gzip -dc | LC_ALL=C grep -aoE 'en_[0-9a-f]+' | sort -u || true)"
+          index_ok=0
+          for candidate in ${index_candidates}; do
+            if curl -fsS --retry 3 --retry-all-errors --retry-delay 2 "${PAGE_URL}pagefind/index/${candidate}.pf_index" >/dev/null 2>&1; then
+              index_ok=1
+              break
+            fi
+          done
+          [[ "${index_ok}" == "1" ]] || { echo "no Pagefind .pf_index file reachable" >&2; exit 1; }

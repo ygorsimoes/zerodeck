@@ -291,6 +291,47 @@ test "choose_doctor_next_step prioritizes git dubious, python, and cache" {
     assert choose_doctor_next_step(f3).cmd.contains("chown")
 }
 
+test "choose_doctor_next_step uses just setup for Docker image fallback" {
+    let base = DoctorFacts {
+        root: "/repo",
+        home_dir: "/repo/.dev-home",
+        home_set: false,
+        port: 1337u16,
+        blood_version: "0.0.30",
+        runtime_selected: "native",
+        runtime_missing: false,
+        docker_cli: true,
+        docker_ok: true,
+        docker_state: .Ok,
+        python_fail: false,
+        git_dubious: false,
+        git_missing: false,
+        cache_fail: false,
+        cache_fail_path: "",
+        cache_under_home: false,
+        native_toolchain_missing: true,
+        runtime_libs_missing: false,
+        xz_missing: false,
+        host_frontend_missing: false,
+        devhome_unwritable: false,
+        devhome_exists: false,
+        devhome_setup_needed: false,
+        port_busy: false,
+        images_missing: false,
+        cef_missing: false,
+    }
+    let toolchain = choose_doctor_next_step(base.clone())
+    assert toolchain.cmd == "just setup"
+    assert toolchain.reason.contains("just setup")
+    assert toolchain.note.contains("./scripts/dev --docker")
+    let f2 = base
+    f2.native_toolchain_missing = false
+    f2.xz_missing = true
+    let xz = choose_doctor_next_step(f2)
+    assert xz.cmd == "just setup"
+    assert xz.note.contains("./scripts/dev --docker")
+}
+
 // ---------------------------------------------------------------------------
 // Loopback HTTP parser and filesystem integration tests
 // ---------------------------------------------------------------------------

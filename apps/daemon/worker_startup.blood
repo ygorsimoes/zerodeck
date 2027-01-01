@@ -124,8 +124,7 @@ priv fn start_plugin_worker(
     }
     // Close the child's socket end in the parent so EOF detects worker exit.
     std.sys.Net.close_quiet(move child_fd)
-    let out_fd = std.os.from_raw(spawned.out_fd)
-    let err_fd = std.os.from_raw(spawned.err_fd)
+    let (pid, out_fd, err_fd) = spawned.into_parts()
     let _ = try std.sys.Net.set_nonblocking(out_fd, true)
     let _ = try std.sys.Net.set_nonblocking(err_fd, true)
     let probe_line = "{\"type\":3,\"generation\":${std.json.encode(generation)},\"probe\":0}\n"
@@ -133,7 +132,7 @@ priv fn start_plugin_worker(
     tx_buf.push_str(probe_line)
     .Ok(PluginWorker {
         info: plugin.clone(),
-        pid: spawned.pid,
+        pid,
         generation,
         state: plugins.PluginState.Starting,
         sock: parent_fd,

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from 'vite-plus/test';
 
-import { extractAuthorizationCommand } from '../src/qam/app.ts';
+const { extractAuthorizationCommand } = await import('../src/qam/app.ts');
 
 test('extracts the executable command from the daemon authorization error', () => {
   const error = new Error(

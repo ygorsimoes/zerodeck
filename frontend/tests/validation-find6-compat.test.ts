@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
-import test from 'node:test';
+import { test } from 'vite-plus/test';
 
 import {
   createLoaderApi,
@@ -132,8 +132,8 @@ test('documentation matches the CI configuration for the packaged Playwright sui
 
   assert.equal(
     testCount,
-    8,
-    `expected the packaged Playwright suite to contain 8 tests in 3 files`,
+    13,
+    `expected the packaged Playwright suite to contain 13 tests in 4 files`,
   );
   const docsSayManualAndNotRequiredCi =
     /Run the packaged Playwright suite manually/.test(qaDoc) &&

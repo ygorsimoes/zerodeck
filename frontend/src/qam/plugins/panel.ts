@@ -5,6 +5,7 @@
 
 import { createElement, type ReactNode } from 'react';
 
+import { Button } from '../../ui/index.ts';
 import type { QamPluginEntry, QamViewProps } from '../view.ts';
 import { renderPluginDetails } from './details.ts';
 
@@ -19,11 +20,12 @@ function renderPluginList(props: QamViewProps): ReactNode {
           props.plugins.map((plugin) =>
             createElement(
               'li',
-              { key: plugin.name },
+              { key: plugin.name, 'data-plugin-name': plugin.name },
               createElement(
-                'button',
+                Button,
                 {
-                  type: 'button',
+                  variant: 'secondary',
+                  className: 'zd-button--row',
                   onClick: () => props.onSelect(plugin.name),
                   'aria-label': `Open ${plugin.name}, ${plugin.disabled ? 'Disabled' : plugin.state}`,
                 },
@@ -37,12 +39,16 @@ function renderPluginList(props: QamViewProps): ReactNode {
             ),
           ),
         )
-      : createElement('p', null, 'No plugins installed.'),
+      : createElement(
+          'p',
+          { 'data-testid': 'zerodeck-plugin-empty', tabIndex: -1 },
+          'No plugins installed.',
+        ),
     props.onInstallLocal
       ? createElement(
-          'button',
+          Button,
           {
-            type: 'button',
+            variant: 'primary',
             'data-testid': 'zerodeck-install-local',
             onClick: () => props.onInstallLocal?.(),
           },

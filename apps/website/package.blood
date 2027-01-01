@@ -1,0 +1,22 @@
+/// `website`: Blood Web static-site generator for the ZeroDeck documentation website.
+///
+/// `Fs`, `Stdio`, and `Env` cover the static build output directory, build report stdout, and the
+/// optional output-directory argument. Dependencies are the Blood Web kernel, static site
+/// builder, and embedded runtime pinned from `anomalyco/blood-web`, plus the pure Blood Markdown
+/// and syntax highlighting packages; no FFI or network access.
+Package {
+    name: "website"
+    version: "0.1.0"
+    entry: "website.main"
+    caps: [.Fs, .Stdio, .Env]
+    test_caps: [.Fs, .Stdio, .Env]
+    deps: [
+        Dep { name: "contracts", caps: [] }
+        Dep { name: "md", source: .Blood, caps: [] }
+        Dep { name: "syntax", source: .Blood, caps: [] }
+        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "6584f92cfdea503d8c436a8d6c6c21040738aab4", path: "pkg/web" } }
+        Dep { name: "web.build", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "6584f92cfdea503d8c436a8d6c6c21040738aab4", path: "pkg/web/build" }, caps: [.Fs, .Stdio] }
+        Dep { name: "web.runtime", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "6584f92cfdea503d8c436a8d6c6c21040738aab4", path: "pkg/web/runtime" } }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

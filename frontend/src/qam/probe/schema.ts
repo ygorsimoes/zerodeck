@@ -38,7 +38,7 @@ const SHARED_CONTEXT_TITLES = new Set([
 export type ProbeTargetKind = 'gamepadui' | 'quick_access' | 'main_menu' | 'big_picture' | 'other';
 
 /** Whether probing only observed the page (`passive`) or exercised it (`active`). */
-export type ProbeMode = 'passive' | 'active';
+type ProbeMode = 'passive' | 'active';
 
 /** Sanitized CEF target; query/hash are stripped and only loopback WebSocket URLs are kept. */
 export interface ProbeTarget {
@@ -49,14 +49,14 @@ export interface ProbeTarget {
 }
 
 /** Metadata for one script observed on the page; no source text is ever exported. */
-export interface ProbeScript {
+interface ProbeScript {
   src?: string;
   type?: string;
   evaluated: 'requested' | 'unknown';
 }
 
 /** Bounded structural facts about the QAM DOM; text content is never included. */
-export interface ProbeQam {
+interface ProbeQam {
   document?: string;
   title?: string;
   classes: string[];
@@ -67,13 +67,13 @@ export interface ProbeQam {
 }
 
 /** Bounded React root and fiber facts without component sources or rendered text. */
-export interface ProbeReact {
+interface ProbeReact {
   roots: Array<{ container?: string }>;
   fibers: Array<{ type?: string; displayName?: string; propKeys: string[] }>;
 }
 
 /** One candidate Steam module export with its descriptor shape and discovery evidence. */
-export interface ProbeModuleCandidate {
+interface ProbeModuleCandidate {
   exportName?: string;
   moduleId?: string;
   displayName?: string;
@@ -89,7 +89,7 @@ export interface ProbeModuleCandidate {
 }
 
 /** Bounded summary of the module registry and its candidate exports. */
-export interface ProbeModules {
+interface ProbeModules {
   registry?: string;
   count?: number;
   candidates: ProbeModuleCandidate[];

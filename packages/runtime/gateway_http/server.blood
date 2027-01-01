@@ -973,7 +973,6 @@ pub linear struct GatewayServer {
     priv bound_port: u16,
     priv router: http.Router,
     priv reactor: http.Reactor,
-    priv transport: http.SocketTransport,
     priv signals: std.sys.SignalWatcher,
     priv gw_cfg: GatewayConfig,
     priv queue: WsDetachQueue,
@@ -1078,7 +1077,6 @@ pub fn GatewayServer.open(
             bound_port,
             router,
             reactor,
-            transport: http.SocketTransport { listener: lraw },
             signals,
             gw_cfg: gw_cfg.clone(),
             queue: queue.share(),
@@ -1148,7 +1146,7 @@ priv fn GatewayServer.begin_drain(mut s: GatewayServer, drain_ms: u64) needs { s
         return
     }
     let now_ms = std.sys.Clock.now() / 1_000_000u64
-    s.reactor.begin_drain_sockets(s.transport, now_ms, drain_ms)
+    s.reactor.begin_drain_sockets(http.SocketTransport { listener: s.listener.borrow() }, now_ms, drain_ms)
 }
 
 priv fn push_raw_finish(
@@ -1158,12 +1156,12 @@ priv fn push_raw_finish(
     now_ms: u64,
 ) -> bool needs { std.sys.Net, std.sys.Poll } {
     if bytes.len() == 0u64 {
-        let _ = s.reactor.close_stream_sockets(s.transport, conn_id)
+        let _ = s.reactor.close_stream_sockets(http.SocketTransport { listener: s.listener.borrow() }, conn_id)
         return false
     }
-    match s.reactor.push_sse_raw_sockets(s.transport, conn_id, bytes, now_ms) {
+    match s.reactor.push_sse_raw_sockets(http.SocketTransport { listener: s.listener.borrow() }, conn_id, bytes, now_ms) {
         .Sent => {
-            let _ = s.reactor.close_stream_sockets(s.transport, conn_id)
+            let _ = s.reactor.close_stream_sockets(http.SocketTransport { listener: s.listener.borrow() }, conn_id)
             false
         }
         .Queued => {
@@ -1298,7 +1296,7 @@ priv fn pump_pending_fetches(mut s: GatewayServer, now_ns: u64, now_ms: u64) -> 
                         } else {
                             let head = std.bytes.Bytes.new()
                             write_fetch_stream_head(mut head, status, upstream_headers, s.date_buf, allow_cors)
-                            match s.reactor.push_sse_raw_sockets(s.transport, conn_id, head.view_of()[9u64..head.len()], now_ms) {
+                            match s.reactor.push_sse_raw_sockets(http.SocketTransport { listener: s.listener.borrow() }, conn_id, head.view_of()[9u64..head.len()], now_ms) {
                                 .Sent | .Queued => {
                                     s.fetch_streams.push_linear(ActiveFetchStream { id: conn_id, upstream: move upstream })
                                 }
@@ -1350,7 +1348,7 @@ priv fn pump_fetch_streams(mut s: GatewayServer, now_ns: u64, now_ms: u64) -> bo
                     progressed = true
                     frame.clear()
                     append_chunk_frame(mut frame, bytes.view_of())
-                    match s.reactor.push_sse_raw_sockets(s.transport, id, frame.view_of(), now_ms) {
+                    match s.reactor.push_sse_raw_sockets(http.SocketTransport { listener: s.listener.borrow() }, id, frame.view_of(), now_ms) {
                         .Sent => {}
                         .Queued => {
                             let cur_q = s.reactor.stream_queued(id) ?? 0u64
@@ -1369,10 +1367,10 @@ priv fn pump_fetch_streams(mut s: GatewayServer, now_ns: u64, now_ms: u64) -> bo
                 }
                 .Ok(.Eof) => {
                     progressed = true
-                    let tail_res = s.reactor.push_sse_raw_sockets(s.transport, id, b"0\r\n\r\n", now_ms)
+                    let tail_res = s.reactor.push_sse_raw_sockets(http.SocketTransport { listener: s.listener.borrow() }, id, b"0\r\n\r\n", now_ms)
                     match tail_res {
                         .Sent => {
-                            let _ = s.reactor.close_stream_sockets(s.transport, id)
+                            let _ = s.reactor.close_stream_sockets(http.SocketTransport { listener: s.listener.borrow() }, id)
                         }
                         .Queued => {
                             s.finishing_fetches.push(id)
@@ -1385,7 +1383,7 @@ priv fn pump_fetch_streams(mut s: GatewayServer, now_ns: u64, now_ms: u64) -> bo
                 .Err(_) => {
                     progressed = true
                     // Upstream error or idle timeout mid-body: omit `0\r\n\r\n` so client sees truncation.
-                    let _ = s.reactor.close_stream_sockets(s.transport, id)
+                    let _ = s.reactor.close_stream_sockets(http.SocketTransport { listener: s.listener.borrow() }, id)
                     keep_open = false
                     break
                 }
@@ -1405,7 +1403,7 @@ priv fn pump_fetch_streams(mut s: GatewayServer, now_ns: u64, now_ms: u64) -> bo
     for fid in s.finishing_fetches {
         match s.reactor.stream_queued(fid) {
             .Some(0u64) => {
-                let _ = s.reactor.close_stream_sockets(s.transport, fid)
+                let _ = s.reactor.close_stream_sockets(http.SocketTransport { listener: s.listener.borrow() }, fid)
                 progressed = true
             }
             .Some(_) => {
@@ -1502,7 +1500,7 @@ pub fn GatewayServer.step_with_cap(mut s: GatewayServer, max_wait_ms: u64) -> bo
         .Err(_) => .None,
     }
     if sig is .Some(_) && !s.reactor.is_draining() {
-        s.reactor.begin_drain_sockets(s.transport, now_ms, s.drain_ms)
+        s.reactor.begin_drain_sockets(http.SocketTransport { listener: s.listener.borrow() }, now_ms, s.drain_ms)
     }
     let has_ready_rpc = s.pending_rpcs.len() > 0u64 && GatewayBackend.has_http_plugin_replies()
     if has_ready_rpc {
@@ -1515,7 +1513,7 @@ pub fn GatewayServer.step_with_cap(mut s: GatewayServer, max_wait_ms: u64) -> bo
         // Use wait_until(.Some(wait_ms)) directly: wait_capped maps 0 to Option.None (unbounded wait).
         s.reactor.wait_until(now_ms, .Some(wait_ms))?
         provide { GatewayDaemonStreamAppLive(s.gw_cfg, s.queue, s.fetch_queue, s.pending_queue, s.pending_rpc_queue, s.readiness) } {
-            http.Reactor.dispatch_stream_service_sockets(mut s.reactor, s.transport, s.router, now)?
+            http.Reactor.dispatch_stream_service_sockets(mut s.reactor, http.SocketTransport { listener: s.listener.borrow() }, s.router, now)?
         }
     }
     let after_ns = std.sys.Clock.now()
@@ -1542,7 +1540,6 @@ pub fn GatewayServer.close(move s: GatewayServer) needs { gateway_fetch.HostReso
         bound_port: _,
         router: _,
         reactor,
-        transport,
         signals,
         gw_cfg: _,
         queue,
@@ -1573,6 +1570,7 @@ pub fn GatewayServer.close(move s: GatewayServer) needs { gateway_fetch.HostReso
     pending_rpc_queue.release()
     pending_queue.release()
     fetch_queue.release()
+    let transport = http.SocketTransport { listener: listener.borrow() }
     reactor.close_sockets(transport)
     let _ = std.sys.Signals.close(move signals) ?? ()
     std.sys.Net.close_quiet(move listener)

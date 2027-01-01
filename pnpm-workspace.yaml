@@ -1,6 +1,5 @@
 packages:
   - "frontend"
-  - "website"
 
 catalog:
   "@biomejs/biome": ^2.6.11

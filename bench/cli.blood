@@ -6,6 +6,33 @@
 /// takes no capabilities.
 namespace bench
 
+/// Validated arguments for `summarize` (raw run directory or results JSON -> schema v2 summary).
+@derive(Eq)
+pub struct SummarizeArgs {
+    pub input: str
+    pub out: str
+}
+
+/// Validated arguments for `gate` (summary JSON or fresh quick run vs baseline and size budget).
+@derive(Eq)
+pub struct GateArgs {
+    pub input: Option<str>
+    pub fresh: bool
+    pub run_dir: Option<str>
+    pub baseline: str
+    pub budget: str
+    pub bin_dir: str
+    pub strict_timing: bool
+    pub output: str
+    pub runner_class: Option<str>
+}
+
+/// Validated arguments for `fetch-rival` (download a pinned rival into the external cache).
+@derive(Eq)
+pub struct FetchRivalArgs {
+    pub id: str
+}
+
 /// Parsed top-level CLI action, including the validated `Config` for `run`.
 @derive(Eq)
 pub enum BenchCommand {
@@ -13,6 +40,9 @@ pub enum BenchCommand {
     Version,
     ListTargets,
     Run(Config),
+    Summarize(SummarizeArgs),
+    Gate(GateArgs),
+    FetchRival(FetchRivalArgs),
     RuntimeSmoke(SmokeArgs),
     BrowserSmoke(BrowserSmokeArgs),
     FakeDaemon(FakeDaemonArgs),
@@ -32,13 +62,15 @@ pub fn default_config() -> Config {
         targets: targets,
         scenario: .All,
         output: "bench/results",
+        protocol: .V1,
+        probe: .Full,
     }
 }
 
 /// Returns the `--help` text documenting commands, options, defaults, deferred v1 features and
 /// exit codes.
 pub fn help_text() -> str {
-    "zerodeck-bench - ZeroDeck benchmark suite v1 (startup, idle, rpc)\n\nUsage: zerodeck-bench run [OPTIONS]\n       zerodeck-bench runtime-smoke <base-url> <build-id> [ok|fail]\n       zerodeck-bench browser-smoke <base-url> [chrome-path]\n       zerodeck-bench fake-daemon [--mode <MODE>] [--host <HOST>] [--port <PORT>]\n       zerodeck-bench --help | --version | --list-targets\n\nCommands:\n  run                     Run the selected benchmark scenarios (explicit 'run' required)\n  runtime-smoke           Exercise a packaged daemon over HTTP and WebSocket\n  browser-smoke           Drive the packaged frontend E2E harness over CDP in Chrome/Chromium\n  fake-daemon             Run the loopback test fixture daemon for lifecycle tests\n\nOptions:\n      --profile <PROFILE>    smoke or quick [default: quick]\n      --targets <LIST>       Comma-separated ids: zerodeck, decky, decky-rust [default: zerodeck]\n      --scenario <SCENARIO>  startup, idle, rpc or all [default: all]\n      --output <DIR>         Results directory [default: bench/results]\n      --list-targets         Print the target registry and qualification status\n  -h, --help                 Print help\n  -V, --version              Print version\n\nV1 profiles: smoke, quick. Deferred: scale, soak, full profile and third-party qualification.\nExit codes: 0 ok/help/version/list, 1 runtime/not-implemented, 2 usage/preflight refusal, 77 browser-smoke skipped."
+    "zerodeck-bench - ZeroDeck benchmark suite v1 (startup, idle, rpc)\n\nUsage: zerodeck-bench run [OPTIONS]\n       zerodeck-bench summarize --input <RAW> [--out <PATH>]\n       zerodeck-bench gate [OPTIONS]\n       zerodeck-bench fetch-rival <decky|decky-loader>\n       zerodeck-bench runtime-smoke <base-url> <build-id> [ok|fail]\n       zerodeck-bench browser-smoke <base-url> [chrome-path]\n       zerodeck-bench fake-daemon [--mode <MODE>] [--host <HOST>] [--port <PORT>]\n       zerodeck-bench --help | --version | --list-targets\n\nCommands:\n  run                     Run the selected benchmark scenarios (explicit 'run' required)\n  summarize               Emit schema_version 2 latest.json from a raw benchmark run\n  gate                    Compare a summary (or fresh quick run) against baseline and budgets\n  fetch-rival             Fetch a pinned rival binary into the external XDG cache (verifies SHA-256)\n  runtime-smoke           Exercise a packaged daemon over HTTP and WebSocket\n  browser-smoke           Drive the packaged frontend E2E harness over CDP in Chrome/Chromium\n  fake-daemon             Run the loopback test fixture daemon for lifecycle tests\n\nRun options:\n      --profile <PROFILE>    smoke or quick [default: quick]\n      --targets <LIST>       Comma-separated ids: zerodeck, decky, decky-rust [default: zerodeck]\n      --scenario <SCENARIO>  startup, idle, rpc or all [default: all]\n      --output <DIR>         Results directory [default: bench/results]\n      --protocol <VERSION>   v1 (compat profiles) or v2 (1 warmup + N=9 startup) [default: v1]\n      --probe <PROBE>        full (ZeroDeck /healthz+/readyz) or common (...) [default: full]\n      --list-targets         Print the target registry and qualification status\n\nGlobal options:\n  -h, --help                 Print help\n  -V, --version              Print version\n\nV1 profiles: smoke, quick. Protocol v2 applies 1 discarded warmup + odd N=9 startup reps.\nTargets: zerodeck is always qualified; decky is a pinned black-box comparator that requires\n--probe common and a SHA-256-verified binary from fetch-rival or ZERODECK_BENCH_DECKY_BIN.\nDeferred: scale, soak, full profile and decky-rust.\nExit codes: 0 ok/help/version/list, 1 runtime/gate hard failure, 2 usage/preflight refusal, 77 browser-smoke skipped."
 }
 
 /// Returns the `--version` line embedding the workspace `contracts.version.DECLARED_VERSION`.
@@ -74,7 +106,24 @@ pub fn bench_spec() -> cli.Spec {
     arg_long(mut s, run, "targets", "targets", "LIST", "Comma-separated ids: zerodeck, decky, decky-rust [default: zerodeck]")
     arg_long(mut s, run, "scenario", "scenario", "SCENARIO", "startup, idle, rpc or all [default: all]")
     arg_long(mut s, run, "output", "output", "DIR", "Results directory [default: bench/results]")
+    arg_long(mut s, run, "protocol", "protocol", "VERSION", "v1 or v2 [default: v1]")
+    arg_long(mut s, run, "probe", "probe", "PROBE", "full or common [default: full]")
     arg_flag(mut s, run, "list_targets_run", "list-targets", "Print the target registry and qualification status")
+
+    let summarize = cli.sub(mut s, cli.ROOT_CMD, "summarize", "Emit schema_version 2 latest.json from a raw benchmark run")
+    arg_long(mut s, summarize, "input", "input", "RAW", "Raw run directory or results.json [required]")
+    arg_long(mut s, summarize, "out", "out", "PATH", "Summary output path [default: bench/results/latest.json]")
+
+    let gate = cli.sub(mut s, cli.ROOT_CMD, "gate", "Compare a summary or fresh quick run against baseline and budgets")
+    arg_long(mut s, gate, "input", "input", "PATH", "Summarize JSON [default: bench/results/latest.json]")
+    arg_flag(mut s, gate, "fresh", "fresh", "Run a fresh quick v2 common-probe benchmark before gating")
+    arg_long(mut s, gate, "run_dir", "run-dir", "DIR", "Raw benchmark run directory to summarize and gate")
+    arg_long(mut s, gate, "baseline", "baseline", "PATH", "Baseline summary JSON [default: bench/baseline.json]")
+    arg_long(mut s, gate, "budget", "budget", "PATH", "Binary size budget JSON [default: bench/binary-size-budget.json]")
+    arg_long(mut s, gate, "bin_dir", "bin-dir", "DIR", "Directory with built release binaries [default: .blood/bin]")
+    arg_flag(mut s, gate, "strict_timing", "strict-timing", "Treat timing regressions as hard failures")
+    arg_long(mut s, gate, "output", "output", "DIR", "Results root for --fresh [default: bench/results]")
+    arg_long(mut s, gate, "runner_class", "runner-class", "CLASS", "Runner-class baseline to select [env: ZERODECK_BENCH_RUNNER_CLASS]")
     s
 }
 
@@ -94,8 +143,8 @@ priv fn flag_hits(m: cli.Matches, cmd: cli.CmdId, field: str) -> bool {
 priv fn map_parse_error(err: cli.ParseError) -> BenchError {
     match err {
         .UnknownFlag { flag, .. } => usage("unknown flag '${flag}'"),
-        .UnknownSubcommand { name, .. } => usage("unknown subcommand '${name}'; expected 'run'"),
-        .UnexpectedArgument { token, .. } => usage("unexpected argument '${token}' for 'run'"),
+        .UnknownSubcommand { name, .. } => usage("unknown subcommand '${name}'; expected 'run', 'summarize' or 'gate'"),
+        .UnexpectedArgument { token, .. } => usage("unexpected argument '${token}'"),
         .UnexpectedValue { flag, value, .. } => usage("unexpected value '${value}' for '${flag}'; no value was expected"),
         .MissingValue { flag, .. } => usage("a value is required for '${flag}'"),
         .Duplicate { flag, .. } => usage("the argument '${flag}' cannot be used multiple times"),
@@ -134,6 +183,26 @@ priv fn decode_profile(m: cli.Matches, cmd: cli.CmdId) -> Result<Profile, BenchE
         .Some(raw) => match parse_profile(raw.clone()) {
             .Some(parsed) => .Ok(parsed),
             .None => .Err(usage("invalid value '${raw}' for '--profile': expected smoke or quick (full is deferred in v1)")),
+        },
+    }
+}
+
+priv fn decode_protocol(m: cli.Matches, cmd: cli.CmdId) -> Result<ProtocolVersion, BenchError> {
+    match require_value_text(m, cmd, "protocol", "--protocol")? {
+        .None => .Ok(.V1),
+        .Some(raw) => match parse_protocol(raw.clone()) {
+            .Some(parsed) => .Ok(parsed),
+            .None => .Err(usage("invalid value '${raw}' for '--protocol': expected v1 or v2")),
+        },
+    }
+}
+
+priv fn decode_probe(m: cli.Matches, cmd: cli.CmdId) -> Result<ProbeKind, BenchError> {
+    match require_value_text(m, cmd, "probe", "--probe")? {
+        .None => .Ok(.Full),
+        .Some(raw) => match parse_probe(raw.clone()) {
+            .Some(parsed) => .Ok(parsed),
+            .None => .Err(usage("invalid value '${raw}' for '--probe': expected full or common")),
         },
     }
 }
@@ -250,15 +319,98 @@ priv fn parse_matches(args: [str]) -> Result<BenchCommand, BenchError> {
         reject_duplicate(m, sub, "targets", "--targets")?
         reject_duplicate(m, sub, "scenario", "--scenario")?
         reject_duplicate(m, sub, "output", "--output")?
+        reject_duplicate(m, sub, "protocol", "--protocol")?
+        reject_duplicate(m, sub, "probe", "--probe")?
         let profile: Profile = decode_profile(m, sub)?
         let targets: Vec<TargetId> = decode_targets(m, sub)?
         let scenario: ScenarioSelection = decode_scenario(m, sub)?
         let output: str = decode_output(m, sub)?
+        let protocol: ProtocolVersion = decode_protocol(m, sub)?
+        let probe: ProbeKind = decode_probe(m, sub)?
         return .Ok(.Run(Config {
             profile,
             targets,
             scenario,
             output,
+            protocol,
+            probe,
+        }))
+    }
+    if cmd_name == "summarize" {
+        reject_duplicate(m, sub, "input", "--input")?
+        reject_duplicate(m, sub, "out", "--out")?
+        let input: str = match require_value_text(m, sub, "input", "--input")? {
+            .Some(v) => v,
+            .None => return .Err(usage("missing required '--input <RAW>' for 'summarize'")),
+        }
+        let out: str = match require_value_text(m, sub, "out", "--out")? {
+            .Some(v) => v,
+            .None => "bench/results/latest.json".clone(),
+        }
+        return .Ok(.Summarize(SummarizeArgs { input, out }))
+    }
+    if cmd_name == "gate" {
+        reject_duplicate(m, sub, "input", "--input")?
+        reject_duplicate(m, sub, "run_dir", "--run-dir")?
+        reject_duplicate(m, sub, "baseline", "--baseline")?
+        reject_duplicate(m, sub, "budget", "--budget")?
+        reject_duplicate(m, sub, "bin_dir", "--bin-dir")?
+        reject_duplicate(m, sub, "output", "--output")?
+        reject_duplicate(m, sub, "runner_class", "--runner-class")?
+        if cli.count_hits(m, sub, "fresh") > 1u64 {
+            return .Err(usage("the argument '--fresh' cannot be used multiple times"))
+        }
+        if cli.count_hits(m, sub, "strict_timing") > 1u64 {
+            return .Err(usage("the argument '--strict-timing' cannot be used multiple times"))
+        }
+        let fresh: bool = flag_hits(m, sub, "fresh")
+        let strict_timing: bool = flag_hits(m, sub, "strict_timing")
+        let input_opt: Option<str> = require_value_text(m, sub, "input", "--input")?
+        let run_dir_opt: Option<str> = require_value_text(m, sub, "run_dir", "--run-dir")?
+        if fresh && input_opt is .Some(_) {
+            return .Err(usage("'--fresh' cannot be combined with '--input'"))
+        }
+        if fresh && run_dir_opt is .Some(_) {
+            return .Err(usage("'--fresh' cannot be combined with '--run-dir'"))
+        }
+        if input_opt is .Some(_) && run_dir_opt is .Some(_) {
+            return .Err(usage("'--input' cannot be combined with '--run-dir'"))
+        }
+        let input: Option<str> = if fresh || run_dir_opt is .Some(_) {
+            input_opt
+        } else {
+            match input_opt {
+                .Some(v) => .Some(v),
+                .None => .Some("bench/results/latest.json".clone()),
+            }
+        }
+        let baseline: str = match require_value_text(m, sub, "baseline", "--baseline")? {
+            .Some(v) => v,
+            .None => "bench/baseline.json".clone(),
+        }
+        let budget: str = match require_value_text(m, sub, "budget", "--budget")? {
+            .Some(v) => v,
+            .None => "bench/binary-size-budget.json".clone(),
+        }
+        let bin_dir: str = match require_value_text(m, sub, "bin_dir", "--bin-dir")? {
+            .Some(v) => v,
+            .None => ".blood/bin".clone(),
+        }
+        let output: str = match require_value_text(m, sub, "output", "--output")? {
+            .Some(v) => v,
+            .None => "bench/results".clone(),
+        }
+        let runner_class: Option<str> = require_value_text(m, sub, "runner_class", "--runner-class")?
+        return .Ok(.Gate(GateArgs {
+            input,
+            fresh,
+            run_dir: run_dir_opt,
+            baseline,
+            budget,
+            bin_dir,
+            strict_timing,
+            output,
+            runner_class,
         }))
     }
     if flag_hits(m, cli.ROOT_CMD, "list_targets") {
@@ -278,6 +430,25 @@ pub fn parse_args(args: [str]) -> Result<BenchCommand, BenchError> {
     let first: str = args[0u64]
     if first == "--help" || first == "-h" {
         return .Ok(.Help)
+    }
+    if first == "fetch-rival" || first == "--fetch-rival" {
+        let rest = Vec.with_capacity<str>(args.len() - 1u64)
+        let ri: u64 = 1u64
+        while ri < args.len() {
+            rest.push(args[ri].clone())
+            ri = ri + 1u64
+        }
+        if rest.len() == 1u64 && (rest[0u64] == "--help" || rest[0u64] == "-h") {
+            return .Ok(.Help)
+        }
+        if rest.len() > 1u64 {
+            return .Err(usage("fetch-rival accepts at most one rival id (decky or decky-loader)"))
+        }
+        let id: str = if rest.len() == 0u64 { "decky".clone() } else { rest[0u64].clone() }
+        if id != "decky" && id != "decky-loader" {
+            return .Err(usage("invalid value '${id}' for 'fetch-rival': expected decky or decky-loader"))
+        }
+        return .Ok(.FetchRival(FetchRivalArgs { id }))
     }
     if first == "runtime-smoke" {
         let rest = Vec.with_capacity<str>(args.len() - 1u64)

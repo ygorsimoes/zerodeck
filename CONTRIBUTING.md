@@ -9,7 +9,7 @@ gate a merge, the commit conventions and the clean-room rules.
 git clone https://github.com/ygorsimoes/zerodeck.git
 cd zerodeck
 just setup      # once: build the pinned dev and Blood images and install workspace dependencies
-just check      # Blood, policy, Python, frontend, website and release checks
+just check      # local checks: Blood, policy, Python, frontend, website, docs links and release scripts
 just dev        # build and run zerodeckd via ./scripts/dev run (apps/dev) on 127.0.0.1:1337
 ```
 
@@ -52,17 +52,32 @@ guides. The [documentation map](docs/README.md) lists the canonical page for eve
 - Keep existing good comments: this standard applies to new and edited code and to the sweep, not
   to churning correct comments.
 
+### Package manifests and the dependency graph
+
+Every workspace `package.blood` must start with a non-empty `///` header on its first line. The
+header is the package's responsibility and invariant contract: `zerodeck-policy graph` fails when it
+is missing and exports its first line as the node `doc` field of `zerodeck-policy graph --json`.
+Package ownership is not encoded in the manifest; [`.github/CODEOWNERS`](.github/CODEOWNERS) is the
+fallback owner map for review assignment.
+
+`zerodeck-policy graph --json` (wrapped by `just graph`, which forwards extra arguments) is the
+machine-readable package map: `nodes` carry `dir`, `name`, `caps`, `test_caps`, `deps` and `doc`,
+and `edges` carry the production dependencies. Use it (or the manifests it reads) instead of copying
+member lists or counts; [`docs/architecture/overview.md`](docs/architecture/overview.md) is the
+human entry point and [`workspace.blood`](workspace.blood) remains the membership declaration.
+
 ## Development environment
 
 Docker is the default way to develop ZeroDeck. The `dev` stage of the root
-[`Dockerfile`](Dockerfile) (`zerodeck-dev:local`) provides Blood 0.0.28 with Clang/lld 21.1.8,
+[`Dockerfile`](Dockerfile) (`zerodeck-dev:local`) provides Blood 0.0.30 with Clang/lld 21.1.8,
 Python 3.14 with `ruff` and `pyright`, Node 26 with pnpm 12.29.0, Playwright and `just`.
 The Blood-only image built from [`tools/blood/Dockerfile`](tools/blood/Dockerfile)
-(`zerodeck-blood-dev:0.0.28`) carries Blood 0.0.28, Clang/lld 21.1.8, Python 3.14, `git` and the
+(`zerodeck-blood-dev:0.0.30`) carries Blood 0.0.30, Clang/lld 21.1.8, Python 3.14, `git` and the
 glibc 2.36 link sysroot (the `release` stage adds `gh`); the `blood` CI job and the Blood release
-helpers use it. CI runs the
-same recipes in the same images, so a green `just check` locally means a green required check in
-CI. (`just py-matrix` tests the worker host on Python `3.10`, `3.11`, `3.12` and `3.13`.)
+helpers use it. CI runs the same recipes in the same images where it invokes them, but
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) is the authoritative job list: `just check`
+and `just ci` are local subsets, not full CI parity (see [CI](#ci)). (`just py-matrix` tests the
+worker host on Python `3.10`, `3.11`, `3.12` and `3.13`.)
 
 | Tool | Requirement |
 |---|---|
@@ -71,99 +86,41 @@ CI. (`just py-matrix` tests the worker host on Python `3.10`, `3.11`, `3.12` and
 
 That is all. Run `just` to list every recipe.
 
-### Build and test in Blood
+### Build, test and run
 
-Build the pinned image and run the workspace checks directly:
-
-```bash
-docker build --build-arg DEV_UID="$(id -u)" --build-arg DEV_GID="$(id -g)" \
-  -t zerodeck-blood-dev:0.0.28 -f tools/blood/Dockerfile tools/blood
-
-docker run --rm -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
-  -v "$PWD":/workspace -v "$HOME/.cache/blood:/home/dev/.cache/blood" \
-  -w /workspace zerodeck-blood-dev:0.0.28 sh -lc 'blood check'
-
-docker run --rm -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
-  -v "$PWD":/workspace -v "$HOME/.cache/blood:/home/dev/.cache/blood" \
-  -w /workspace zerodeck-blood-dev:0.0.28 sh -lc 'blood test --engine native'
-
-docker run --rm -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood \
-  -v "$PWD":/workspace -v "$HOME/.cache/blood:/home/dev/.cache/blood" \
-  -w /workspace zerodeck-blood-dev:0.0.28 sh -lc 'mkdir -p .blood/bin && blood build daemon.main -o /workspace/.blood/bin/zerodeckd'
-```
-
-The image does not bake fetched Blood packages (`package.lock`). Run `blood pkg fetch` once inside
-the container or mount the host cache (`$HOME/.cache/blood` as `/home/dev/.cache/blood`, matching the
-`dev` user built with your host UID/GID). Blood 0.0.28 rejects a package cache inside the checkout
-and ignores a cache directory owned by another user; keep the mounted cache outside the checkout
-and owned by the container user. Privileged tests use their own root-owned cache (`just
-test-privileged` mounts a dedicated named volume at `/root/.cache/blood`).
-
-### Everyday commands
+See the [Development guide](docs/guides/development.md) for the runtime matrix, `./scripts/dev`
+reference, focused checks, policy tools, DTO regeneration, CEF probe, packaged runtime commands
+and local plugin testing. For direct `blood` commands in the Blood-only image without `just`, see
+[`tools/blood/README.md`](tools/blood/README.md).
 
 ```bash
-just setup          # once (and after toolchain changes): build the dev and Blood images, install workspace deps
-just check          # Blood check/tests/builds, policy tools, Python, frontend, website and release checks
-just ci             # everything CI runs: check + Python matrix + infra lint + smoke + test-privileged
-just fmt            # format frontend and website code
-just lint           # lints only
-just test           # tests only (Blood native + VM, Python worker host, frontend; excludes website)
-just website         # Astro/Fumadocs development server on 127.0.0.1:4321
-just check-website   # website lint, typecheck, build and Playwright tests
-just test-website    # website unit and Playwright tests against the static build
-just website-build   # build the static website into website/dist
-just dev            # run zerodeckd via ./scripts/dev run (dev home ./.dev-home)
-just dev-smoke      # smoke-test ./scripts/dev end to end
-just shell          # shell inside the dev container
-just clean          # stop the dev daemon and remove ./.dev-home, containers, volumes, .blood and .dev-homebrew
+just setup   # once (and after toolchain changes): build both images and install workspace deps
+just check   # local checks: Blood, policy, Python, frontend, website, docs links and release scripts
+just dev     # build and run zerodeckd via ./scripts/dev on 127.0.0.1:1337
+just --list  # complete, current recipe inventory; `just <recipe>` runs in the pinned container
 ```
 
-Focused checks:
-
-```bash
-blood check                                   # Blood workspace check
-blood test --engine native                    # full native test suite
-blood test --engine native packages/runtime/ws_session
-blood lint                                    # advisory style checks only (not part of the gate)
-blood build daemon.main -o .blood/bin/zerodeckd  # build the daemon binary
-blood pkg fetch                               # populate the package cache when missing
-just check-policy                             # zerodeck-policy graph/license/symbol-floor, versions check, badge check
-just check-release-versions                   # declared version markers (zerodeck-release versions check)
-just check-protocol                           # regenerate TS DTO files and diff against committed goldens
-just test-lifecycle                           # native suites: apps/installer, apps/recover, all packages/lifecycle/*
-just test-recovery                            # independent journal and zerodeck-recover tests
-just test-qualification                       # exact release archives; linux/x86_64 only
-just test-privileged                          # root-only tests (privilege drop, worker reaping, root plugin ownership)
-just check-python                             # ruff, strict pyright, unittest
-just py-test-on 3.10                          # Python worker host tests on one interpreter
-just py-matrix                                # ...on every supported interpreter: 3.10, 3.11, 3.12, 3.13
-just check-frontend                           # biome, tsc, build, build:e2e, node tests
-just lint-infra                               # version pins, sysroot sync, compose config, actionlint, zizmor, hadolint
-blood test --fuzz 10s packages/runtime/ws_session  # seeded fuzz campaign
-```
-
-Blood 0.0.28 has no line-coverage tool equivalent to LLVM coverage; coverage is tracked through
+`just check` runs `_check` inside the `dev` container: Blood lint, native + VM tests, DTO parity,
+the seven shipped app builds and release security check, Python lint/tests, frontend
+lint/build/tests, website lint/build/tests, release-script checks and `docs-links`. It does
+**not** run `lint-infra`, `py-matrix`, `dev-smoke`, `clean-host-smoke`, `bench-smoke`, Docker
+packaging (`check-runtime`), `test-lifecycle`, `test-recovery`, `test-qualification` or
+`test-privileged`; run those recipes explicitly when your change needs them. `just ci` runs
+`check py-matrix lint-infra smoke test-privileged` and likewise omits lifecycle/recovery/
+qualification, Docker `check-runtime`, `clean-host-smoke` and `bench-smoke`.
+Blood 0.0.30 has no line-coverage tool equivalent to LLVM coverage; coverage is tracked through
 the per-package test inventory and `pkg/verify` property/model tests instead.
-
-The shipped runtime image and release archive:
-
-```bash
-just up / just down / just logs   # hardened container on 127.0.0.1:1337
-just smoke                        # build, wait until healthy, probe /healthz, stop
-ZERODECK_BUILD_ID="local-$(git rev-parse --short HEAD)"
-docker build --target runtime -t zerodeck:runtime \
-  --build-arg ZERODECK_BUILD_ID="${ZERODECK_BUILD_ID}" \
-  --build-arg ZERODECK_REQUIRE_BUILD_ID=1 .
-ZERODECK_EXPECTED_BUILD_ID="${ZERODECK_BUILD_ID}" just check-runtime v0.1.0  # smoke + both release archives
-just dist v0.1.0                  # release tarballs + SHA256SUMS into dist/
-```
 
 ### Dev Containers
 
 [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) opens the repository inside the
 same `dev` service for VS Code ("Reopen in Container"), GitHub Codespaces or any Dev Containers
-client. Biome, ruff, pyright and the Just syntax extension run against the pinned toolchain, and
-`just <recipe>` in its terminal runs directly.
+client. Oxlint/oxfmt (Vite+ via the Oxc extension) handle `frontend/`, Biome covers `website/`,
+and ruff, pyright and the Just syntax extension run against the pinned toolchain. The devcontainer
+sets no global TypeScript/TSX formatter because the two trees use different tools: format with
+`just fmt` (or `pnpm --dir frontend format` for `frontend/` and
+`pnpm exec biome format --write website` for `website/`), or pick the formatter per workspace in
+your editor; `just <recipe>` in its terminal runs directly.
 
 ### How the container works
 
@@ -177,7 +134,7 @@ client. Biome, ruff, pyright and the Just syntax extension run against the pinne
   Dev containers run without Linux capabilities and with `no-new-privileges`.
 - Each public recipe forwards to a private `_recipe`: in Docker by default, directly when
   `ZERODECK_NATIVE=1` is set or when already inside the container.
-- The `dev` container uses your machine's native architecture for speed; the Blood `0.0.28` image
+- The `dev` container uses your machine's native architecture for speed; the Blood `0.0.30` image
   (`tools/blood/Dockerfile`) and `Dockerfile`'s `blood` stage are `linux/amd64` only. The Steam Deck
   is `x86_64`; use `DOCKER_DEFAULT_PLATFORM=linux/amd64 just check` on Apple Silicon.
 - Blood builds use Ubuntu 26.04 (Clang/lld 21.1.8, glibc 2.43, OpenSSL 3.5.5) and are gated by
@@ -186,24 +143,40 @@ client. Biome, ruff, pyright and the Just syntax extension run against the pinne
 
 ### CI
 
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs one `just` recipe per job. Jobs use the
-`dev` image built by [`.github/actions/dev-image`](.github/actions/dev-image/action.yml) or the
-pinned Blood image built by [`.github/actions/blood-image`](.github/actions/blood-image/action.yml);
-the `website` and `docker` jobs use [`.github/actions/web-deps`](.github/actions/web-deps/action.yml),
-and `infra` needs no dev image. `dev-image` owns the `$HOME/.cache/zerodeck-ci` paths and exports them
-to later steps. Jobs marked **required** gate merges into `main`; the existing job ids stay stable
-for branch protection, with the `blood` job running the Blood verification.
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) is the authoritative job list and runs one
+`just` recipe per job (or the same recipe behind a runtime-image build). Jobs use the `dev` image
+built by [`.github/actions/dev-image`](.github/actions/dev-image/action.yml) or the pinned Blood
+image built by [`.github/actions/blood-image`](.github/actions/blood-image/action.yml); the
+`docker` job also uses [`.github/actions/web-deps`](.github/actions/web-deps/action.yml) for
+frontend dependencies, and `infra` needs no dev image. `dev-image` owns the
+`$HOME/.cache/zerodeck-ci` paths and exports them to later steps. Jobs marked **required** gate
+merges into `main`; the existing job ids stay stable for branch protection, with the `blood` job
+running the Blood verification.
 
 | Job | Recipe | Required on `main` |
 |---|---|:---:|
-| `blood` | `just check-blood` — `_blood-lint` (`_policy-check` + `blood check`), `_blood-test` (native + VM lanes), `_dto-check`, `_blood-build` (7 shipped app binaries; `apps/policy` is built in `_policy-check`) and `_release-security-check` | ✅ |
-| `infra` | `just lint-infra` — toolchain pins, sysroot sync, compose config, actionlint, zizmor and hadolint | ✅ |
-| `python` (after `python-tests`) | `just check-python` + `just check-release-scripts` + `just dev-smoke` (requires `python-tests` matrix `3.10–3.13`) | ✅ |
+| `blood` | `just check-blood` — `_blood-lint` (`_policy-check` + `blood check`), `_blood-test` (native + VM lanes), `_dto-check`, `_blood-build` (7 shipped app binaries; `apps/policy` is built in `_policy-check`) and `_release-security-check`; then `just docs-links`, `just bench-smoke` and `just bench-gate` (binary-size and PSS hard gates) | ✅ |
+| `infra` | `just lint-infra` — toolchain pins, sysroot sync, compose config, actionlint, zizmor, hadolint, shellcheck and repo rules (`tools/check-repo-rules.py`); the job also runs the gitleaks secret scan | ✅ |
+| `python-tests` | `just py-test-on <version>` on the `3.10–3.13` matrix | |
+| `python` (after `python-tests`) | `just check-python` + `just check-release-scripts` + `just dev-smoke` (requires the full `python-tests` matrix) | ✅ |
+| `clean-host` | `just clean-host-smoke` (bare non-root bootstrap diagnostics without Blood or Docker) | |
 | `frontend` | `just check-frontend` | ✅ |
-| `docker` | runtime image build, `just build-browser-harness`, `just check-runtime <tag>`, exports the `ci-package` artifact | ✅ |
-| `website` | `ZERODECK_NATIVE=1 just check-website` | |
+| `website` | `just check-website` and `just website-smoke` (Docker preview serve binding) | |
+| `docker` | runtime image build, no frontend source maps, `just build-browser-harness`, `just check-runtime <tag>`, exports the `ci-package` artifact | ✅ |
 | `lifecycle` (after `docker`) | `just test-lifecycle` (native suites: `apps/installer`, `apps/recover`, all `packages/lifecycle/*`), `just test-recovery`, and `just test-qualification` on the `ci-package` artifact (extra preview requirement, not a required `main` check) | |
 | `privileged` | `just test-privileged` | |
+
+### Automated checks
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) is authoritative for what fails a PR, and the
+[`justfile`](justfile) owns each recipe behind those jobs. The gates cover Blood policy, version,
+tests, builds and DTO parity; `just docs-links` (inside `just check` and the `blood` CI job;
+`just test-release-package <archive>` repeats it on the manual archive); Python, frontend and website
+checks; `just lint-infra` (pins, sysroot sync, compose, workflows, Dockerfile, shellcheck and
+`tools/check-repo-rules.py`, which also rejects stale `just <recipe>` references in docs); the
+gitleaks secret scan in the `infra` job; the binary-size and PSS budget gate (`just bench-gate`);
+release-script checks; and Docker runtime verification. `just doctor` prints grouped local
+environment diagnostics and exits non-zero on failures, with `fix:` lines for each problem.
 
 ### Other workflows
 
@@ -223,34 +196,28 @@ worker over the same WebSocket route the frontend uses, then repeats with a fixt
 must fail with its own exception. Daemon logs are printed when it fails. Archive packaging,
 qualification and the release / preview / channel publishing jobs are wired to `apps/release`.
 The CI `docker` job exports the packaged archives as the `ci-package` artifact; the `lifecycle`
-job downloads it, verifies `SHA256SUMS.txt`, and runs `just test-lifecycle` (unit/integration
-suites on `apps/installer`, `apps/recover`, and all `packages/lifecycle/*`),
-`just test-recovery`, and `just test-qualification` (the packaged harness consuming `ci-package`). Packaged qualification also runs in `qualify-release.yml` on the
+job downloads it, verifies `SHA256SUMS.txt`, and runs `just test-lifecycle`, `just test-recovery`
+and `just test-qualification`. Packaged qualification also runs in `qualify-release.yml` on the
 candidate archives. The online `install.sh` channel/exact/preview selection is active and verifies
 signed metadata and bounded downloads before the host transaction.
 
-The `infra` job runs `just lint-infra` (Blood pin check, glibc-sysroot sync,
-compose config, actionlint, zizmor and hadolint) without building a dev image. The `blood` job runs
-`just check-blood`: `_blood-lint` (`_policy-check` = `zerodeck-policy graph`,
-`zerodeck-policy license`, `zerodeck-policy symbol-floor` and `zerodeck-release versions check`,
-plus `blood check`), `_blood-test` (native **and** VM lanes via `zerodeck-policy test-gate`),
-`_dto-check` (44-file TS parity), `_blood-build` (7 shipped app binaries; `apps/policy` is built in `_policy-check`) and `_release-security-check`
-(`deploy/update/tests/security_w4_install_manifest_binding.sh`). The local `just check-policy` recipe
-runs the same `_policy-check` plus the website badge check. `blood lint` is advisory only
-and outside the gate: Blood 0.0.28 reports style advisories and exits non-zero, so do not use it
-as a merge gate.
-Because `package.lock` (Blood 0.0.28) has no license field, `package-licenses.json` is the reviewed
-metadata snapshot for each locked dependency; `zerodeck-policy license` fails closed if a locked
-entry has no license, a license outside the AGENTS §1 SPDX allowlist (`MIT`, `Apache-2.0`,
-`BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`, `CDLA-Permissive-2.0`), an unknown
-source URL, a non-40-hex commit, a non-`blake3` 64-hex hash, a mutable/wildcard ref, or metadata
-that disagrees with the lock.
+`just check-blood` runs `_policy-check` (`zerodeck-policy graph`, `zerodeck-policy license`,
+`zerodeck-policy symbol-floor` and `zerodeck-release versions check`), `blood check`, native and
+VM tests via `zerodeck-policy test-gate`, DTO parity, the 7 shipped app builds and
+`_release-security-check`; the local `just check-policy` recipe runs the same `_policy-check` plus
+the website badge check. `blood lint` is advisory only and outside the gate: Blood 0.0.30 reports
+style advisories and exits non-zero, so do not use it as a merge gate. Because `package.lock`
+(Blood 0.0.30) has no license field, `package-licenses.json` is the reviewed metadata snapshot for
+each locked dependency; `zerodeck-policy license` fails closed if a locked entry has no license, a
+license outside the repository SPDX allowlist (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`,
+`ISC`, `Zlib`, `Unicode-3.0`, `CDLA-Permissive-2.0`), an unknown source URL, a non-40-hex commit, a
+non-`blake3` 64-hex hash, a mutable/wildcard ref, or metadata that disagrees with the lock.
 
 ### Updating tools and dependencies
 
 - **Dependabot** opens weekly PRs (after a 7-day cooldown) for npm, pip, GitHub Actions and Docker
   base images. It does not bump the Blood toolchain, `just` or the pinned tools.
-- **Tools pinned in `Dockerfile` and `tools/blood/Dockerfile`** (Blood 0.0.28, just,
+- **Tools pinned in `Dockerfile` and `tools/blood/Dockerfile`** (Blood 0.0.30, just,
   ruff, pyright, pnpm, Playwright and gh) are bumped by hand: change the `ARG …_VERSION` and, for
   downloaded binaries, the matching `ARG …_SHA256_*` digest. The build fails closed on a mismatch.
   The duplicated `glibc-sysroot` stage and sysroot copy/rewrite block must stay in sync;
@@ -269,20 +236,13 @@ that disagrees with the lock.
 
 [`tools/blood/toolchain.env`](tools/blood/toolchain.env) is the single source of truth for the
 pinned Blood compiler (version, x86_64/aarch64 SHA-256 digests and commit). Every consumer reads it
-and `just lint-infra` fails closed on drift. Bump it with the tested tool:
-
-```bash
-just blood-pin                    # show the pinned version, digests, commit and image tag
-just blood-upgrade 0.0.28         # rewrite the pin, workspace.blood and the prose allowlist
-# offline: just release pin upgrade 0.0.28 --sums-file SHA256SUMS.txt
-```
-
-Then follow the printed next steps: rebuild both images (`just setup` or the two `docker build`
-commands), run `blood pkg update` in the new image, run
-`just release pin sync-licenses --force-hashes`, run `just check-blood`, `just check-policy` and
-`just lint-infra`, and regenerate the badge (`zerodeck-release website badge`). See
-[`tools/blood/README.md`](tools/blood/README.md#re-pinning-the-toolchain) for what the tool rewrites,
-skips and reports as leftovers.
+and `just lint-infra` fails closed on drift. Bump it with the tested tool
+(`just blood-pin` prints the current pin and `just blood-upgrade <version>` rewrites it; offline
+use `just release pin upgrade <version> --sums-file SHA256SUMS.txt`) and follow the canonical
+checklist in
+[`tools/blood/README.md`](tools/blood/README.md#re-pinning-the-toolchain), which covers image
+rebuilds, `workspace.blood` grants, `package.lock`/`package-licenses.json`, `blood rewrite`, the
+required gates and the manual documentation review.
 
 ### Running natively
 
@@ -295,7 +255,7 @@ ZERODECK_NATIVE=1 just check
 
 Native prerequisites:
 
-- **Blood `0.0.28`** (`blood-0.0.28-linux-x86_64.tar.gz`, verified against `BLOOD_SHA256_AMD64` in
+- **Blood `0.0.30`** (`blood-0.0.30-linux-x86_64.tar.gz`, verified against `BLOOD_SHA256_AMD64` in
   `tools/blood/toolchain.env`; export `BLOOD_STD_STORE` pointing at the extracted `std-store`, see
   [`tools/blood/README.md`](tools/blood/README.md) and [`tools/blood/Dockerfile`](tools/blood/Dockerfile))
 - **`git`** (required by `blood pkg fetch`/`update`/`lock`)
@@ -303,7 +263,8 @@ Native prerequisites:
 - **`libsodium-dev` and `libssl-dev`** (OpenSSL 3 headers; `libsodium` is required by `zerodeckctl`,
   `zerodeck-install`, `zerodeck-release` and `zerodeck-signer`)
 - **`just` >= 1.59.0** (optional for `./scripts/dev`; required for `just` recipes)
-- **Node 26+** with **`pnpm@12.29.0`** (never `npm` or `yarn`)
+- **Node 26+** with **`pnpm@12.29.0`** (never `npm` or `yarn`); for native browser tests run
+  `pnpm --dir frontend exec playwright install chromium` once
 - **Python >= 3.10** (`just py-matrix` tests `3.10`, `3.11`, `3.12` and `3.13`; the dev image ships `3.14`)
 
 Run `blood pkg fetch` once to populate `$HOME/.cache/blood`. Recipes that are Docker by nature
@@ -316,24 +277,27 @@ Run `blood pkg fetch` once to populate `$HOME/.cache/blood`. Recipes that are Do
 - User-facing procedures belong in the [Steam Deck guide](docs/guides/steamdeck.md); architecture,
   wire contracts and security details belong under [`docs/architecture/`](docs/architecture) and
   [`SECURITY.md`](SECURITY.md). Do not duplicate a procedure across the README, guide and runbook.
-- `just docs-links` (which runs `zerodeck-release docs-links check`) checks relative Markdown links,
-  fragments against local Markdown headings, and required pages. It ignores fenced code, inline
-  code, HTML comments, absolute URLs and bare `#anchor` links — verify in-page TOC anchors manually
-  when renaming headings. Run it after moving, renaming or adding a referenced page or heading.
-  `just test-release-package <archive>` runs the same link check against the documentation packaged
-  inside a manual archive.
+- `just docs-links` (also run by `just check` and the `blood` CI job, and backed by
+  `zerodeck-release docs-links check`) checks relative Markdown links, bare `#anchor` fragments
+  against local Markdown headings, and required pages. It skips fenced and inline code, HTML
+  comments, absolute URLs and ignored directories. Run it after moving, renaming or adding a
+  referenced page or heading. `just test-release-package <archive>` runs the same link check against
+  the documentation packaged inside a manual archive.
 - Architecture decisions are recorded as ADRs in [`docs/architecture/adr/`](docs/architecture/adr).
-  Do not rewrite an accepted ADR; add a new one and list it in the ADR index.
-- The published site (`website/`) is an Astro + Fumadocs build that copies the canonical markdown
-  through `website/scripts/sync-docs.mjs` and groups it with `meta.json` files next to the
-  sources (`docs/meta.json`, `docs/guides/meta.json`, `docs/architecture/meta.json`,
-  `docs/architecture/adr/meta.json`). A `meta.json` supports `title`, `icon`, `defaultOpen`,
-  `pagesIndex` and an ordered `pages` list — a name selects a sibling page or folder, `...` keeps
-  the remaining entries in alphabetical order, `!name` hides one, and `---Label---` inserts a
-  separator. Keep `"..."` in folders where new pages should appear automatically. Sidebar icons
-  come from the small allowlist in `website/src/lib/source.ts` (`book-open`, `layers`,
-  `scroll-text`); add an SVG path list there to use a new one. Page slugs come from the file
-  paths, so moving a page changes its URL — update links and the manifest tests.
+  Do not rewrite an accepted ADR; add a new one and list it in the ADR index. Committed
+  multi-session plans live under [`docs/plans/`](docs/plans/README.md); they are working memory,
+  not decisions.
+- The published site is a Blood Web static build (`apps/website`, entry `website.main`) that reads
+  the canonical markdown allowlist in `apps/website/meta.blood` and groups it with `meta.json`
+  files next to the sources (`docs/meta.json`, `docs/guides/meta.json`,
+  `docs/architecture/meta.json`, `docs/architecture/adr/meta.json`). A `meta.json` supports
+  `title`, `defaultOpen`, `pagesIndex` and an ordered `pages` list — a name selects a sibling page
+  or folder, `...` keeps the remaining entries in alphabetical order, and unknown entries are
+  ignored. Keep `"..."` in folders where new pages should appear automatically; `icon` values are
+  accepted for compatibility but not rendered. Page slugs come from the file paths, so moving a
+  page changes its URL — update links and the website tests. `just website-blood-build` writes
+  `website/dist-blood` and `tools/website-assets/pagefind.sh` builds the Pagefind search index
+  (`pagefind/`) used by the search dialog.
 
 ## Pull requests and commits
 
@@ -358,7 +322,10 @@ Every PR title follows `<type>(<optional scope>): <short imperative summary>` an
 1. Search [existing issues](https://github.com/ygorsimoes/zerodeck/issues) and read the relevant
    reference page before changing a wire or IPC contract.
 2. Run `just check` and confirm every check passes. If you touched the `Dockerfile`, `compose.yaml`,
-   the `justfile` or `.github/`, run `just ci`.
+   the `justfile`, `.github/`, lifecycle/recovery code or documentation, also run the relevant
+   recipes from [CI](#ci) (`.github/workflows/ci.yml` is authoritative; `just ci` adds
+   `py-matrix`, `lint-infra`, `smoke` and `test-privileged`, but not lifecycle/recovery,
+   `check-runtime`, `clean-host-smoke` or `bench-smoke`).
 3. Fill in the [pull request template](.github/pull_request_template.md), including the exact
    commands you ran and any optional on-device evidence.
 4. Keep the PR focused and small enough to review clearly.

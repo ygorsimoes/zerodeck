@@ -141,7 +141,7 @@ with open(os.path.join(tmp, "digests.env"), "w", encoding="utf-8") as fh:
     fh.write(f"EVIL_MANAGED_SHA={evil_managed_sha}\n")
 PY
 
-# shellcheck disable=SC1090
+# shellcheck disable=SC1090,SC1091 # Generated digest file is created by the Python snippet above.
 source "${tmp}/digests.env"
 
 helper_sha="$(sha256sum "${helper_bin}" | cut -d' ' -f1)"

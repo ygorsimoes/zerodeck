@@ -15,14 +15,12 @@ import {
 } from '../../protocol/validation.ts';
 import { IndeterminateOutcomeError } from '../../wsrouter.ts';
 import {
-  type AdminAuthorization,
   type AdminCancelResult,
   type AdminCheckResult,
   type AdminOperation,
   type AdminPhase,
   type AdminPlan,
   type InstalledIdentity,
-  isAdminAuthorization,
   QAM_ADMIN_CAPABILITY,
   QAM_STATUS_CAPABILITY,
   SYSTEM_STATUS_SCHEMA,
@@ -50,7 +48,7 @@ export function isSystemStatusCompatible(value: unknown): value is SystemStatus 
 }
 
 /** Whether the daemon advertised the QAM administration capability in this status. */
-export function hasAdminCapability(status: SystemStatus): boolean {
+function hasAdminCapability(status: SystemStatus): boolean {
   return status.capabilities.includes(QAM_ADMIN_CAPABILITY);
 }
 
@@ -72,7 +70,7 @@ export function isActiveOperation(operation: AdminOperation | null | undefined):
  * Whether a plan carries a usable id, timestamps that convert to a finite date and an expiry
  * strictly after `nowMs`; malformed or expired plans fail closed.
  */
-export function isPlanUnexpired(plan: AdminPlan | null | undefined, nowMs: number): boolean {
+function isPlanUnexpired(plan: AdminPlan | null | undefined, nowMs: number): boolean {
   if (!plan || typeof plan.id !== 'string' || plan.id.length === 0) return false;
   if (typeof plan.expires_at !== 'number' || !Number.isFinite(plan.expires_at)) return false;
   if (!Number.isFinite(nowMs)) return false;
@@ -105,7 +103,7 @@ export function installedGenerationKey(status: SystemStatus | null | undefined):
  * Compares two installed identities by version and build id, then by digest when both record one.
  * A missing identity or digest is treated as compatible rather than proving a mismatch.
  */
-export function sameInstalledIdentity(
+function sameInstalledIdentity(
   left: InstalledIdentity | null | undefined,
   right: InstalledIdentity | null | undefined,
 ): boolean {
@@ -146,7 +144,7 @@ export function snapshotOf(state: SystemRemoteState): SystemSnapshot | null {
 }
 
 /** Projects a remote state into the presentation metadata attached to a status snapshot. */
-export function remoteMeta(state: SystemRemoteState): SystemRemoteMeta {
+function remoteMeta(state: SystemRemoteState): SystemRemoteMeta {
   switch (state.kind) {
     case 'loading':
       return { kind: 'loading' };
@@ -350,9 +348,4 @@ export function isAdminPlanShape(value: unknown): value is AdminPlan {
 /** Structural guard for an admin operation parsed from an untrusted reply. */
 export function isAdminOperationShape(value: unknown): value is AdminOperation {
   return validates(parseAdminOperation, value);
-}
-
-/** Structural guard for the closed admin authorization enum. */
-export function isAuthorization(value: unknown): value is AdminAuthorization {
-  return isAdminAuthorization(value);
 }

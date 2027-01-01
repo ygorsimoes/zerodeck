@@ -1,84 +1,82 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
-import { tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { type TestContext, test } from 'node:test';
+import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { collectDistIssues, defaultDistDir, SITE_BASE } from '../scripts/check-dist.mjs';
-import { readBloodToolchain } from '../src/lib/blood-version.ts';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const distDir = path.join(repoRoot, 'website/dist-blood');
+const SITE_BASE = '/zerodeck';
 
-function makeDist(t: TestContext, files: Record<string, string>) {
-  const dist = mkdtempSync(path.join(tmpdir(), 'zerodeck-dist-'));
-  t.after(() => rmSync(dist, { recursive: true, force: true }));
-  for (const [relative, content] of Object.entries(files)) {
-    const file = path.join(dist, relative);
-    mkdirSync(path.dirname(file), { recursive: true });
-    writeFileSync(file, content, 'utf8');
-  }
-  return dist;
+function htmlFiles(directory: string): string[] {
+  const out: string[] = [];
+  const walk = (current: string): void => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const absolute = path.join(current, entry.name);
+      if (entry.isDirectory()) walk(absolute);
+      else if (entry.name.endsWith('.html')) out.push(absolute);
+    }
+  };
+  walk(directory);
+  return out;
 }
 
 test('exported HTML internal links and assets resolve under /zerodeck', () => {
-  const issues = collectDistIssues();
-  assert.deepEqual(issues, []);
+  const binary = path.join(repoRoot, '.blood/bin/zerodeck-release');
+  assert.ok(existsSync(binary), 'build zerodeck-release before running website dist tests');
+  const output = execFileSync(
+    binary,
+    ['website', 'check-dist', '--dist', distDir, '--repo-root', repoRoot],
+    { encoding: 'utf8' },
+  );
+  assert.match(output, /checked exported HTML links and assets/i);
 });
 
-test('exported landing shows the Blood toolchain version from workspace.blood', () => {
-  const html = readFileSync(path.join(defaultDistDir, 'index.html'), 'utf8');
-  assert.ok(html.includes(`Blood ${readBloodToolchain()}`));
+test('exported landing shows the build-from-main command and Blood claims', () => {
+  const html = readFileSync(path.join(distDir, 'index.html'), 'utf8');
+  assert.ok(html.includes('git clone https://github.com/ygorsimoes/zerodeck.git'));
+  assert.ok(html.includes('./scripts/dev'));
+  assert.ok(html.includes('no Blood-era ZeroDeck release has been published yet'));
+  assert.ok(html.includes('native blood'));
+  assert.ok(html.includes('data-testid="install-command"'));
+  assert.ok(html.includes('data-testid="search-trigger"'));
+  assert.ok(html.includes('data-zd-search-dialog'));
 });
 
 test('exported HTML has no published-release or changelog links', () => {
-  const htmlFiles: string[] = [];
-  const walk = (directory: string): void => {
-    for (const entry of readdirSync(directory, { withFileTypes: true })) {
-      const absolute = path.join(directory, entry.name);
-      if (entry.isDirectory()) walk(absolute);
-      else if (entry.name.endsWith('.html')) htmlFiles.push(absolute);
-    }
-  };
-  walk(defaultDistDir);
-  assert.ok(htmlFiles.length > 0, 'the build must contain HTML pages');
-  for (const file of htmlFiles) {
-    const relative = path.relative(defaultDistDir, file);
+  const files = htmlFiles(distDir);
+  assert.ok(files.length > 0, 'the build must contain HTML pages');
+  for (const file of files) {
+    const relative = path.relative(distDir, file);
     const html = readFileSync(file, 'utf8');
     assert.equal(html.includes('releases/latest'), false, `${relative} links to releases/latest`);
     assert.equal(html.includes('/changelog/'), false, `${relative} links to /changelog/`);
   }
-  assert.equal(existsSync(path.join(defaultDistDir, 'changelog')), false);
-  const sitemap = readFileSync(path.join(defaultDistDir, 'sitemap-0.xml'), 'utf8');
+  assert.equal(existsSync(path.join(distDir, 'changelog')), false);
+  const sitemap = readFileSync(path.join(distDir, 'sitemap.xml'), 'utf8');
   assert.equal(sitemap.includes('/changelog/'), false, 'sitemap must not include /changelog/');
+  assert.equal(sitemap.includes('/404'), false, 'sitemap must not include the 404 page');
+  assert.equal(/\.md</.test(sitemap), false, 'sitemap must not include raw markdown routes');
 });
 
-test('exported docs sidebar groups pages in order and keeps Download reachable', () => {
-  const html = readFileSync(path.join(defaultDistDir, 'docs/index.html'), 'utf8');
-  const start = html.indexOf('id="nd-sidebar"');
+test('exported docs sidebar groups pages in order', () => {
+  const html = readFileSync(path.join(distDir, 'docs/index.html'), 'utf8');
+  const start = html.indexOf('<div class="zd-sidebar-desktop">');
   assert.notEqual(start, -1, 'docs sidebar must be server-rendered');
-  const end = html.indexOf('</aside>', start);
+  const end = html.indexOf('</div>', html.indexOf('</nav>', start));
   const sidebar = html.slice(start, end);
 
   assert.match(sidebar, />Documentation</);
-  assert.ok(sidebar.includes(`href="${SITE_BASE}/download/"`), 'docs sidebar must link Download');
-  assert.match(sidebar, />Download</);
+  assert.equal(sidebar.includes('>Overview<'), false);
 
   const orderedMarkers = [
-    'fd-page-tree-item-name">Guides',
-    `href="${SITE_BASE}/docs/guides/steamdeck"`,
-    'fd-page-tree-item-name">Architecture',
-    `href="${SITE_BASE}/docs/contributing"`,
-    `href="${SITE_BASE}/docs/security"`,
-    `href="${SITE_BASE}/docs/release"`,
+    '>Guides<',
+    `href="${SITE_BASE}/docs/guides/steamdeck/"`,
+    '>Architecture<',
+    `href="${SITE_BASE}/docs/contributing/"`,
+    `href="${SITE_BASE}/docs/security/"`,
+    `href="${SITE_BASE}/docs/release/"`,
   ];
   let previous = -1;
   for (const marker of orderedMarkers) {
@@ -89,7 +87,6 @@ test('exported docs sidebar groups pages in order and keeps Download reachable',
   }
 
   // The overview entry is the docs index itself: a single active link, never a duplicate.
-  assert.equal(sidebar.includes('fd-page-tree-item-name">Overview'), false);
   assert.equal(
     sidebar.split(`href="${SITE_BASE}/docs/"`).length - 1,
     1,
@@ -97,82 +94,53 @@ test('exported docs sidebar groups pages in order and keeps Download reachable',
   );
 });
 
+test('landing teaser and benchmarks page render the measured comparison snapshot', () => {
+  const landing = readFileSync(path.join(distDir, 'index.html'), 'utf8');
+  const teaser = landing.match(/<section id="benchmarks"[\s\S]*?<\/section>/)?.[0] ?? '';
+  assert.ok(teaser.includes('zd-bench-teaser-line'));
+  assert.match(teaser, /× smaller binary/);
+  assert.match(teaser, /× faster startup/);
+  assert.ok(teaser.includes('Decky Loader v4.0.0'));
+  assert.ok(teaser.includes('href="/zerodeck/benchmarks/"'));
+
+  const benchmarks = readFileSync(path.join(distDir, 'benchmarks/index.html'), 'utf8');
+  assert.ok(benchmarks.includes('ZeroDeck vs <span class="zd-nowrap">Decky Loader v4.0.0</span>'));
+  assert.match(
+    benchmarks,
+    /Decky Loader is <strong>\d+\.\d{2}×<\/strong> faster on raw throughput/,
+  );
+  assert.ok(benchmarks.includes('data-stat="startup"'));
+  assert.ok(benchmarks.includes('data-stat="size"'));
+  assert.ok(benchmarks.includes('data-stat="memory"'));
+  assert.ok(benchmarks.includes('data-stat="throughput"'));
+  assert.ok(benchmarks.includes('data-player="zerodeck"'));
+  assert.ok(benchmarks.includes('data-player="decky"'));
+  assert.ok(benchmarks.includes('zd-bench-stat-block--loss'));
+  assert.ok(benchmarks.includes('zd-bench-stat-head'));
+  assert.ok(benchmarks.includes('DECKY FASTER'));
+  assert.ok(benchmarks.includes('2,778.39&nbsp;req/s'));
+  assert.ok(benchmarks.includes('5,906.65&nbsp;req/s'));
+  assert.ok(benchmarks.includes('zd-bench-cred'));
+  assert.ok(existsSync(path.join(distDir, 'benchmarks/latest.json')));
+});
+
 test('docs overview title does not repeat the ZeroDeck brand', () => {
-  const html = readFileSync(path.join(defaultDistDir, 'docs/index.html'), 'utf8');
+  const html = readFileSync(path.join(distDir, 'docs/index.html'), 'utf8');
   assert.match(html, /<title>ZeroDeck documentation<\/title>/);
   assert.equal(html.includes('<title>ZeroDeck documentation — ZeroDeck</title>'), false);
 });
 
-test('same-page fragments match ids and external or self fragments are ignored', (t) => {
-  const dist = makeDist(t, {
-    'index.html': [
-      '<a href="#start">Start</a>',
-      '<a href="#%E2%82%AC">Euro</a>',
-      '<a href="#">Top</a>',
-      '<a href="https://example.com/#missing">External</a>',
-      '<a href="//example.com/#missing">Protocol relative</a>',
-      '<section id="start"></section>',
-      '<section id="€"></section>',
-    ].join(''),
-  });
-  assert.deepEqual(collectDistIssues(dist), []);
-});
-
-test('missing same-page fragments are reported', (t) => {
-  const dist = makeDist(t, {
-    'index.html': '<a href="#missing">Missing</a><section id="present"></section>',
-  });
-  const issues = collectDistIssues(dist);
-  assert.equal(issues.length, 1);
-  const [issue] = issues;
-  assert.ok(issue);
-  assert.match(issue, /same-page fragment "#missing"/);
-});
-
-test('cross-page fragments match ids and decode entities', (t) => {
-  const dist = makeDist(t, {
-    'index.html': [
-      '<a href="/zerodeck/docs/#start-here">Start</a>',
-      '<a href="/zerodeck/docs/#a&amp;b">Entities</a>',
-    ].join(''),
-    'docs/index.html': '<h2 id="start-here"></h2><h2 id="a&amp;b"></h2>',
-  });
-  assert.deepEqual(collectDistIssues(dist), []);
-});
-
-test('missing cross-page fragments are reported', (t) => {
-  const dist = makeDist(t, {
-    'index.html': '<a href="/zerodeck/docs/#missing-anchor">Missing</a>',
-    'docs/index.html': '<h2 id="present"></h2>',
-  });
-  const issues = collectDistIssues(dist);
-  assert.equal(issues.length, 1);
-  const [issue] = issues;
-  assert.ok(issue);
-  assert.match(issue, /cross-page fragment "\/zerodeck\/docs\/#missing-anchor"/);
-  assert.match(issue, /docs\/index\.html/);
-});
-
 test('docs pages have unique, non-empty meta descriptions', () => {
-  const docsDir = path.join(defaultDistDir, 'docs');
-  const htmlFiles: string[] = [];
-  const walk = (directory: string): void => {
-    for (const entry of readdirSync(directory, { withFileTypes: true })) {
-      const absolute = path.join(directory, entry.name);
-      if (entry.isDirectory()) walk(absolute);
-      else if (entry.name.endsWith('.html')) htmlFiles.push(absolute);
-    }
-  };
-  walk(docsDir);
-  assert.ok(htmlFiles.length > 0, 'the docs build must contain HTML pages');
+  const files = htmlFiles(path.join(distDir, 'docs'));
+  assert.ok(files.length > 0, 'the docs build must contain HTML pages');
 
   const descriptions = new Map<string, string[]>();
-  for (const file of htmlFiles) {
+  for (const file of files) {
     const html = readFileSync(file, 'utf8');
     const match = /<meta name="description" content="([^"]*)"/.exec(html);
     const description = match?.[1]?.trim() ?? '';
-    assert.ok(description.length > 0, `${path.relative(defaultDistDir, file)} has no description`);
-    const relative = path.relative(defaultDistDir, file);
+    assert.ok(description.length > 0, `${path.relative(distDir, file)} has no description`);
+    const relative = path.relative(distDir, file);
     descriptions.set(description, [...(descriptions.get(description) ?? []), relative]);
   }
   const duplicates = [...descriptions.entries()].filter(([, pages]) => pages.length > 1);
@@ -194,38 +162,32 @@ test('social and touch icons are real PNGs with expected dimensions', () => {
   assert.deepEqual(pngSize('favicon-32x32.png'), { width: 32, height: 32 });
 });
 
-test('every exported page cache-busts icon and social image URLs by content hash', () => {
-  const assetsDir = path.join(repoRoot, 'website/public/docs/assets');
-  const assetHash = (name: string) =>
-    createHash('sha256')
-      .update(readFileSync(path.join(assetsDir, name)))
-      .digest('hex')
-      .slice(0, 8);
-  const expected = {
-    'logo.svg': assetHash('logo.svg'),
-    'favicon-32x32.png': assetHash('favicon-32x32.png'),
-    'apple-touch-icon.png': assetHash('apple-touch-icon.png'),
-    'og-image.png': assetHash('og-image.png'),
-  };
+test('every exported page references hashed icon and social image assets that exist', () => {
+  const assetsDir = path.join(distDir, 'assets');
   const attrsOf = (tag: string): Record<string, string> =>
     Object.fromEntries(
       [...tag.matchAll(/([a-zA-Z_:][\w:.-]*)="([^"]*)"/g)].map((match) => [match[1], match[2]]),
     );
-
-  const htmlFiles: string[] = [];
-  const walk = (directory: string): void => {
-    for (const entry of readdirSync(directory, { withFileTypes: true })) {
-      const absolute = path.join(directory, entry.name);
-      if (entry.isDirectory()) walk(absolute);
-      else if (entry.name.endsWith('.html')) htmlFiles.push(absolute);
-    }
+  const expectHashedAsset = (relative: string, kind: string, href: string | undefined) => {
+    assert.ok(href, `${relative} is missing the ${kind} href`);
+    const url = new URL(href, `https://example.invalid${SITE_BASE}/`);
+    const [stem, ext] = kind.split('.');
+    const match = new RegExp(`^${SITE_BASE}/assets/${stem}\\.[0-9a-f]{12}\\.${ext}$`).exec(
+      url.pathname,
+    );
+    assert.ok(
+      match,
+      `${relative} ${kind} must use a content-hashed asset URL, got ${url.pathname}`,
+    );
+    const assetFile = path.join(assetsDir, path.basename(url.pathname));
+    assert.ok(existsSync(assetFile), `${relative} references missing asset ${url.pathname}`);
   };
-  walk(defaultDistDir);
-  assert.ok(htmlFiles.length > 0, 'the exported site must contain HTML pages');
 
-  for (const file of htmlFiles) {
+  const files = htmlFiles(distDir);
+  assert.ok(files.length > 0, 'the exported site must contain HTML pages');
+  for (const file of files) {
     const html = readFileSync(file, 'utf8');
-    const relative = path.relative(defaultDistDir, file).split(path.sep).join('/');
+    const relative = path.relative(distDir, file).split(path.sep).join('/');
     const links = [...html.matchAll(/<link\b[^>]*>/gi)].map((match) => attrsOf(match[0]));
     const metas = [...html.matchAll(/<meta\b[^>]*>/gi)].map((match) => attrsOf(match[0]));
 
@@ -237,28 +199,16 @@ test('every exported page cache-busts icon and social image URLs by content hash
     assert.equal(pngIcons.length, 1, `${relative} must have one PNG icon link`);
     assert.equal(appleIcons.length, 1, `${relative} must have one apple-touch-icon link`);
 
-    const checks: [string, string | undefined][] = [
-      ['logo.svg', svgIcons[0]?.href],
-      ['favicon-32x32.png', pngIcons[0]?.href],
-      ['apple-touch-icon.png', appleIcons[0]?.href],
-    ];
-    for (const [name, href] of checks) {
-      assert.ok(href, `${relative} is missing the ${name} href`);
-      const url = new URL(href, `https://example.invalid${SITE_BASE}/`);
-      assert.equal(url.pathname, `${SITE_BASE}/docs/assets/${name}`, `${relative} ${name} path`);
-      assert.equal(
-        url.searchParams.get('v'),
-        expected[name as keyof typeof expected],
-        `${relative} ${name} cache-busting hash`,
-      );
-    }
+    expectHashedAsset(relative, 'logo.svg', svgIcons[0]?.href);
+    expectHashedAsset(relative, 'favicon-32x32.png', pngIcons[0]?.href);
+    expectHashedAsset(relative, 'apple-touch-icon.png', appleIcons[0]?.href);
 
     const ogImage = metas.find((meta) => meta.property === 'og:image')?.content;
     const twitterImage = metas.find((meta) => meta.name === 'twitter:image')?.content;
     assert.ok(ogImage, `${relative} is missing og:image`);
     assert.equal(twitterImage, ogImage, `${relative} twitter:image must match og:image`);
-    const imageUrl = new URL(ogImage);
-    assert.equal(imageUrl.pathname, `${SITE_BASE}/docs/assets/og-image.png`);
-    assert.equal(imageUrl.searchParams.get('v'), expected['og-image.png']);
+    const imagePath = new URL(ogImage).pathname;
+    assert.match(imagePath, /^\/zerodeck\/assets\/og-image\.[0-9a-f]{12}\.png$/);
+    assert.ok(existsSync(path.join(assetsDir, path.basename(imagePath))));
   }
 });

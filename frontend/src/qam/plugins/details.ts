@@ -5,11 +5,12 @@
 
 import { createElement, type ReactNode } from 'react';
 
+import { Button } from '../../ui/index.ts';
 import { PanelBoundary } from '../boundary.ts';
 import type { QamHealthEntry, QamPluginEntry, QamViewProps } from '../view.ts';
 
 /** Formats a worker sample for the panel; `null` when the platform exposes no metrics. */
-export function formatHealth(entry: QamHealthEntry | undefined): string | null {
+function formatHealth(entry: QamHealthEntry | undefined): string | null {
   if (!entry) return null;
   const parts: string[] = [];
   if (typeof entry.rss_bytes === 'number') {
@@ -30,6 +31,7 @@ export function renderPluginDetails(props: QamViewProps, selected: QamPluginEntr
   const index = props.plugins.findIndex((plugin) => plugin.name === selected.name);
   const atStart = index <= 0;
   const atEnd = index < 0 || index === props.plugins.length - 1;
+  const isBusy = props.busy === selected.name;
   return createElement(
     'article',
     { 'data-testid': 'zerodeck-qam-plugin' },
@@ -37,8 +39,13 @@ export function renderPluginDetails(props: QamViewProps, selected: QamPluginEntr
       'div',
       { className: 'zerodeck-qam-actions' },
       createElement(
-        'button',
-        { type: 'button', 'aria-label': 'Back to plugins', onClick: () => props.onBack?.() },
+        Button,
+        {
+          variant: 'secondary',
+          iconOnly: true,
+          'aria-label': 'Back to plugins',
+          onClick: () => props.onBack?.(),
+        },
         '←',
       ),
       createElement('strong', null, selected.name),
@@ -64,11 +71,13 @@ export function renderPluginDetails(props: QamViewProps, selected: QamPluginEntr
         { className: 'zerodeck-qam-manage-controls' },
         props.onMove
           ? createElement(
-              'button',
+              Button,
               {
-                type: 'button',
+                variant: 'secondary',
+                iconOnly: true,
                 'aria-label': `Move ${selected.name} up`,
-                disabled: props.busy === selected.name || atStart,
+                disabled: atStart,
+                busy: isBusy,
                 onClick: () => props.onMove?.(selected.name, -1),
               },
               '↑',
@@ -76,41 +85,43 @@ export function renderPluginDetails(props: QamViewProps, selected: QamPluginEntr
           : null,
         props.onMove
           ? createElement(
-              'button',
+              Button,
               {
-                type: 'button',
+                variant: 'secondary',
+                iconOnly: true,
                 'aria-label': `Move ${selected.name} down`,
-                disabled: props.busy === selected.name || atEnd,
+                disabled: atEnd,
+                busy: isBusy,
                 onClick: () => props.onMove?.(selected.name, 1),
               },
               '↓',
             )
           : null,
         createElement(
-          'button',
+          Button,
           {
-            type: 'button',
-            disabled: props.busy === selected.name,
+            variant: 'secondary',
+            busy: isBusy,
             onClick: () => props.onTogglePlugin(selected),
           },
           selected.disabled ? 'Enable' : 'Disable',
         ),
         createElement(
-          'button',
+          Button,
           {
-            type: 'button',
-            disabled: props.busy === selected.name,
+            variant: 'secondary',
+            busy: isBusy,
             onClick: () => props.onReload(selected.name),
           },
-          props.busy === selected.name ? 'Working…' : 'Reload',
+          isBusy ? 'Working…' : 'Reload',
         ),
         props.onUninstall
           ? createElement(
-              'button',
+              Button,
               {
-                type: 'button',
+                variant: 'danger',
                 'data-testid': 'zerodeck-uninstall-plugin',
-                disabled: props.busy === selected.name,
+                busy: isBusy,
                 onClick: () => props.onUninstall?.(selected.name),
               },
               'Uninstall',

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from 'vite-plus/test';
 
 import { createNativeQamAdapter } from '../src/qam/native/adapter.ts';
 import type { ComponentCandidate } from '../src/steam/patch.ts';

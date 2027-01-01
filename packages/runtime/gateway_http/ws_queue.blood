@@ -58,7 +58,7 @@ pub struct WsCloseReport {
 /// inside `on_upgrade_detach` and reconstructed via `http.Duplex.from_fd` when drained.
 priv struct QueuedDetach {
     priv id: http.ConnId,
-    priv fd: i32,
+    priv fd: std.os.Fd,
     priv buffered: std.bytes.Bytes,
     priv session: Option<str>,
 }
@@ -296,6 +296,16 @@ priv fn mutex_read_rejected_bytes(m: std.sync.Mutex<DetachState>) -> u64 {
     std.sync.Mutex.with<DetachState, u64>(m, |mut st: DetachState| -> u64 { st.rejected_bytes })
 }
 
+priv fn drop_queued_detach(move item: Option<QueuedDetach>) needs { std.sys.Net } {
+    match move item {
+        .Some(q) => {
+            let QueuedDetach { id: _, fd, buffered: _, session: _ } = move q
+            std.sys.Net.close_quiet(move fd)
+        },
+        .None => (),
+    }
+}
+
 priv fn release_detach_state(move inner: std.sync.Shared<std.sync.Mutex<DetachState>>) needs { std.sys.Net } {
     std.sync.Shared.release_with<std.sync.Mutex<DetachState>>(
         move inner,
@@ -303,7 +313,7 @@ priv fn release_detach_state(move inner: std.sync.Shared<std.sync.Mutex<DetachSt
             let st = std.sync.Mutex.into_inner<DetachState>(move m)
             for item in move st.items {
                 let QueuedDetach { id: _, fd, buffered: _, session: _ } = move item
-                std.sys.Net.close_quiet(move std.os.from_raw(fd))
+                std.sys.Net.close_quiet(move fd)
             }
         },
     )
@@ -339,23 +349,31 @@ priv fn push_limited(
     max_items: u64,
     max_bytes: u64,
 ) needs { std.sys.Net } {
-    let (id, fd, buffered) = http.DetachedConn.into_raw(move detached)
-    let pending: Option<QueuedDetach> = .Some(QueuedDetach { id, fd, buffered, session: .None })
-    let refused_opt: Option<QueuedDetach> = std.sync.Shared.with<std.sync.Mutex<DetachState>, Option<QueuedDetach>>(
-        q.inner,
-        |m: std.sync.Mutex<DetachState>| -> Option<QueuedDetach> {
-            mutex_push_detach(m, mut pending, max_connections, max_items, max_bytes)
+    let id = http.DetachedConn.id(detached)
+    match http.DetachedConn.into_fd(move detached) {
+        .Ok(parts) => {
+            let (fd, buffered) = move parts
+            let pending: Option<QueuedDetach> = .Some(QueuedDetach { id, fd, buffered, session: .None })
+            let refused_opt: Option<QueuedDetach> = std.sync.Shared.with<std.sync.Mutex<DetachState>, Option<QueuedDetach>>(
+                q.inner,
+                |m: std.sync.Mutex<DetachState>| -> Option<QueuedDetach> {
+                    mutex_push_detach(m, mut pending, max_connections, max_items, max_bytes)
+                },
+            )
+            match refused_opt {
+                .Some(item) => {
+                    let QueuedDetach { id: _, fd: refused_fd, buffered: _, session: _ } = move item
+                    let frame = ws_session.encode_close_lossy(WS_REFUSE_CLOSE_CODE, WS_REFUSE_CLOSE_REASON)
+                    let _ = std.sys.Net.send_vectored2(refused_fd, frame.view_of(), b"") ?? 0u64
+                    std.sys.Net.close_quiet(move refused_fd)
+                }
+                .None => ()
+            }
+            drop_queued_detach(move pending)
         },
-    )
-    match refused_opt {
-        .Some(item) => {
-            let QueuedDetach { id: _, fd: refused_fd, buffered: _, session: _ } = move item
-            let sock = std.os.from_raw(refused_fd)
-            let frame = ws_session.encode_close_lossy(WS_REFUSE_CLOSE_CODE, WS_REFUSE_CLOSE_REASON)
-            let _ = std.sys.Net.send_vectored2(sock, frame.view_of(), b"") ?? 0u64
-            std.sys.Net.close_quiet(move sock)
-        }
-        .None => ()
+        .Err(back) => {
+            back.close()
+        },
     }
 }
 
@@ -505,7 +523,7 @@ pub fn WsDetachQueue.drain_into(q: WsDetachQueue, mut ws_loop: WsLoop, now_ns: u
     let adopted: u64 = 0u64
     for item in move batch {
         let QueuedDetach { id, fd, buffered, session } = move item
-        let duplex = http.Duplex.from_fd(id, std.os.from_raw(fd), move buffered)
+        let duplex = http.Duplex.from_fd(id, move fd, move buffered)
         if (try ws_loop.adopt_duplex_with_session(move duplex, now_ns, session)) is .Ok(_) {
             adopted = adopted + 1u64
         }

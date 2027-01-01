@@ -11,29 +11,14 @@ import type { SystemStatus as WireSystemStatus } from '../../protocol/generated/
 
 export type {
   AdminAction,
-  AdminAuthorization,
   AdminCancelResult,
   AdminCheckResult,
   AdminOperation,
   AdminPhase,
   AdminPlan,
-  AvailableUpdate,
   InstalledIdentity,
-  InstalledInfo,
-  PlannedTarget,
-  PreviewIdentity,
-  PreviewScope,
-  QamPhase,
   QamStatus,
-  QamSurface,
   ReleaseTarget,
-  UpdateCheckFailure,
-  UpdateCheckReport,
-  UpdateOutcome,
-  UpdateStatus,
-  UpdateStatusNever,
-  UpdateStatusReply,
-  UpdateStatusUnreadable,
 } from '../../protocol/generated/index.ts';
 
 export {
@@ -80,8 +65,13 @@ export interface IndeterminateIntent {
 }
 
 /** Freshness/availability discriminant of remote administration state. */
-export type SystemRemoteKind =
-  'loading' | 'fresh' | 'stale' | 'incompatible' | 'disconnected' | 'indeterminate';
+type SystemRemoteKind =
+  | 'loading'
+  | 'fresh'
+  | 'stale'
+  | 'incompatible'
+  | 'disconnected'
+  | 'indeterminate';
 
 /** Presentation metadata carried on a projected status so the view can describe freshness. */
 export interface SystemRemoteMeta {

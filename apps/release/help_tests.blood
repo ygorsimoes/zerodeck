@@ -96,6 +96,30 @@ test "nested subcommand help covers versions check/sync/bump and archive/provena
     }
 }
 
+test "website help documents badge and check-dist defaults without sync-docs" {
+    let root_help = help_text()
+    assert root_help.contains("website <badge|check-dist>")
+    assert !root_help.contains("sync-docs")
+    match subcommand_help_text(["website"]) {
+        .Some(text) => {
+            assert text.contains("zerodeck-release website <COMMAND>")
+            assert text.contains("badge")
+            assert text.contains("check-dist")
+            assert text.contains("website/dist-blood")
+            assert !text.contains("sync-docs")
+        }
+        .None => std.test.fail_msg("missing help for website"),
+    }
+    match subcommand_help_text(["website", "check-dist"]) {
+        .Some(text) => {
+            assert text.contains("[default: <root>/website/dist-blood]")
+            assert text.contains("website/dist-blood")
+        }
+        .None => std.test.fail_msg("missing help for website check-dist"),
+    }
+    assert subcommand_help_text(["website", "sync-docs"]) is .None
+}
+
 test "release help lists exit codes and CLI validation helpers reject unknown flags" {
     let root_help = help_text()
     assert root_help.contains("Exit codes:")
@@ -123,6 +147,8 @@ test "release flag parser stops at --, scopes flags per subcommand, and skips da
     assert first_unknown_release_arg("tag", ["--body-text=--not-a-flag"]) is .None
     assert first_unknown_release_arg("doctor", ["-x"]) == .Some("-x")
     assert first_unknown_release_arg("doctor", ["--version", "1.0.0"]) == .Some("--version")
+    assert first_unknown_release_arg("website", ["--dist", "/d", "--repo-root", "."]) is .None
+    assert first_unknown_release_arg("website", ["--out-dir", "x"]) == .Some("--out-dir")
 
     let stripped = strip_release_separator("versions", ["check", "--", "--not-a-flag"])
     assert stripped.len() == 2u64

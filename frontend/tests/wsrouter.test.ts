@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import test from 'node:test';
+import { test } from 'vite-plus/test';
 
 import {
   FULL_SYNC_AT_MOST_ONCE,
@@ -801,7 +801,9 @@ test('WSRouter sets a finite default timeout even when callTimeoutMs is omitted'
 });
 
 type PromiseSettlement =
-  { status: 'resolved' } | { status: 'rejected'; reason: unknown } | { status: 'pending' };
+  | { status: 'resolved' }
+  | { status: 'rejected'; reason: unknown }
+  | { status: 'pending' };
 
 async function settlement(promise: Promise<unknown>, timeoutMs = 100): Promise<PromiseSettlement> {
   let timer: ReturnType<typeof setTimeout> | undefined;

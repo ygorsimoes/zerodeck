@@ -283,7 +283,7 @@ pub fn frontend_manifest_path(out_dir: str) -> str {
 /// True when `name` is an excluded frontend build output directory.
 pub fn is_frontend_excluded_dir(name: str) -> bool {
     name == "node_modules" || name == "dist" || name == "dist-e2e"
-        || name == ".astro" || name == ".vite" || name == "coverage"
+        || name == ".vite" || name == "coverage"
         || name == "test-results" || name == "playwright-report"
 }
 

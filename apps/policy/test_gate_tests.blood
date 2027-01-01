@@ -31,12 +31,59 @@ priv fn tg_defaults() -> std.Vec<str> {
     default_allowed_skip_reasons()
 }
 
+priv fn tg_strings(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        out.push(item.clone())
+    }
+    out
+}
+
+priv fn tg_pkg(
+    dir: str,
+    name: str,
+    caps: [str],
+    test_caps: [str],
+    has_ffi: bool,
+) -> GraphPackage {
+    GraphPackage {
+        name: name.clone(),
+        dir: dir.clone(),
+        rel_manifest: "${dir}/package.blood",
+        caps: tg_strings(caps),
+        test_caps: tg_strings(test_caps),
+        deps: [],
+        test_deps: [],
+        has_ffi,
+        ffi_raw: "",
+        doc: "synthetic test package",
+    }
+}
+
 test "test-gate classifies skip categories" {
     assert classify_skip("requires root privileges") == "root"
     assert classify_skip("requires non-root privileges") == "root"
     assert classify_skip("requires Linux kernel boot_id at /proc/sys/kernel/random/boot_id") == "platform"
     assert classify_skip("requires ZERODECK_LIFECYCLE_MANUAL and ZERODECK_LIFECYCLE_MANAGED") == "feature"
     assert classify_skip("missing optional frobnitz daemon") == "other"
+}
+
+test "test-gate allows only the exact optional decky bench skip reason" {
+    let allowed: std.Vec<str> = tg_defaults()
+    let sample: str = "query-v2 test scope=reaching\ndecky comparator integration launches pinned binary and probes common contract (depth 0, Direct) native\n  pass cases=1\nbench/decky_tests.blood:235: BLOOD_TEST_SKIP_V1 missing optional pinned Decky Loader v4.0.0 binary\n\nok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0\n"
+    let res: ProcessResult = tg_run_sample(sample, 0i32, false, allowed.view_of(), true)
+    assert res.exit_code == 0i32
+    assert res.unexpected.len() == 0u64
+    assert res.category_counts.other == 1u64
+    assert res.skipped[0u64].test_name == "decky comparator integration launches pinned binary and probes common contract"
+    assert res.skipped[0u64].category == "other"
+    assert tg_has_line(res.lines.view_of(), "skipped [other] decky comparator integration launches pinned binary and probes common contract: missing optional pinned Decky Loader v4.0.0 binary")
+    assert tg_has_line(res.lines.view_of(), "skip categories: other=1")
+
+    let near_miss: str = "query-v2 test scope=reaching\nbench.mystery test (depth 0, Direct) native\n  pass cases=1\nbench/decky_tests.blood:10: BLOOD_TEST_SKIP_V1 missing optional pinned Decky Loader v4.0.1 binary\n\nok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0\n"
+    let rejected: ProcessResult = tg_run_sample(near_miss, 0i32, false, allowed.view_of(), true)
+    assert rejected.exit_code == 1i32
+    assert rejected.unexpected.len() == 1u64
 }
 
 test "test-gate handles non-ASCII output around literal matches" {
@@ -205,10 +252,51 @@ test "test-gate parses harness args and rejects missing or invalid values" {
             assert opts.blood_args[2u64] == "--allow-unexpected-skips"
             assert opts.fail_on_unexpected
             assert !opts.user_show
+            assert !opts.vm_lane
+            assert opts.vm_targets.len() == 0u64
         }
         .Err(_) => std.test.fail_msg("expected parsed harness args"),
     }
     assert parse_harness_args(["--allow-skip-reason"]).is_err()
     assert parse_harness_args(["--rc"]).is_err()
     assert parse_harness_args(["--rc", "nope"]).is_err()
+}
+
+test "test-gate VM lane filters pure packages and builds explicit engine args" {
+    let excluded: Vec<str> = vm_excluded_packages()
+    assert excluded.len() == 2u64
+    assert excluded[0u64] == "packages/runtime/replay"
+    assert excluded[1u64] == "packages/runtime/ws_session"
+
+    let packages: Vec<GraphPackage> = []
+    packages.push(tg_pkg("packages/runtime/steam", "steam", [], [], false))
+    packages.push(tg_pkg("packages/runtime/ws_session", "ws_session", [], [], false))
+    packages.push(tg_pkg("packages/runtime/replay", "replay", [], [], false))
+    packages.push(tg_pkg("packages/platform/notify", "notify", [], [], true))
+    packages.push(tg_pkg("packages/terminal", "terminal", [], [".Fs"], false))
+    packages.push(tg_pkg("packages/platform/storage", "storage", [".Fs"], [".Fs"], false))
+    packages.push(tg_pkg("packages/contracts", "contracts", [], [], false))
+    let selected: Vec<str> = select_vm_packages(packages.view_of(), excluded.view_of())
+    assert selected.len() == 2u64
+    assert selected[0u64] == "packages/contracts"
+    assert selected[1u64] == "packages/runtime/steam"
+    assert is_pure_vm_package(packages[0u64].clone(), excluded.view_of())
+    assert !is_pure_vm_package(packages[1u64].clone(), excluded.view_of())
+    assert !is_pure_vm_package(packages[3u64].clone(), excluded.view_of())
+
+    let args: Vec<str> = build_vm_blood_args(["--show-output", "-k", "route"], selected.view_of())
+    assert args.len() == 6u64
+    assert args[0u64] == "--engine"
+    assert args[1u64] == "vm"
+    assert args[2u64] == "packages/contracts"
+    assert args[3u64] == "packages/runtime/steam"
+    assert args[4u64] == "-k"
+    assert args[5u64] == "route"
+
+    let plain: Vec<str> = build_vm_blood_args([], selected.view_of())
+    assert plain.len() == 4u64
+    assert plain[0u64] == "--engine"
+    assert plain[1u64] == "vm"
+    assert plain[2u64] == "packages/contracts"
+    assert plain[3u64] == "packages/runtime/steam"
 }

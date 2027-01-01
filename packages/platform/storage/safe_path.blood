@@ -74,6 +74,12 @@ priv fn io_error(path: str, err: std.sys.IoError) -> PlatformError {
     .Io { path: target, detail: io_error_detail(err) }
 }
 
+/// Maps a negative-errno result from the libc bindings into `PlatformError.Io`.
+priv fn io_error_code(rc: i32, path: str) -> PlatformError {
+    let code: i32 = if rc < 0i32 { -rc } else { rc }
+    io_error(path.clone(), std.sys.io_of(code, path))
+}
+
 priv fn has_nul(s: str) -> bool {
     std.text.find_byte_in(s, 0u64, std.text.len(s), 0u8) < std.text.len(s)
 }
@@ -119,41 +125,96 @@ pub fn enclosed(name: str) -> Option<str> {
 
 /// A regular file opened through `SafePath.open`, holding the exact validated descriptor, its
 /// `fstat` metadata, and canonical path so callers cannot be redirected by a swapped symlink.
+///
+/// Native descriptors stay raw so this platform package keeps its libc binding without forcing
+/// `std.os.Libc` through every application root; virtual (`MemFs`) descriptors stay typed `Fd`.
 pub linear struct OpenedPath {
-    pub fd: std.os.Fd
+    priv native_fd: i32
+    priv virtual_fd: Option<std.os.Fd>
     pub stat: std.sys.Stat
     pub path: str
 }
 
-/// Reads the full contents of the already-open file descriptor via `Fs.read_at` (no re-open,
+/// Reads the full contents of the already-open file descriptor via `pread` (no re-open,
 /// no TOCTOU). Returns `Err` if the file grows or an I/O error occurs.
-pub fn OpenedPath.read_all(o: OpenedPath, max_bytes: u64) -> Result<Vec<u8>, PlatformError> needs { std.sys.Fs } {
+pub fn OpenedPath.read_all(o: OpenedPath, max_bytes: u64) -> Result<Vec<u8>, PlatformError> needs { std.sys.Fs, SafeFs } {
     if o.stat.len > max_bytes {
         return .Err(.Io { path: o.path.clone(), detail: "file exceeds maximum allowed size" })
     }
     let buf = std.bytes.Bytes.with_capacity(o.stat.len)
     let offset = 0u64
-    loop {
-        let chunk = try {
-            std.sys.Fs.read_at(o.fd, offset, 65536u64, mut buf)?
-        } catch {
-            e => return .Err(io_error(o.path.clone(), e)),
+    if o.native_fd >= 0i32 {
+        // Size the scratch to the limit (never zero) so small files do not allocate 64 KiB.
+        let chunk_cap: u64 = if max_bytes == 0u64 {
+            1u64
+        } else if max_bytes < 65536u64 {
+            max_bytes
+        } else {
+            65536u64
         }
-        if chunk == 0u64 {
-            break
+        let chunk = std.bytes.Bytes.zeroed(chunk_cap)
+        loop {
+            let remaining = max_bytes - offset
+            let want = if chunk_cap < remaining { chunk_cap } else { remaining }
+            if want == 0u64 {
+                break
+            }
+            let dst: [u8] = chunk.slice_mut(0u64, want)
+            let n: i64 = SafeFs.pread_raw(o.native_fd, mut dst, offset.to_i64())
+            if n < 0i64 {
+                return .Err(io_error_code(n.to_i32(), o.path.clone()))
+            }
+            if n == 0i64 {
+                break
+            }
+            let got: u64 = n.to_u64()
+            buf.push_bytes(chunk.view_range(0u64, got))
+            offset = offset + got
+            if offset > max_bytes {
+                return .Err(.Io { path: o.path.clone(), detail: "file grew beyond maximum allowed size" })
+            }
         }
-        offset = offset + chunk
-        if offset > max_bytes {
-            return .Err(.Io { path: o.path.clone(), detail: "file grew beyond maximum allowed size" })
+        if offset == max_bytes {
+            // The file may have grown after `fstat` or while filling the exact cap; probe one
+            // byte past `max_bytes` so the native path rejects growth like the virtual path.
+            // Reuse the scratch when it has room for the probe; a zero limit gets one byte above.
+            let probe: [u8] = chunk.slice_mut(0u64, 1u64)
+            let n: i64 = SafeFs.pread_raw(o.native_fd, mut probe, offset.to_i64())
+            if n < 0i64 {
+                return .Err(io_error_code(n.to_i32(), o.path.clone()))
+            }
+            if n > 0i64 {
+                return .Err(.Io { path: o.path.clone(), detail: "file grew beyond maximum allowed size" })
+            }
+        }
+    } else if o.virtual_fd is .Some(fd) {
+        loop {
+            let n = try {
+                std.sys.Fs.read_at(fd, offset, 65536u64, mut buf)?
+            } catch {
+                e => return .Err(io_error(o.path.clone(), e)),
+            }
+            if n == 0u64 {
+                break
+            }
+            offset = offset + n
+            if offset > max_bytes {
+                return .Err(.Io { path: o.path.clone(), detail: "file grew beyond maximum allowed size" })
+            }
         }
     }
     .Ok(std.bytes.Bytes.into_vec(move buf))
 }
 
 /// Closes the underlying file descriptor quietly.
-pub fn OpenedPath.close(move o: OpenedPath) needs { std.sys.Fs } {
-    let OpenedPath { fd, stat: _, path: _ } = move o
-    std.sys.Fs.close_quiet(move fd)
+pub fn OpenedPath.close(move o: OpenedPath) needs { std.sys.Fs, SafeFs } {
+    let OpenedPath { native_fd, virtual_fd, stat: _, path: _ } = move o
+    if native_fd >= 0i32 {
+        SafeFs.close_fd(native_fd)
+    }
+    if move virtual_fd is .Some(fd) {
+        std.sys.Fs.close_quiet(move fd)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -278,6 +339,18 @@ priv fn open_component_error(code: i32, path: str, root: str) -> PlatformError n
     .Io { path: path.clone(), detail: io_error_detail(std.sys.io_of(code, path)) }
 }
 
+/// Reads `fstat` for a raw descriptor through the `SafeFs` binding.
+priv fn fstat_raw(fd: i32) -> Result<std.sys.Stat, i32> needs { SafeFs } {
+    let st = std.sys.Stat {
+        kind: .File,
+        len: 0u64,
+        modified: std.time.Timestamp { ns: 0i64 },
+        inode: 0u64,
+    }
+    let rc: i32 = SafeFs.fstat_raw(fd, mut st)
+    if rc == 0i32 { .Ok(st) } else { .Err(rc) }
+}
+
 /// Race-free descriptor-relative walk for native layers.
 priv fn open_native(j: SafePath, parts: Vec<str>) -> Result<OpenedPath, PlatformError>
     needs { std.sys.Fs, SafeFs }
@@ -286,59 +359,55 @@ priv fn open_native(j: SafePath, parts: Vec<str>) -> Result<OpenedPath, Platform
     if root_raw < 0i32 {
         return .Err(open_component_error(-root_raw, j.canonical_root.clone(), j.canonical_root.clone()))
     }
-    let cur_fd: std.os.Fd = std.os.from_raw(root_raw)
-    let root_st = try {
-        std.sys.Fs.stat_fd(cur_fd)?
-    } catch {
-        e => {
-            std.sys.Fs.close_quiet(move cur_fd)
-            return .Err(io_error(j.canonical_root.clone(), e))
-        }
+    let root_st: std.sys.Stat = match fstat_raw(root_raw) {
+        .Ok(st) => st,
+        .Err(rc) => {
+            SafeFs.close_fd(root_raw)
+            return .Err(io_error_code(rc, j.canonical_root.clone()))
+        },
     }
     if !(root_st.kind is .Dir)
         || root_st.dev != j.root_dev
         || root_st.inode != j.root_inode
         || root_st.inode_hi != j.root_inode_hi
     {
-        std.sys.Fs.close_quiet(move cur_fd)
+        SafeFs.close_fd(root_raw)
         return .Err(.PathEscape {
             candidate: j.canonical_root.clone(),
             root: j.canonical_root.clone(),
         })
     }
 
-    let directory: std.os.Fd = move cur_fd
+    let directory: i32 = root_raw
     let cur_path: str = j.canonical_root.clone()
     let count: u64 = parts.len()
     for i in 0u64..count {
         let is_last: bool = i + 1u64 == count
         let full: str = join_posix(cur_path, parts[i])
-        let raw: i32 = open_component_raw(directory.borrow().raw_fd(), parts[i], is_last)
+        let raw: i32 = open_component_raw(directory, parts[i], is_last)
         if raw < 0i32 {
-            std.sys.Fs.close_quiet(move directory)
+            SafeFs.close_fd(directory)
             return .Err(open_component_error(-raw, full, j.canonical_root.clone()))
         }
-        let next_fd: std.os.Fd = std.os.from_raw(raw)
-        std.sys.Fs.close_quiet(move directory)
+        SafeFs.close_fd(directory)
         if is_last {
-            let fd_st = try {
-                std.sys.Fs.stat_fd(next_fd)?
-            } catch {
-                e => {
-                    std.sys.Fs.close_quiet(move next_fd)
-                    return .Err(io_error(full, e))
-                }
+            let fd_st: std.sys.Stat = match fstat_raw(raw) {
+                .Ok(st) => st,
+                .Err(rc) => {
+                    SafeFs.close_fd(raw)
+                    return .Err(io_error_code(rc, full))
+                },
             }
             if !(fd_st.kind is .File) {
-                std.sys.Fs.close_quiet(move next_fd)
+                SafeFs.close_fd(raw)
                 return .Err(.Io { path: full, detail: "path is not a regular file" })
             }
-            return .Ok(OpenedPath { fd: next_fd, stat: fd_st, path: full })
+            return .Ok(OpenedPath { native_fd: raw, virtual_fd: .None, stat: fd_st, path: full })
         }
-        directory = move next_fd
+        directory = raw
         cur_path = full
     }
-    std.sys.Fs.close_quiet(move directory)
+    SafeFs.close_fd(directory)
     .Err(.Io {
         path: j.canonical_root.clone(),
         detail: "a file path inside the jail is required",
@@ -457,7 +526,7 @@ priv fn open_virtual(j: SafePath, parts: Vec<str>) -> Result<OpenedPath, Platfor
             std.sys.Fs.close_quiet(move fd)
             return .Err(.PathEscape { candidate: cur, root: j.canonical_root.clone() })
         }
-        return .Ok(OpenedPath { fd, stat: fd_st, path: cur })
+        return .Ok(OpenedPath { native_fd: -1i32, virtual_fd: .Some(move fd), stat: fd_st, path: cur })
     }
     .Err(.Io {
         path: j.canonical_root.clone(),

@@ -547,11 +547,11 @@ test "execute_command completions emits generated std.cli scripts and static fal
                     true
                 }
                 .Elvish => {
-                    assert outcome.stdout.len() == 20924u64
+                    assert outcome.stdout.len() == 25743u64
                     false
                 }
                 .PowerShell => {
-                    assert outcome.stdout.len() == 39097u64
+                    assert outcome.stdout.len() == 48054u64
                     false
                 }
             }

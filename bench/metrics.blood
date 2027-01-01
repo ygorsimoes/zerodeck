@@ -60,6 +60,9 @@ pub struct ProcPssSnapshot {
 @derive(Eq)
 pub struct PssSample {
     pub total_kib: u64
+    pub pss_anon_kib: u64
+    pub pss_file_kib: u64
+    pub anon_huge_kib: u64
     pub complete: bool
     pub processes: u64
     pub missing: Vec<u64>
@@ -283,6 +286,31 @@ pub fn parse_smaps_rollup_pss_kib(text: str) -> Option<u64> {
     found
 }
 
+/// Parses one optional `<key>: <value> kB` line from `/proc/<pid>/smaps_rollup` (for example
+/// `Pss_Anon`, `Pss_File` or `AnonHugePages`). A missing line yields `None`; duplicate or
+/// malformed lines also yield `None` so diagnostic fields never fabricate a value.
+pub fn parse_smaps_rollup_field_kib(text: str, key: str) -> Option<u64> {
+    let prefix: str = "${key}:"
+    let found: Option<u64> = .None
+    for raw in std.text.lines(text) {
+        let trimmed: str = std.text.trim(raw)
+        if !trimmed.starts_with(prefix.clone()) {
+            continue
+        }
+        if found is .Some(_) {
+            return .None
+        }
+        let after: str = trimmed[prefix.len..trimmed.len].clone()
+        let parts = std.text.split_whitespace(after)
+        if parts.len() != 2u64 || parts[1u64] != "kB" {
+            return .None
+        }
+        let value: u64 = std.text.parse_u64(parts[0u64].clone()) ?? return .None
+        found = .Some(value)
+    }
+    found
+}
+
 /// Parses `usage_usec <u64>` strictly from cgroup v2 `cpu.stat`.
 /// Returns `None` if missing, duplicated, negative, or malformed.
 pub fn parse_cpu_stat_usage_usec(text: str) -> Option<u64> {
@@ -413,6 +441,9 @@ pub fn evaluate_tree_pss(snapshots: Vec<ProcPssSnapshot>) -> PssSample {
     if n == 0u64 {
         return PssSample {
             total_kib: 0u64,
+            pss_anon_kib: 0u64,
+            pss_file_kib: 0u64,
+            anon_huge_kib: 0u64,
             complete: false,
             processes: 0u64,
             missing: [],
@@ -420,6 +451,9 @@ pub fn evaluate_tree_pss(snapshots: Vec<ProcPssSnapshot>) -> PssSample {
         }
     }
     let total_kib: u64 = 0u64
+    let pss_anon_kib: u64 = 0u64
+    let pss_file_kib: u64 = 0u64
+    let anon_huge_kib: u64 = 0u64
     let counted: u64 = 0u64
     let missing: Vec<u64> = []
     let first_reason: Option<str> = .None
@@ -478,6 +512,9 @@ pub fn evaluate_tree_pss(snapshots: Vec<ProcPssSnapshot>) -> PssSample {
             continue
         }
         total_kib = total_kib + pss
+        pss_anon_kib = pss_anon_kib + (parse_smaps_rollup_field_kib(smaps_text.clone(), "Pss_Anon".clone()) ?? 0u64)
+        pss_file_kib = pss_file_kib + (parse_smaps_rollup_field_kib(smaps_text.clone(), "Pss_File".clone()) ?? 0u64)
+        anon_huge_kib = anon_huge_kib + (parse_smaps_rollup_field_kib(smaps_text, "AnonHugePages".clone()) ?? 0u64)
         counted = counted + 1u64
         i = i + 1u64
     }
@@ -485,6 +522,9 @@ pub fn evaluate_tree_pss(snapshots: Vec<ProcPssSnapshot>) -> PssSample {
     let complete: bool = missing.len() == 0u64 && counted > 0u64
     PssSample {
         total_kib,
+        pss_anon_kib,
+        pss_file_kib,
+        anon_huge_kib,
         complete,
         processes: counted,
         missing,
@@ -613,6 +653,9 @@ pub fn sample_tree_pss_kib(ids: Vec<ProcId>) -> PssSample needs { std.sys.Fs } {
         .Ok(sample) => sample,
         .Err(err) => PssSample {
             total_kib: 0u64,
+            pss_anon_kib: 0u64,
+            pss_file_kib: 0u64,
+            anon_huge_kib: 0u64,
             complete: false,
             processes: 0u64,
             missing: [],

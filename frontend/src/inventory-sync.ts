@@ -71,7 +71,7 @@ export function parseInventoryValue(value: unknown): InventorySnapshot {
  * revision-0 snapshots are accepted as long as no positive revision has been observed. Positive
  * revisions only move forward; an explicit resync may re-apply the revision it already has.
  */
-export class InventoryRevisionGate {
+class InventoryRevisionGate {
   private last = -1;
 
   /** Forget the previous connection's revision sequence (daemon restart or reconnect). */

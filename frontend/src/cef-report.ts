@@ -15,7 +15,7 @@ export interface CefInjectionInfo {
 }
 
 /** Reported bootstrap result: active runtime, recognized unsupported runtime, or failure. */
-export type BootstrapOutcome = 'ready' | 'incompatible' | 'failed';
+type BootstrapOutcome = 'ready' | 'incompatible' | 'failed';
 
 /** Body of one `/cef/bootstrap` report; a missing reason means the strategy succeeded. */
 export interface BootstrapReport {

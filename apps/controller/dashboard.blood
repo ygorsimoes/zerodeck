@@ -23,10 +23,13 @@ priv fn dash_write_ignore(s: str) needs { std.sys.Stdio } {
     let _ = dash_write(s)
 }
 
-priv fn dash_size() -> (u64, u64) needs { std.sys.Tty } {
-    let fd: std.os.Fd = std.os.from_raw(1i32)
+priv fn dash_size() -> (u64, u64) needs { std.sys.Fs, std.sys.Tty } {
+    let fd: std.os.Fd = match (try std.sys.Fs.open("/dev/stdout", .Read)) {
+        .Ok(f) => f,
+        .Err(_) => return (80u64, 24u64),
+    }
     let size: Option<std.sys.Winsize> = (try std.sys.Tty.winsize(fd)).ok()
-    let _ = std.os.into_raw(move fd)
+    std.sys.Fs.close_quiet(move fd)
     match size {
         .Some(ws) => {
             let cols: u64 = if ws.cols >= 20u16 { ws.cols.to_u64() } else { 80u64 }
@@ -37,22 +40,28 @@ priv fn dash_size() -> (u64, u64) needs { std.sys.Tty } {
     }
 }
 
-priv fn dash_enter_raw() -> Result<std.sys.TtyMode, str> needs { std.sys.Tty } {
-    let fd: std.os.Fd = std.os.from_raw(0)
+priv fn dash_enter_raw() -> Result<std.sys.TtyMode, str> needs { std.sys.Fs, std.sys.Tty } {
+    let fd: std.os.Fd = match (try std.sys.Fs.open("/dev/stdin", .ReadWrite)) {
+        .Ok(f) => f,
+        .Err(err) => return .Err("cannot enable raw mode: ${err}"),
+    }
     let res: Result<std.sys.TtyMode, std.sys.IoError> = try {
         .Ok(std.sys.Tty.raw_mode(fd)?)
     } catch {
         err => .Err(err)
     }
-    let _ = std.os.into_raw(move fd)
+    std.sys.Fs.close_quiet(move fd)
     match res {
         .Ok(mode) => .Ok(mode),
         .Err(err) => .Err("cannot enable raw mode: ${err}"),
     }
 }
 
-priv fn dash_restore_raw(mode: std.sys.TtyMode) needs { std.sys.Tty } {
-    let fd: std.os.Fd = std.os.from_raw(0)
+priv fn dash_restore_raw(mode: std.sys.TtyMode) needs { std.sys.Fs, std.sys.Tty } {
+    let fd: std.os.Fd = match (try std.sys.Fs.open("/dev/stdin", .ReadWrite)) {
+        .Ok(f) => f,
+        .Err(_) => return,
+    }
     let res: Result<(), std.sys.IoError> = try {
         std.sys.Tty.restore(fd, mode)?
         .Ok(())
@@ -60,7 +69,7 @@ priv fn dash_restore_raw(mode: std.sys.TtyMode) needs { std.sys.Tty } {
         err => .Err(err)
     }
     let _ = res
-    let _ = std.os.into_raw(move fd)
+    std.sys.Fs.close_quiet(move fd)
 }
 
 priv fn dash_euid() -> u32 {
@@ -244,12 +253,12 @@ priv fn dash_apply_loads(
     }
 }
 
-priv fn dash_suspend(mode: std.sys.TtyMode) needs { std.sys.Tty, std.sys.Stdio } {
+priv fn dash_suspend(mode: std.sys.TtyMode) needs { std.sys.Fs, std.sys.Tty, std.sys.Stdio } {
     dash_restore_raw(mode)
     dash_write_ignore(DASH_ALT_LEAVE)
 }
 
-priv fn dash_resume() -> Option<std.sys.TtyMode> needs { std.sys.Tty, std.sys.Stdio } {
+priv fn dash_resume() -> Option<std.sys.TtyMode> needs { std.sys.Fs, std.sys.Tty, std.sys.Stdio } {
     match dash_enter_raw() {
         .Ok(mode) => {
             dash_write_ignore(DASH_HOME)

@@ -4,13 +4,33 @@
 /// matrix values, diagnostics, success line and exit behaviour are preserved.
 namespace policy
 
-/// Result of checking the Blood package graph: number of manifests found, violations and
-/// whether no manifests were discovered at all.
+/// One workspace package in the machine-readable graph map.
+@derive(Eq)
+pub struct GraphNode {
+    pub dir: str,
+    pub name: str,
+    pub caps: Vec<str>,
+    pub test_caps: Vec<str>,
+    pub deps: Vec<str>,
+    pub doc: str,
+}
+
+/// One production dependency edge between two workspace packages.
+@derive(Eq)
+pub struct GraphEdge {
+    pub from: str,
+    pub to: str,
+}
+
+/// Result of checking the Blood package graph: number of manifests found, violations, whether
+/// no manifests were discovered at all, and the deterministic package node/edge map.
 @derive(Eq)
 pub struct GraphReport {
     pub packages: u64,
     pub errors: Vec<str>,
     pub no_manifests: bool,
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
 }
 
 /// Named set of package names or caps used as one row of the policy matrix.
@@ -84,7 +104,8 @@ priv fn format_graph_human_errors(errors: [str]) -> Vec<str> {
     lines
 }
 
-/// Serializes `report` as the machine-readable `ok`/`packages`/`errors` JSON object.
+/// Serializes `report` as the machine-readable JSON object with the compatible
+/// `ok`/`packages`/`errors` fields plus the deterministic `nodes`/`edges` workspace map.
 priv fn format_graph_json(report: GraphReport) -> str {
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
@@ -99,6 +120,48 @@ priv fn format_graph_json(report: GraphReport) -> str {
     }
     if report.no_manifests && report.errors.len() == 0u64 {
         w.str("no package.blood found")
+    }
+    w.end_array()
+    w.key("nodes")
+    w.begin_array()
+    for node in report.nodes {
+        w.begin_object()
+        w.key("dir")
+        w.str(node.dir)
+        w.key("name")
+        w.str(node.name)
+        w.key("caps")
+        w.begin_array()
+        for cap in node.caps {
+            w.str(cap)
+        }
+        w.end_array()
+        w.key("test_caps")
+        w.begin_array()
+        for cap in node.test_caps {
+            w.str(cap)
+        }
+        w.end_array()
+        w.key("deps")
+        w.begin_array()
+        for dep in node.deps {
+            w.str(dep)
+        }
+        w.end_array()
+        w.key("doc")
+        w.str(node.doc)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("edges")
+    w.begin_array()
+    for edge in report.edges {
+        w.begin_object()
+        w.key("from")
+        w.str(edge.from)
+        w.key("to")
+        w.str(edge.to)
+        w.end_object()
     }
     w.end_array()
     w.end_object()
@@ -179,6 +242,7 @@ priv fn g_rules() -> GraphRuleSet {
             "md", "network_policy", "semver", "tar", "tls_native", "toml", "trust_crypto",
         ])),
         g_set("apps/signer", gp_str_list(["contracts", "trust_crypto"])),
+        g_set("apps/website", gp_str_list(["contracts", "md", "syntax", "web", "web.build", "web.runtime"])),
         g_set("tools/dto_gen", []),
         g_set("bench", gp_str_list(["contracts", "http"])),
         g_set("packages/contracts", []),
@@ -218,9 +282,9 @@ priv fn g_rules() -> GraphRuleSet {
             "http", "gateway_fetch", "network_policy", "http_policy", "ws_session",
             "contracts", "replay", "tls",
         ])),
-        g_set("packages/runtime/http_policy", []),
+        g_set("packages/runtime/http_policy", gp_str_list(["contracts"])),
         g_set("packages/runtime/inventory", []),
-        g_set("packages/runtime/plugins", []),
+        g_set("packages/runtime/plugins", gp_str_list(["contracts"])),
         g_set("packages/runtime/replay", gp_str_list(["contracts"])),
         g_set("packages/runtime/steam", gp_str_list(["contracts"])),
         g_set("packages/terminal", []),
@@ -246,6 +310,7 @@ priv fn g_rules() -> GraphRuleSet {
             "Stdio", "Env", "Fs", "Process", "Net", "Clock", "Random", "Scheduler",
         ])),
         g_set("apps/signer", gp_str_list(["Stdio", "Fs", "Env", "Process", "Random"])),
+        g_set("apps/website", gp_str_list(["Fs", "Stdio", "Env"])),
         g_set("tools/dto_gen", gp_str_list(["Fs"])),
         g_set("bench", gp_str_list(["Stdio", "Process", "Env", "Fs", "Clock", "Net", "Random", "Scheduler"])),
         g_set("packages/lifecycle/boot_fs", gp_str_list(["Fs"])),
@@ -269,7 +334,7 @@ priv fn g_rules() -> GraphRuleSet {
         g_set("packages/lifecycle/recover_reader", gp_str_list(["Fs"])),
         g_set("packages/lifecycle/state", gp_str_list(["Fs"])),
         g_set("packages/platform/notify", gp_str_list(["Fs"])),
-        g_set("packages/platform/processes", gp_str_list(["Fs", "Clock", "Process"])),
+        g_set("packages/platform/processes", gp_str_list(["Fs", "Clock", "Process", "Net"])),
         g_set("packages/platform/tls_native", gp_str_list([
             "Net", "Clock", "Fs", "Process", "Scheduler",
         ])),
@@ -337,15 +402,36 @@ priv fn g_rules() -> GraphRuleSet {
         c_shims_display,
         expected_apps: gp_str_list([
             "apps/cli", "apps/controller", "apps/daemon", "apps/dev", "apps/installer",
-            "apps/policy", "apps/recover", "apps/release", "apps/signer",
+            "apps/policy", "apps/recover", "apps/release", "apps/signer", "apps/website",
         ]),
         workspace_members: gp_str_list(["apps/*", "packages/**", "tools/dto_gen", "bench"]),
     }
 }
 
-/// Checks the static package-graph policy under `root` without invoking `blood map`.
+/// Checks the static package-graph policy and manifest headers under `root` without invoking
+/// `blood map` or matrix hygiene (used by unit tests with small synthetic workspaces).
 priv fn check_graph_files(root: str) -> GraphReport needs { std.sys.Fs } {
-    g_check_root(root)
+    let report: GraphReport = g_check_root(root.clone())
+    if report.no_manifests {
+        return report
+    }
+    for err in g_check_manifest_headers(root) {
+        report.errors.push(err.clone())
+    }
+    report
+}
+
+/// Checks the full CLI graph policy under `root`: static graph, manifest headers and static
+/// matrix hygiene, without invoking the `blood map` cross-check.
+priv fn check_graph_cli_static(root: str) -> GraphReport needs { std.sys.Fs } {
+    let report: GraphReport = check_graph_files(root.clone())
+    if report.no_manifests {
+        return report
+    }
+    for err in check_matrix_hygiene(root) {
+        report.errors.push(err.clone())
+    }
+    report
 }
 
 /// Checks the static package-graph policy under `root_in` and, if `blood` is available,
@@ -358,7 +444,7 @@ priv fn check_graph_with_blood_map(root_in: str) -> GraphReport needs {
     } catch {
         std.sys.IoError { .. } => root_in.clone(),
     }
-    let report: GraphReport = g_check_root(root_abs.clone())
+    let report: GraphReport = check_graph_cli_static(root_abs.clone())
     if report.no_manifests {
         return report
     }

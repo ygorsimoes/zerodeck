@@ -1,0 +1,19 @@
+# Gitleaks configuration for ZeroDeck (`just lint-infra` / CI secret-scan gate).
+#
+# Extends the default ruleset and allowlists only the deterministic test fixtures that the
+# default rules misclassify: the RFC 6455 WebSocket sample nonce, fixed 64-hex auth test tokens,
+# and the base64 placeholder PEM template in the crypto parser tests. No production credential
+# pattern is disabled; any new finding fails the gate.
+title = "ZeroDeck gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Checked-in protocol and crypto test fixtures with non-secret placeholders"
+regexes = [
+    '''^dGhlIHNhbXBsZSBub25jZQ==$''',
+    '''^x3JJHMbDL1EzLkh9GBhXDw==$''',
+    '''^0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef$''',
+    '''^-----BEGIN PRIVATE KEY-----\\n\$\{b64\}\\n-----END PRIVATE KEY-----''',
+]

@@ -19,6 +19,7 @@ import {
   type LoaderApiOptions,
   type RouterLike,
 } from './api.ts';
+import { bindPluginModalOwner, closeDflModalHosts, runWithDflModalOwner } from './dfl.ts';
 
 /** Plugin metadata returned by `loader/get_plugins`. */
 export interface PluginSummary {
@@ -384,12 +385,19 @@ export class PluginLoader {
         }
         return;
       }
+      const ownedDefinition =
+        definition.content === undefined
+          ? definition
+          : {
+              ...definition,
+              content: bindPluginModalOwner(attempt.owner, definition.content),
+            };
       this.loaded.set(summary.name, {
         name: summary.name,
         version: summary.version ?? null,
         load_type: summary.load_type,
         revision: summary.revision ?? null,
-        definition,
+        definition: ownedDefinition,
       });
       published = true;
       this.snapshotDirty = true;
@@ -508,10 +516,10 @@ export class PluginLoader {
     const desired = this.summaries.get(summary.name);
     return Boolean(
       desired &&
-        isLoadable(desired) &&
-        desired.version === summary.version &&
-        desired.load_type === summary.load_type &&
-        desired.revision === summary.revision,
+      isLoadable(desired) &&
+      desired.version === summary.version &&
+      desired.load_type === summary.load_type &&
+      desired.revision === summary.revision,
     );
   }
 
@@ -528,6 +536,7 @@ export class PluginLoader {
     this.clearImportTimer(attempt);
     attempt.api?.dispose();
     cancelActivePickers(attempt.owner);
+    closeDflModalHosts(attempt.owner);
   }
 
   private async loadEsm(
@@ -579,7 +588,7 @@ export class PluginLoader {
     if (!this.isAttemptCurrent(summary, token, attempt)) {
       return undefined;
     }
-    return (await factory()) as PluginDefinition;
+    return (await runWithDflModalOwner(attempt.owner, () => factory())) as PluginDefinition;
   }
 
   private async loadLegacy(
@@ -602,10 +611,12 @@ export class PluginLoader {
     }
     // Legacy bundles are expressions evaluated by Decky's contract. Indirect eval preserves the
     // completion value of an IIFE ending in a semicolon or a sourceMappingURL comment.
-    // biome-ignore lint/security/noGlobalEval: legacy Decky plugin bundles are evaluated by contract.
+    // oxlint-disable-next-line no-eval -- legacy Decky plugin bundles are evaluated by contract.
     const evaluate = globalThis.eval;
-    const factory = evaluate(
-      `${source}\n//# sourceURL=decky://zerodeck/legacy_plugin/${encodeURIComponent(summary.name)}/index.js`,
+    const factory = runWithDflModalOwner(attempt.owner, () =>
+      evaluate(
+        `${source}\n//# sourceURL=decky://zerodeck/legacy_plugin/${encodeURIComponent(summary.name)}/index.js`,
+      ),
     ) as (api: LegacyPluginApi) => PluginDefinition;
     if (typeof factory !== 'function') {
       throw new Error('legacy bundle did not evaluate to a plugin factory');
@@ -619,7 +630,9 @@ export class PluginLoader {
       openPicker: this.deps.openPicker,
       pickerOwner: attempt.owner,
     };
-    return factory(createLegacyPluginApi(this.deps.router, summary.name, options));
+    return runWithDflModalOwner(attempt.owner, () =>
+      factory(createLegacyPluginApi(this.deps.router, summary.name, options)),
+    );
   }
 
   private generationKey(summary: PluginSummary): string {

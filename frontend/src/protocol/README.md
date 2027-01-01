@@ -8,7 +8,7 @@ differs byte-for-byte.
 ## Check and regenerate TypeScript types
 
 Run from the repository root (Docker is the default; set `ZERODECK_NATIVE=1` to use host Blood
-`0.0.28`):
+`0.0.30`):
 
 ```sh
 just check-protocol

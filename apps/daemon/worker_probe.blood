@@ -205,7 +205,7 @@ priv fn probe_python_host_core(
     drop_uid: Option<u32>,
     drop_gid: Option<u32>,
     drop_groups: Vec<u32>,
-) -> PythonHostProbe needs { std.sys.Fs, storage.SafeFs, processes.SpawnHost, std.sys.Net, std.sys.Clock } {
+) -> PythonHostProbe needs { std.sys.Fs, storage.SafeFs, processes.SpawnHost, std.sys.Net, std.sys.Clock, std.sys.Unix } {
     if (try std.sys.Fs.exists(python_bin)) is .Ok(true) {
     } else {
         return .MissingBinary
@@ -273,14 +273,13 @@ priv fn probe_python_host_core(
         .Ok(s) => s,
         .Err(err) => return .SpawnFailed { detail: storage.io_error_detail(err) },
     }
-    let out_fd = std.os.from_raw(spawned.out_fd)
-    let err_fd = std.os.from_raw(spawned.err_fd)
+    let (pid, out_fd, err_fd) = spawned.into_parts()
     let _ = try std.sys.Net.set_nonblocking(out_fd, true)
     let _ = try std.sys.Net.set_nonblocking(err_fd, true)
 
     let eff_timeout = if timeout_ms == 0u64 { PYTHON_PROBE_TIMEOUT_MS } else { timeout_ms }
     let start = std.sys.Clock.now()
-    let wait_res = try processes.wait_kill_timeout(spawned.pid, 0i32, eff_timeout)
+    let wait_res = try processes.wait_kill_timeout(pid, 0i32, eff_timeout)
     let end = std.sys.Clock.now()
     let elapsed_ns = if end >= start { end - start } else { 0u64 }
 
@@ -309,7 +308,7 @@ priv fn probe_python_host_with_timeout(
     python_bin: str,
     python_host_dir: str,
     timeout_ms: u64,
-) -> PythonHostProbe needs { std.sys.Fs, storage.SafeFs, processes.SpawnHost, std.sys.Net, std.sys.Clock } {
+) -> PythonHostProbe needs { std.sys.Fs, storage.SafeFs, processes.SpawnHost, std.sys.Net, std.sys.Clock, std.sys.Unix } {
     probe_python_host_core(python_bin, python_host_dir, timeout_ms, .None, .None, Vec.new<u32>())
 }
 
@@ -321,7 +320,7 @@ priv fn probe_python_host_detail_for_user(
     drop_uid: Option<u32>,
     drop_gid: Option<u32>,
     drop_groups: Vec<u32>,
-) -> PythonHostProbe needs { std.sys.Fs, storage.SafeFs, processes.SpawnHost, std.sys.Net, std.sys.Clock } {
+) -> PythonHostProbe needs { std.sys.Fs, storage.SafeFs, processes.SpawnHost, std.sys.Net, std.sys.Clock, std.sys.Unix } {
     probe_python_host_core(python_bin, python_host_dir, PYTHON_PROBE_TIMEOUT_MS, drop_uid, drop_gid, drop_groups)
 }
 
@@ -329,7 +328,7 @@ priv fn probe_python_host_detail_for_user(
 priv fn probe_python_host_detail(
     python_bin: str,
     python_host_dir: str,
-) -> PythonHostProbe needs { std.sys.Fs, storage.SafeFs, processes.SpawnHost, std.sys.Net, std.sys.Clock } {
+) -> PythonHostProbe needs { std.sys.Fs, storage.SafeFs, processes.SpawnHost, std.sys.Net, std.sys.Clock, std.sys.Unix } {
     probe_python_host_with_timeout(python_bin, python_host_dir, PYTHON_PROBE_TIMEOUT_MS)
 }
 
@@ -337,6 +336,6 @@ priv fn probe_python_host_detail(
 priv fn probe_python_host(
     python_bin: str,
     python_host_dir: str,
-) -> bool needs { std.sys.Fs, storage.SafeFs, processes.SpawnHost, std.sys.Net, std.sys.Clock } {
+) -> bool needs { std.sys.Fs, storage.SafeFs, processes.SpawnHost, std.sys.Net, std.sys.Clock, std.sys.Unix } {
     probe_python_host_detail(python_bin, python_host_dir).is_ready()
 }

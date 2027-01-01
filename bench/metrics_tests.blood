@@ -69,6 +69,30 @@ test "parse_smaps_rollup_pss_kib parses exact Pss line and rejects malformed or 
     assert parse_smaps_rollup_pss_kib("Pss: 100 kB\nPss: 200 kB\n") is .None
 }
 
+test "smaps diagnostics record AnonHugePages without altering raw Pss" {
+    let sample: str = "Rss: 8000 kB\nPss: 6500 kB\nPss_Anon: 4000 kB\nPss_File: 2500 kB\nAnonHugePages: 2048 kB\n"
+    assert parse_smaps_rollup_field_kib(sample.clone(), "Pss_Anon".clone()) == .Some(4000u64)
+    assert parse_smaps_rollup_field_kib(sample.clone(), "Pss_File".clone()) == .Some(2500u64)
+    assert parse_smaps_rollup_field_kib(sample.clone(), "AnonHugePages".clone()) == .Some(2048u64)
+    assert parse_smaps_rollup_field_kib(sample.clone(), "SwapPss".clone()) is .None
+    assert parse_smaps_rollup_field_kib("AnonHugePages: 10 kB\nAnonHugePages: 20 kB\n", "AnonHugePages".clone()) is .None
+
+    let snap: Vec<ProcPssSnapshot> = [
+        ProcPssSnapshot {
+            pid: 10u64,
+            expected_starttime: 100u64,
+            stat_text: .Some(make_stat_line(10u64, "zerodeckd", "S", 1u64, 10i64, 100u64)),
+            smaps_text: .Some(sample),
+        },
+    ]
+    let res: PssSample = evaluate_tree_pss(snap)
+    assert res.complete
+    assert res.total_kib == 6500u64
+    assert res.pss_anon_kib == 4000u64
+    assert res.pss_file_kib == 2500u64
+    assert res.anon_huge_kib == 2048u64
+}
+
 test "parse_proc_stat_starttime and parse_proc_stat_full handle tricky comm names" {
     let line: str = make_stat_line(1234u64, "zero (deck) worker", "S", 100u64, 1234i64, 987654u64)
     assert parse_proc_stat_starttime(line.clone()) == .Some(987654u64)

@@ -1,5 +1,6 @@
 import { resolve } from 'node:path';
-import { defineConfig, type Plugin } from 'vite';
+import { defineConfig, type Plugin } from 'vite-plus';
+import { playwright } from 'vite-plus/test/browser-playwright';
 
 import { STEAM_GLOBAL_CONTRACT } from './src/steam/contract.ts';
 
@@ -79,6 +80,10 @@ export function steamExternalsPlugin(): Plugin {
   return {
     name: 'zerodeck-steam-globals',
     enforce: 'pre',
+    // Component/unit tests import npm React; production and e2e builds externalize to Steam globals.
+    apply(_config, { mode }) {
+      return mode !== 'test';
+    },
     resolveId(source) {
       if (Object.hasOwn(STEAM_GLOBAL_MODULES, source)) {
         return `${prefix}${source}`;
@@ -108,6 +113,16 @@ export function steamExternalsPlugin(): Plugin {
   };
 }
 
+const IGNORED_PATHS = [
+  'dist/**',
+  'dist-e2e/**',
+  'node_modules/**',
+  'test-results/**',
+  'playwright-report/**',
+  'src/protocol/generated/**',
+  'tests/fixtures/**',
+];
+
 export default defineConfig({
   plugins: [steamExternalsPlugin()],
   build: {
@@ -127,5 +142,79 @@ export default defineConfig({
         chunkFileNames: 'chunk-[hash].js',
       },
     },
+  },
+  lint: {
+    plugins: ['eslint', 'typescript', 'oxc', 'unicorn', 'react', 'jsx-a11y', 'vitest'],
+    categories: { correctness: 'error', suspicious: 'warn' },
+    ignorePatterns: IGNORED_PATHS,
+    options: { typeAware: false, typeCheck: false },
+    rules: {
+      // Tests use node:assert plus the local `rejects` helper around assert.throws.
+      'vitest/expect-expect': ['error', { assertFunctionNames: ['assert', 'rejects'] }],
+      // Steam/CEF globals and test hooks intentionally use __-prefixed names.
+      'eslint/no-underscore-dangle': 'off',
+      // The shell predates the React 19 compiler and hooks lint rules; its effects are intentional.
+      'react/react-in-jsx-scope': 'off',
+      'react/exhaustive-deps': 'off',
+      'react/exhaustive-effect-dependencies': 'off',
+      'react/refs': 'off',
+      'react/set-state-in-effect': 'off',
+      'react/no-did-update-set-state': 'off',
+      // Dialog keeps role="dialog" on its overlay container for Steam focus/back handling.
+      'jsx-a11y/prefer-tag-over-role': 'off',
+      // Live collections are deliberately snapshotted before mutation during iteration.
+      'unicorn/no-useless-spread': 'off',
+      // Existing ordering and event-handler assignment idioms are unchanged by this migration.
+      'unicorn/no-array-sort': 'off',
+      'unicorn/no-array-reverse': 'off',
+      'unicorn/consistent-function-scoping': 'off',
+      'unicorn/prefer-add-event-listener': 'off',
+      // Pre-existing error/shadowing idioms in src and test helpers are left as-is.
+      'eslint/preserve-caught-error': 'off',
+      'eslint/no-shadow': 'off',
+      'typescript/no-extraneous-class': 'off',
+      'typescript/no-this-alias': 'off',
+    },
+  },
+  fmt: {
+    printWidth: 100,
+    tabWidth: 2,
+    useTabs: false,
+    singleQuote: true,
+    sortPackageJson: false,
+    ignorePatterns: IGNORED_PATHS,
+  },
+  test: {
+    projects: [
+      {
+        extends: true,
+        test: {
+          name: 'unit',
+          environment: 'node',
+          include: ['tests/**/*.test.{ts,tsx}'],
+        },
+      },
+      {
+        extends: true,
+        // Pre-bundle the browser test runtime so a cold cache never reloads mid-run.
+        optimizeDeps: {
+          include: ['react', 'react-dom/client', 'vite-plus/test/browser'],
+        },
+        test: {
+          name: 'browser',
+          include: ['tests/browser/**/*.spec.tsx'],
+          setupFiles: ['./tests/browser/setup.ts'],
+          browser: {
+            enabled: true,
+            headless: true,
+            screenshotFailures: false,
+            // The dev image installs Playwright Chromium under PLAYWRIGHT_BROWSERS_PATH=/ms-playwright;
+            // Playwright resolves that matching revision itself, so no local browser download is needed.
+            provider: playwright(),
+            instances: [{ browser: 'chromium' }],
+          },
+        },
+      },
+    ],
   },
 });

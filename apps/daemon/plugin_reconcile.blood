@@ -590,6 +590,7 @@ test "W3-2.4 plugin_descriptor_changed detects revision, version, entrypoint, ap
 
 test "W3-2.9 crash backoff escalates, resets after stability window, and trips breaker after 5 crashes" {
     let coord = CallCoordinator.new()
+    defer { provide { std.sys.Net.Live } { coord.release() } }
     let t0: u64 = 1_000_000_000_000u64
 
     record_plugin_crash(mut coord, "Flaky", "boom 1", t0, false)

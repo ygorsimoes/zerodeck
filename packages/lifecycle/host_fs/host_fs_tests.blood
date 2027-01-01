@@ -31,6 +31,9 @@ layer TestSafeFs(fixed_uid: u32, fixed_gid: u32): storage.SafeFs {
         free_bytes_out = 1024u64 * 1024u64 * 1024u64
         0i32
     }
+    fn fstat_raw(_fd: i32, mut _st: std.sys.Stat) -> i32 { -std.os.ENOSYS }
+    fn pread_raw(_fd: i32, mut _buf: [u8], _offset: i64) -> i64 { -std.os.ENOSYS.to_i64() }
+    fn close_fd(_fd: i32) {}
 }
 
 test "apply plan writes modes, secret 0600, journal before mutation, marker, and keeps foreign files" {

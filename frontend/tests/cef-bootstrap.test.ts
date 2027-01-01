@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import test from 'node:test';
+import { test } from 'vite-plus/test';
 
 const bundleSource = readFileSync(
   new URL('../../packages/runtime/steam_bundle/bundle.blood', import.meta.url),

@@ -1,6 +1,6 @@
-/// ZeroDeck Blood workspace: nine apps, the domain packages, and the first-party packages.
+/// ZeroDeck Blood workspace: ten apps, the domain packages, and the first-party packages.
 Workspace {
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     members: ["apps/*", "packages/**", "tools/dto_gen", "bench"]
     grants: [
         // Exists only because pkg/http declares schedule; gateways never call schedule.

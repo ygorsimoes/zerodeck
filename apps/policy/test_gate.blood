@@ -32,6 +32,8 @@ priv struct HarnessOptions {
     pub stdin_mode: bool,
     pub stdin_rc: i32,
     pub user_show: bool,
+    pub vm_lane: bool,
+    pub vm_targets: Vec<str>,
 }
 
 /// Rewritten output plus skip records and exit status for one test-gate run.
@@ -72,6 +74,7 @@ priv fn default_allowed_skip_reasons() -> Vec<str> {
     reasons.push("requires non-root privileges")
     reasons.push("requires ZERODECK_LIFECYCLE_MANUAL and ZERODECK_LIFECYCLE_MANAGED")
     reasons.push("requires Linux kernel boot_id at /proc/sys/kernel/random/boot_id")
+    reasons.push("missing optional pinned Decky Loader v4.0.0 binary")
     reasons
 }
 
@@ -347,7 +350,92 @@ priv fn parse_harness_args(argv: [str]) -> Result<HarnessOptions, str> {
         stdin_mode,
         stdin_rc,
         user_show,
+        vm_lane: false,
+        vm_targets: [],
     })
+}
+
+/// Pure package directories whose tests exceed Blood's 64 MiB VM byte cap. They stay in
+/// the native lane so the VM lane remains fail-closed instead of hiding policy refusals.
+priv fn vm_excluded_packages() -> Vec<str> {
+    let excluded: Vec<str> = []
+    excluded.push("packages/runtime/replay")
+    excluded.push("packages/runtime/ws_session")
+    excluded
+}
+
+/// True when a package is pure enough for Blood's VM lane: no runtime or test capabilities, no
+/// FFI boundary, and not excluded for the VM byte cap.
+priv fn is_pure_vm_package(pkg: GraphPackage, excluded: [str]) -> bool {
+    if pkg.caps.len() != 0u64 || pkg.test_caps.len() != 0u64 || pkg.has_ffi {
+        return false
+    }
+    for rel in excluded {
+        if pkg.dir == rel {
+            return false
+        }
+    }
+    true
+}
+
+/// Filters parsed package manifests down to deterministic VM-lane target directories.
+priv fn select_vm_packages(packages: [GraphPackage], excluded: [str]) -> Vec<str> {
+    let dirs: Vec<str> = []
+    for pkg in packages {
+        if is_pure_vm_package(pkg.clone(), excluded) {
+            dirs.push(pkg.dir.clone())
+        }
+    }
+    g_sort_paths(dirs)
+}
+
+/// Discovers the pure packages under `root` from their `package.blood` manifests.
+priv fn discover_vm_targets(root: str, excluded: [str]) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let rels: Vec<str> = []
+    match g_collect_files(root.clone(), "packages", "package.blood", true, mut rels) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {}
+    }
+    let sorted: Vec<str> = g_sort_paths(rels)
+    let packages: Vec<GraphPackage> = []
+    let errors: Vec<str> = []
+    for rel in sorted {
+        let full: str = g_join(root.clone(), rel.clone())
+        let text: str = match g_read_text(full) {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        match gp_parse_manifest(rel.clone(), text, mut errors) {
+            .Some(pkg) => packages.push(pkg),
+            .None => {}
+        }
+    }
+    if errors.len() > 0u64 {
+        return .Err("cannot parse package manifests: ${errors[0u64]}")
+    }
+    let targets: Vec<str> = select_vm_packages(packages.view_of(), excluded)
+    if targets.len() == 0u64 {
+        return .Err("no pure packages found for the VM lane")
+    }
+    .Ok(targets)
+}
+
+/// Builds `blood test` arguments for the VM lane. `--show-output` is dropped because Blood refuses
+/// output capture under `--engine vm`; the VM lane therefore reports summary/refusal data only.
+priv fn build_vm_blood_args(blood_args: [str], targets: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("--engine")
+    out.push("vm")
+    for target in targets {
+        out.push(target.clone())
+    }
+    for arg in blood_args {
+        if arg == "--show-output" {
+            continue
+        }
+        out.push(arg.clone())
+    }
+    out
 }
 
 /// Counts unique skipped tests per category, ignoring duplicate markers in the same test.
@@ -764,6 +852,9 @@ priv fn child_env_default_no_color() -> Vec<str> needs { std.sys.Env } {
         if key == "NO_COLOR" {
             found = true
         }
+        if key == "BLOOD_TEST_VM" {
+            continue
+        }
         entries.push("${key}=${value}")
     }
     if !found {
@@ -796,12 +887,17 @@ priv fn run_test_gate_options(
         raw_lines = split_output_lines(stdin_text.clone())
         rc = opts.stdin_rc
     } else {
-        let run_args: Vec<str> = []
-        for a in opts.blood_args {
-            run_args.push(a.clone())
-        }
-        if !opts.user_show {
-            run_args.push("--show-output")
+        let run_args: Vec<str> = if opts.vm_lane {
+            build_vm_blood_args(opts.blood_args.view_of(), opts.vm_targets.view_of())
+        } else {
+            let defaults: Vec<str> = []
+            for a in opts.blood_args {
+                defaults.push(a.clone())
+            }
+            if !opts.user_show {
+                defaults.push("--show-output")
+            }
+            defaults
         }
         if !exact_contains(run_args.view_of(), "--no-color") {
             run_args.push("--no-color")
@@ -865,7 +961,7 @@ priv fn execute_test_gate_with_input(
 }
 
 /// Parses CLI args and runs the test-gate, reading stdin only in `--stdin` mode.
-priv fn execute_test_gate(args: [str]) -> GateRun needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+priv fn execute_test_gate(args: [str]) -> GateRun needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     let opts: HarnessOptions = match parse_harness_args(args) {
         .Ok(v) => v,
         .Err(message) => {
@@ -876,5 +972,33 @@ priv fn execute_test_gate(args: [str]) -> GateRun needs { std.sys.Process, std.s
         }
     }
     let stdin_text: str = if opts.stdin_mode { gg_read_stdin_all() } else { "" }
+    let vm_requested: bool = !opts.stdin_mode && match std.sys.Env.var("BLOOD_TEST_VM") {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+    if vm_requested {
+        let excluded: Vec<str> = vm_excluded_packages()
+        match discover_vm_targets(".", excluded.view_of()) {
+            .Ok(targets) => {
+                let vm_opts: HarnessOptions = HarnessOptions {
+                    blood_args: opts.blood_args.clone(),
+                    allowed_reasons: opts.allowed_reasons.clone(),
+                    fail_on_unexpected: opts.fail_on_unexpected,
+                    stdin_mode: opts.stdin_mode,
+                    stdin_rc: opts.stdin_rc,
+                    user_show: opts.user_show,
+                    vm_lane: true,
+                    vm_targets: targets,
+                }
+                return run_test_gate_options(vm_opts, stdin_text)
+            }
+            .Err(message) => {
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                let err: std.bytes.Bytes = std.bytes.Bytes.new()
+                push_line(mut err, "test-harness: VM lane: ${message}")
+                return finish_run(2u8, out, err)
+            }
+        }
+    }
     run_test_gate_options(opts, stdin_text)
 }

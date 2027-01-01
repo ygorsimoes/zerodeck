@@ -65,28 +65,40 @@ priv fn run_channels_command(
                 std.sys.Process.exit(2u8)
             }
         }
+        let failures: Vec<str> = []
         match check_docs_links(root.clone(), required.view_of()) {
             .Ok(report) => {
-                if report.failures.len() == 0u64 {
-                    let resolved_opt: Option<str> = try {
-                        .Some(std.sys.Fs.resolve(root.clone())?)
-                    } catch {
-                        std.sys.IoError { .. } => .None,
-                    }
-                    let resolved: str = match resolved_opt {
-                        .Some(p) => p,
-                        .None => root.clone(),
-                    }
-                    write_stdout("documentation links ok: ${resolved}")
-                } else {
-                    for failure in report.failures {
-                        std.sys.Stdio.eprintln(failure)
-                    }
-                    std.sys.Stdio.eprintln("documentation check failed: ${report.failures.len()} problem(s)")
-                    std.sys.Process.exit(1u8)
+                for failure in report.failures {
+                    failures.push(failure.clone())
                 }
             }
             .Err(err) => fail_and_exit("docs-links failed: ${err}"),
+        }
+        match check_wire_protocol_allowlist(root.clone()) {
+            .Ok(report) => {
+                for failure in report.failures {
+                    failures.push(failure.clone())
+                }
+            }
+            .Err(err) => fail_and_exit("docs-links failed: ${err}"),
+        }
+        if failures.len() == 0u64 {
+            let resolved_opt: Option<str> = try {
+                .Some(std.sys.Fs.resolve(root.clone())?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            let resolved: str = match resolved_opt {
+                .Some(p) => p,
+                .None => root.clone(),
+            }
+            write_stdout("documentation links ok: ${resolved}")
+        } else {
+            for failure in failures {
+                std.sys.Stdio.eprintln(failure)
+            }
+            std.sys.Stdio.eprintln("documentation check failed: ${failures.len()} problem(s)")
+            std.sys.Process.exit(1u8)
         }
     } else if cmd == "verify-channel" {
         let channel: str = require_arg(args, "--channel")

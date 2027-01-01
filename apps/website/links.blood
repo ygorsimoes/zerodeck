@@ -1,0 +1,672 @@
+/// Relative documentation link rewriting and URL helpers.
+namespace website
+
+priv const GITHUB_BASE: str = "https://github.com/ygorsimoes/zerodeck"
+
+priv fn is_alpha_ascii(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_digit_ascii(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn normalize_base(value: str) -> str {
+    let s: str = value.trim().clone()
+    let end: u64 = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return ""
+    }
+    let trimmed: str = s[0u64..end].clone()
+    if trimmed == "/" || trimmed.len() == 0u64 {
+        return ""
+    }
+    if trimmed.byte(0u64) == 47u8 {
+        trimmed
+    } else {
+        "/${trimmed}"
+    }
+}
+
+/// Route for a documentation slug (`""` -> `/zerodeck/docs/`).
+pub fn docs_route(slug: str, base: str = "/zerodeck") -> str {
+    let b: str = normalize_base(base)
+    let start: u64 = 0u64
+    let end: u64 = slug.len()
+    while start < end && slug.byte(start) == 47u8 {
+        start += 1u64
+    }
+    while end > start && slug.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    let clean: str = slug[start..end].clone()
+    let docs_base: str = "${b}/docs"
+    if clean.len() == 0u64 {
+        "${docs_base}/"
+    } else {
+        "${docs_base}/${clean}/"
+    }
+}
+
+/// Route for a documentation slug's raw markdown file (`""` -> `/zerodeck/docs.md`).
+pub fn markdown_route(slug: str, base: str = "/zerodeck") -> str {
+    let b: str = normalize_base(base)
+    let start: u64 = 0u64
+    let end: u64 = slug.len()
+    while start < end && slug.byte(start) == 47u8 {
+        start += 1u64
+    }
+    while end > start && slug.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    let clean: str = slug[start..end].clone()
+    let docs_base: str = "${b}/docs"
+    if clean.len() == 0u64 {
+        "${b}/docs.md"
+    } else {
+        "${docs_base}/${clean}.md"
+    }
+}
+
+priv fn is_non_relative_url(value: str) -> bool {
+    if value.len() == 0u64 {
+        return false
+    }
+    let b0: u8 = value.byte(0u64)
+    if b0 == 35u8 || b0 == 47u8 {
+        // `#fragment`, `/root`, or `//protocol-relative`.
+        return true
+    }
+    if !is_alpha_ascii(b0) {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < value.len() {
+        let b: u8 = value.byte(i)
+        if b == 58u8 {
+            return true
+        }
+        if is_alpha_ascii(b) || is_digit_ascii(b) || b == 43u8 || b == 46u8 || b == 45u8 {
+            i += 1u64
+            continue
+        }
+        return false
+    }
+    false
+}
+
+priv fn split_url(raw_url: str) -> (str, str, str) {
+    let hash: u64 = std.bytes.find_byte(raw_url, 0u64, raw_url.len(), 35u8)
+    let anchor: str = ""
+    let before_hash: str = if hash < raw_url.len() {
+        anchor = raw_url[hash..raw_url.len()].clone()
+        raw_url[0u64..hash].clone()
+    } else {
+        raw_url.clone()
+    }
+    let query_pos: u64 = std.bytes.find_byte(before_hash, 0u64, before_hash.len(), 63u8)
+    let query: str = ""
+    let pathname: str = if query_pos < before_hash.len() {
+        query = before_hash[query_pos..before_hash.len()].clone()
+        before_hash[0u64..query_pos].clone()
+    } else {
+        before_hash
+    }
+    (pathname, query, anchor)
+}
+
+priv fn source_dirname(source_path: str) -> str {
+    let i: u64 = source_path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if source_path.byte(i) == 47u8 {
+            if i == 0u64 {
+                return "/"
+            }
+            return source_path[0u64..i].clone()
+        }
+    }
+    "."
+}
+
+priv fn normalize_repo_path(joined: str, raw_url: str, source_path: str) -> str fails { WebsiteError } {
+    if joined.len() > 0u64 && joined.byte(0u64) == 47u8 {
+        fail WebsiteError.Invalid { message: "Relative link \"${raw_url}\" from \"${source_path}\" escapes the repository root" }
+    }
+    let parts: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= joined.len() {
+        if i == joined.len() || joined.byte(i) == 47u8 {
+            let seg: str = joined[start..i].clone()
+            if seg.len() > 0u64 && seg != "." {
+                if seg == ".." {
+                    if parts.len() == 0u64 {
+                        fail WebsiteError.Invalid { message: "Relative link \"${raw_url}\" from \"${source_path}\" escapes the repository root" }
+                    }
+                    let _ = try { parts.pop()? } catch { std.NotFound { .. } => "".clone() }
+                } else {
+                    parts.push(seg)
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if parts.len() == 0u64 {
+        return ".".clone()
+    }
+    std.text.join(parts, "/")
+}
+
+priv fn stat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Resolves one relative Markdown URL from `source_path` against published docs or the repo tree.
+pub fn resolve_relative_link(
+    raw_url: str,
+    source_path: str,
+    manifest: [ManifestEntry],
+    repo_root: str,
+    base_path: str = "/zerodeck",
+) -> str needs { std.sys.Fs } fails { WebsiteError } {
+    if raw_url.len() == 0u64 || is_non_relative_url(raw_url.clone()) || raw_url.starts_with("?") {
+        return raw_url.clone()
+    }
+    let (pathname, query, anchor) = split_url(raw_url.clone())
+    if pathname.len() == 0u64 {
+        return raw_url.clone()
+    }
+    let dir: str = source_dirname(source_path.clone())
+    let joined: str = if dir == "." {
+        pathname.clone()
+    } else if dir == "/" {
+        "/${pathname}"
+    } else {
+        "${dir}/${pathname}"
+    }
+    let repo_path: str = normalize_repo_path(joined, raw_url.clone(), source_path.clone())?
+    let base: str = normalize_base(base_path.clone())
+
+    let published_slug: Option<str> = .None
+    for entry in manifest {
+        if entry.source == repo_path {
+            published_slug = .Some(entry.slug.clone())
+            break
+        }
+    }
+    if published_slug is .Some(slug) {
+        return "${docs_route(slug, base)}${query}${anchor}"
+    }
+
+    let absolute: str = join_path(repo_root.clone(), repo_path.clone())
+    let target_opt: Option<std.sys.Stat> = stat_opt(absolute)
+    let target: std.sys.Stat = match target_opt {
+        .Some(t) => t,
+        .None => {
+            let kind: str = if repo_path.ends_with(".md") { "markdown" } else { "internal" }
+            fail WebsiteError.Invalid { message: "Unknown ${kind} link \"${raw_url}\" referenced from \"${source_path}\" (resolved to \"${repo_path}\")" }
+        }
+    }
+    let is_dir: bool = target.kind is .Dir
+
+    let is_asset_path: bool = repo_path == "docs/assets" || repo_path.starts_with("docs/assets/")
+    if is_asset_path {
+        let rest: str = if repo_path == "docs/assets" {
+            "".clone()
+        } else {
+            repo_path[12u64..repo_path.len()].clone()
+        }
+        let asset_start: u64 = 0u64
+        while asset_start < rest.len() && rest.byte(asset_start) == 47u8 {
+            asset_start += 1u64
+        }
+        let asset_path: str = rest[asset_start..rest.len()].clone()
+        if asset_path.len() == 0u64 || is_dir {
+            fail WebsiteError.Invalid { message: "Unsupported documentation asset link \"${raw_url}\" in \"${source_path}\"" }
+        }
+        return "${base}/docs/assets/${asset_path}${query}${anchor}"
+    }
+
+    let kind: str = if is_dir { "tree" } else { "blob" }
+    "${GITHUB_BASE}/${kind}/main/${repo_path}${query}${anchor}"
+}
+
+priv fn starts_with_ci_at(text: str, at: u64, prefix: str) -> bool {
+    if at + prefix.len() > text.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        let a: u8 = text.byte(at + i)
+        let b: u8 = prefix.byte(i)
+        if a >= 65u8 && a <= 90u8 {
+            a += 32u8
+        }
+        if b >= 65u8 && b <= 90u8 {
+            b += 32u8
+        }
+        if a != b {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn raw_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn raw_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn raw_is_allowed_tag(name: str) -> bool {
+    name == "div"
+        || name == "span"
+        || name == "p"
+        || name == "br"
+        || name == "hr"
+        || name == "img"
+        || name == "a"
+        || name == "kbd"
+        || name == "details"
+        || name == "summary"
+        || name == "picture"
+        || name == "source"
+        || name == "figure"
+        || name == "figcaption"
+        || name == "strong"
+        || name == "em"
+        || name == "b"
+        || name == "i"
+        || name == "code"
+        || name == "sub"
+        || name == "sup"
+        || name == "small"
+        || name == "mark"
+        || name == "ul"
+        || name == "ol"
+        || name == "li"
+        || name == "table"
+        || name == "thead"
+        || name == "tbody"
+        || name == "tr"
+        || name == "th"
+        || name == "td"
+        || name == "blockquote"
+}
+
+priv fn raw_is_void_tag(name: str) -> bool {
+    name == "br" || name == "hr" || name == "img" || name == "source"
+}
+
+priv fn raw_drops_content(name: str) -> bool {
+    name == "script"
+        || name == "style"
+        || name == "iframe"
+        || name == "object"
+        || name == "embed"
+        || name == "noscript"
+        || name == "template"
+}
+
+priv fn raw_is_allowed_attr(name: str, tag: str) -> bool {
+    if name == "align" || name == "title" || name == "aria-label" || name == "aria-hidden" || name == "role" {
+        return true
+    }
+    if tag == "img" || tag == "source" {
+        if name == "src" || name == "alt" || name == "width" || name == "height" || name == "loading" || name == "decoding" {
+            return true
+        }
+    }
+    if tag == "a" && name == "href" {
+        return true
+    }
+    if tag == "details" && name == "open" {
+        return true
+    }
+    if (tag == "th" || tag == "td") && (name == "colspan" || name == "rowspan") {
+        return true
+    }
+    if (tag == "table" || tag == "th" || tag == "td") && (name == "width" || name == "height") {
+        return true
+    }
+    false
+}
+
+priv fn raw_push_attr_escaped(mut out: std.bytes.Bytes, s: str) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 38u8 {
+            out.push_str("&amp;")
+        } else if b == 34u8 {
+            out.push_str("&quot;")
+        } else if b == 60u8 {
+            out.push_str("&lt;")
+        } else if b == 62u8 {
+            out.push_str("&gt;")
+        } else if b == 39u8 {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+}
+
+/// True when a compacted, lower-cased `data:` URL embeds a raster image MIME type.
+priv fn raw_is_allowed_data_image(norm: str) -> bool {
+    let mimes: [str; 6] = [
+        "data:image/png".clone(),
+        "data:image/jpeg".clone(),
+        "data:image/jpg".clone(),
+        "data:image/gif".clone(),
+        "data:image/webp".clone(),
+        "data:image/avif".clone(),
+    ]
+    for mime in mimes {
+        if norm.starts_with(mime.clone()) && norm.len() > mime.len() {
+            let next: u8 = norm.byte(mime.len())
+            if next == 59u8 || next == 44u8 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// True when an attribute URL uses a scheme that can execute code or smuggle non-image data.
+/// Only raster `data:image/*` payloads are accepted; `data:image/svg+xml` is rejected.
+priv fn raw_is_forbidden_url(value: str, allow_data_image: bool) -> bool {
+    let compact = std.bytes.Bytes.with_capacity(value.len())
+    let i: u64 = 0u64
+    while i < value.len() {
+        let b: u8 = value.byte(i)
+        if b > 32u8 && b != 127u8 {
+            if b >= 65u8 && b <= 90u8 {
+                compact.push_byte(b + 32u8)
+            } else {
+                compact.push_byte(b)
+            }
+        }
+        i += 1u64
+    }
+    let norm: str = std.text.from_utf8_lossy(compact.view_of())
+    if norm.starts_with("javascript:") || norm.starts_with("vbscript:") || norm.starts_with("file:") {
+        return true
+    }
+    if norm.starts_with("data:") {
+        return !(allow_data_image && raw_is_allowed_data_image(norm.clone()))
+    }
+    false
+}
+
+priv fn raw_sanitize_url(
+    value: str,
+    attr_name: str,
+    tag: str,
+    source_path: str,
+    manifest: [ManifestEntry],
+    repo_root: str,
+    base_path: str,
+) -> Option<str> needs { std.sys.Fs } fails { WebsiteError } {
+    let trimmed: str = value.trim().clone()
+    if trimmed.len() == 0u64 {
+        return .None
+    }
+    let allow_data_image: bool = attr_name == "src" && (tag == "img" || tag == "source")
+    if raw_is_forbidden_url(trimmed.clone(), allow_data_image) {
+        return .None
+    }
+    if is_non_relative_url(trimmed.clone()) || trimmed.starts_with("?") {
+        return .Some(trimmed)
+    }
+    let resolved: str = resolve_relative_link(trimmed, source_path, manifest, repo_root, base_path)?
+    .Some(resolved)
+}
+
+priv fn raw_skip_until_close(value: str, from: u64, tag_name: str) -> u64 {
+    let needle: str = "</${tag_name}"
+    let i: u64 = from
+    while i < value.len() {
+        if value.byte(i) == 60u8 && starts_with_ci_at(value.clone(), i, needle.clone()) {
+            let after: u64 = i + needle.len()
+            if after >= value.len() || value.byte(after) == 62u8 || raw_is_ws(value.byte(after)) || value.byte(after) == 47u8 {
+                let end: u64 = std.bytes.find_byte(value.clone(), after, value.len(), 62u8)
+                if end < value.len() {
+                    return end + 1u64
+                }
+                return value.len()
+            }
+        }
+        i += 1u64
+    }
+    value.len()
+}
+
+/// Sanitizes a raw HTML fragment against a small tag/attribute allowlist, drops dangerous
+/// containers (`script`, `style`, `iframe`, ...), and rewrites relative `src`/`href` values
+/// through the documentation link resolver. Event handlers, `style`, `javascript:`,
+/// `vbscript:` and non-image `data:` URLs are never emitted.
+pub fn rewrite_raw_html(
+    value: str,
+    source_path: str,
+    manifest: [ManifestEntry],
+    repo_root: str,
+    base_path: str = "/zerodeck",
+) -> str needs { std.sys.Fs } fails { WebsiteError } {
+    let out = std.bytes.Bytes.with_capacity(value.len() + 16u64)
+    let i: u64 = 0u64
+    while i < value.len() {
+        if value.byte(i) != 60u8 {
+            out.push_byte(value.byte(i))
+            i += 1u64
+            continue
+        }
+        // Comments are dropped entirely.
+        if i + 3u64 < value.len() && value.byte(i + 1u64) == 33u8 && value.byte(i + 2u64) == 45u8 && value.byte(i + 3u64) == 45u8 {
+            match find_sub(value.clone(), "-->".clone(), i + 4u64) {
+                .Some(close) => i = close + 3u64,
+                .None => i = value.len(),
+            }
+            continue
+        }
+        // Declarations (`<!doctype>`) and processing instructions are dropped.
+        if i + 1u64 < value.len() && (value.byte(i + 1u64) == 33u8 || value.byte(i + 1u64) == 63u8) {
+            let close: u64 = std.bytes.find_byte(value.clone(), i + 2u64, value.len(), 62u8)
+            if close < value.len() {
+                i = close + 1u64
+            } else {
+                i = value.len()
+            }
+            continue
+        }
+        let closing: bool = i + 1u64 < value.len() && value.byte(i + 1u64) == 47u8
+        let name_start: u64 = if closing { i + 2u64 } else { i + 1u64 }
+        if name_start >= value.len() || !is_alpha_ascii(value.byte(name_start)) {
+            out.push_str("&lt;")
+            i += 1u64
+            continue
+        }
+        let name_end: u64 = name_start
+        while name_end < value.len() {
+            let b: u8 = value.byte(name_end)
+            if is_alpha_ascii(b) || is_digit_ascii(b) || b == 45u8 {
+                name_end += 1u64
+            } else {
+                break
+            }
+        }
+        let tag_name: str = raw_ascii_lower(value[name_start..name_end].clone())
+        let tag_allowed: bool = raw_is_allowed_tag(tag_name.clone())
+        let attrs = std.bytes.Bytes.with_capacity(48u64)
+        let pos: u64 = name_end
+        let self_closing: bool = false
+        let tag_closed: bool = false
+        while pos < value.len() {
+            while pos < value.len() && raw_is_ws(value.byte(pos)) {
+                pos += 1u64
+            }
+            if pos >= value.len() {
+                break
+            }
+            let b: u8 = value.byte(pos)
+            if b == 62u8 {
+                pos += 1u64
+                tag_closed = true
+                break
+            }
+            if b == 47u8 && pos + 1u64 < value.len() && value.byte(pos + 1u64) == 62u8 {
+                self_closing = true
+                pos += 2u64
+                tag_closed = true
+                break
+            }
+            if b == 47u8 {
+                pos += 1u64
+                continue
+            }
+            let an_start: u64 = pos
+            while pos < value.len() {
+                let c: u8 = value.byte(pos)
+                if raw_is_ws(c) || c == 61u8 || c == 62u8 || c == 47u8 || c == 34u8 || c == 39u8 {
+                    break
+                }
+                pos += 1u64
+            }
+            if pos == an_start {
+                pos += 1u64
+                continue
+            }
+            let attr_name: str = raw_ascii_lower(value[an_start..pos].clone())
+            while pos < value.len() && raw_is_ws(value.byte(pos)) {
+                pos += 1u64
+            }
+            let has_value: bool = pos < value.len() && value.byte(pos) == 61u8
+            let attr_value: str = ""
+            let got_value: bool = false
+            if has_value {
+                pos += 1u64
+                while pos < value.len() && raw_is_ws(value.byte(pos)) {
+                    pos += 1u64
+                }
+                if pos < value.len() && (value.byte(pos) == 34u8 || value.byte(pos) == 39u8) {
+                    let quote: u8 = value.byte(pos)
+                    pos += 1u64
+                    let vs: u64 = pos
+                    while pos < value.len() && value.byte(pos) != quote {
+                        pos += 1u64
+                    }
+                    if pos < value.len() {
+                        attr_value = value[vs..pos].clone()
+                        pos += 1u64
+                        got_value = true
+                    } else {
+                        break
+                    }
+                } else {
+                    let vs: u64 = pos
+                    while pos < value.len() {
+                        let c: u8 = value.byte(pos)
+                        if raw_is_ws(c) || c == 62u8 {
+                            break
+                        }
+                        if c == 47u8 && pos + 1u64 < value.len() && value.byte(pos + 1u64) == 62u8 {
+                            break
+                        }
+                        pos += 1u64
+                    }
+                    attr_value = value[vs..pos].clone()
+                    got_value = true
+                }
+            }
+            if tag_allowed && !closing && raw_is_allowed_attr(attr_name.clone(), tag_name.clone()) {
+                if attr_name == "href" || attr_name == "src" {
+                    let safe_url: Option<str> = raw_sanitize_url(
+                        attr_value.clone(),
+                        attr_name.clone(),
+                        tag_name.clone(),
+                        source_path.clone(),
+                        manifest,
+                        repo_root.clone(),
+                        base_path.clone(),
+                    )?
+                    match safe_url {
+                        .Some(url) => {
+                            attrs.push_byte(32u8)
+                            attrs.push_str(attr_name.clone())
+                            attrs.push_str("=\"")
+                            raw_push_attr_escaped(mut attrs, url)
+                            attrs.push_byte(34u8)
+                        }
+                        .None => {}
+                    }
+                } else if got_value {
+                    attrs.push_byte(32u8)
+                    attrs.push_str(attr_name.clone())
+                    attrs.push_str("=\"")
+                    raw_push_attr_escaped(mut attrs, attr_value.clone())
+                    attrs.push_byte(34u8)
+                } else {
+                    attrs.push_byte(32u8)
+                    attrs.push_str(attr_name.clone())
+                }
+            }
+        }
+        if !tag_closed {
+            // Unterminated tag: treat the `<` as text and rescan the rest.
+            out.push_str("&lt;")
+            i += 1u64
+            continue
+        }
+        i = pos
+        if raw_drops_content(tag_name.clone()) {
+            if !closing && !self_closing {
+                i = raw_skip_until_close(value.clone(), i, tag_name.clone())
+            }
+            continue
+        }
+        if !tag_allowed {
+            continue
+        }
+        if closing {
+            if !raw_is_void_tag(tag_name.clone()) {
+                out.push_str("</")
+                out.push_str(tag_name.clone())
+                out.push_byte(62u8)
+            }
+            continue
+        }
+        out.push_str("<")
+        out.push_str(tag_name.clone())
+        out.push_str(std.text.from_utf8_lossy(attrs.view_of()))
+        if self_closing && !raw_is_void_tag(tag_name.clone()) {
+            out.push_str(" />")
+        } else {
+            out.push_byte(62u8)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

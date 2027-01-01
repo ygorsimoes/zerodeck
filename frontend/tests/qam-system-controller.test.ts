@@ -1,12 +1,11 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from 'vite-plus/test';
 
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
 import { ProtocolValidationError } from '../src/protocol/validation.ts';
 import { SystemController } from '../src/qam/system/controller.ts';
-import { SystemPanel } from '../src/qam/system/panel.ts';
 import {
   isIndeterminateOperationError,
   projectSystemView,
@@ -21,6 +20,8 @@ import type {
   SystemStatus,
 } from '../src/qam/system/types.ts';
 import { IndeterminateOutcomeError, LocalCallTimeoutError } from '../src/wsrouter.ts';
+
+const { SystemPanel } = await import('../src/qam/system/panel.ts');
 
 const NOW_MS = 1_700_000_000_000;
 

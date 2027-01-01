@@ -71,6 +71,13 @@ static void close_if_open(int *fd) {
     }
 }
 
+static void close_spawn_fds(int *out_read, int *out_write, int *err_read, int *err_write) {
+    close_if_open(out_read);
+    close_if_open(out_write);
+    close_if_open(err_read);
+    close_if_open(err_write);
+}
+
 static int32_t parse_nul_list(uint64_t ptr, uint64_t len, zc_strvec *out) {
     out->items = NULL;
     out->count = 0;
@@ -147,16 +154,38 @@ int32_t zc_spawn(
     uint32_t uid, uint32_t gid,
     int32_t new_pgroup, int32_t pdeathsig, int32_t inherit_fd, int32_t drop_privs,
     int64_t daemon_pid,
+    int32_t out_read_fd, int32_t out_write_fd,
+    int32_t err_read_fd, int32_t err_write_fd,
     zc_spawn_result *res
 ) {
-    if (res == NULL) return EINVAL;
+    /* The parent creates owned socketpairs in Blood and passes all four descriptors. The child
+     * closes the read ends and dup2s the write ends to stdout/stderr; the parent closes the write
+     * ends and keeps the read ends. Every path from here on consumes all four descriptors,
+     * including validation failures before any pipe is set up. */
+    int out_read = out_read_fd;
+    int out_write = out_write_fd;
+    int err_read = err_read_fd;
+    int err_write = err_write_fd;
+    if (res == NULL) {
+        close_spawn_fds(&out_read, &out_write, &err_read, &err_write);
+        return EINVAL;
+    }
     res->pid = -1;
     res->out_fd = -1;
     res->err_fd = -1;
     res->status = 0;
-    if (path == NULL || path_len == 0) return set_error(res, EINVAL);
-    if (path[path_len - 1] != 0) return set_error(res, EINVAL);
-    if (cwd_len > 0 && (cwd == NULL || cwd[cwd_len - 1] != 0)) return set_error(res, EINVAL);
+    if (path == NULL || path_len == 0) {
+        close_spawn_fds(&out_read, &out_write, &err_read, &err_write);
+        return set_error(res, EINVAL);
+    }
+    if (path[path_len - 1] != 0) {
+        close_spawn_fds(&out_read, &out_write, &err_read, &err_write);
+        return set_error(res, EINVAL);
+    }
+    if (cwd_len > 0 && (cwd == NULL || cwd[cwd_len - 1] != 0)) {
+        close_spawn_fds(&out_read, &out_write, &err_read, &err_write);
+        return set_error(res, EINVAL);
+    }
 
     zc_spawn_req req;
     memset(&req, 0, sizeof(req));
@@ -176,17 +205,17 @@ int32_t zc_spawn(
     req.drop_privs = drop_privs;
     req.daemon_pid = daemon_pid;
 
-    int out_pipe[2] = {-1, -1};
-    int err_pipe[2] = {-1, -1};
     int err_report[2] = {-1, -1};
     int null_fd = -1;
     zc_strvec argv = {NULL, 0};
     zc_strvec envp = {NULL, 0};
 
+    if (out_read < 3 || out_write < 3 || err_read < 3 || err_write < 3) {
+        close_spawn_fds(&out_read, &out_write, &err_read, &err_write);
+        return set_error(res, EINVAL);
+    }
     int setup_err = 0;
-    if (pipe2(out_pipe, O_CLOEXEC) != 0
-        || pipe2(err_pipe, O_CLOEXEC) != 0
-        || pipe2(err_report, O_CLOEXEC) != 0) {
+    if (pipe2(err_report, O_CLOEXEC) != 0) {
         setup_err = errno ? errno : EIO;
     }
     if (setup_err == 0) {
@@ -194,8 +223,8 @@ int32_t zc_spawn(
         if (null_fd < 0) setup_err = errno ? errno : EIO;
     }
     if (setup_err == 0) {
-        int fds[7] = {out_pipe[0], out_pipe[1], err_pipe[0], err_pipe[1], err_report[0], err_report[1], null_fd};
-        for (size_t i = 0; i < 7 && setup_err == 0; ++i) {
+        int fds[3] = {err_report[0], err_report[1], null_fd};
+        for (size_t i = 0; i < 3 && setup_err == 0; ++i) {
             if (fds[i] >= 4) continue;
             int moved = fcntl(fds[i], F_DUPFD_CLOEXEC, 4);
             if (moved < 0) {
@@ -206,19 +235,15 @@ int32_t zc_spawn(
             }
         }
         if (setup_err == 0) {
-            out_pipe[0] = fds[0]; out_pipe[1] = fds[1];
-            err_pipe[0] = fds[2]; err_pipe[1] = fds[3];
-            err_report[0] = fds[4]; err_report[1] = fds[5];
-            null_fd = fds[6];
+            err_report[0] = fds[0];
+            err_report[1] = fds[1];
+            null_fd = fds[2];
         }
     }
     if (setup_err == 0) setup_err = (int)parse_nul_list(req.argv, req.argv_len, &argv);
     if (setup_err == 0) setup_err = (int)parse_nul_list(req.envp, req.envp_len, &envp);
     if (setup_err != 0) {
-        close_if_open(&out_pipe[0]);
-        close_if_open(&out_pipe[1]);
-        close_if_open(&err_pipe[0]);
-        close_if_open(&err_pipe[1]);
+        close_spawn_fds(&out_read, &out_write, &err_read, &err_write);
         close_if_open(&err_report[0]);
         close_if_open(&err_report[1]);
         close_if_open(&null_fd);
@@ -234,10 +259,7 @@ int32_t zc_spawn(
     pid_t pid = fork();
     if (pid < 0) {
         int err = errno ? errno : EIO;
-        close_if_open(&out_pipe[0]);
-        close_if_open(&out_pipe[1]);
-        close_if_open(&err_pipe[0]);
-        close_if_open(&err_pipe[1]);
+        close_spawn_fds(&out_read, &out_write, &err_read, &err_write);
         close_if_open(&err_report[0]);
         close_if_open(&err_report[1]);
         close_if_open(&null_fd);
@@ -248,8 +270,8 @@ int32_t zc_spawn(
 
     if (pid == 0) {
         close(err_report[0]);
-        close(out_pipe[0]);
-        close(err_pipe[0]);
+        close(out_read);
+        close(err_read);
 
         if (req.inherit_fd >= 0) {
             if (req.inherit_fd <= 2) {
@@ -260,11 +282,11 @@ int32_t zc_spawn(
         }
 
         if (dup2(null_fd, 0) < 0) child_fail(err_report[1], errno);
-        if (dup2(out_pipe[1], 1) < 0) child_fail(err_report[1], errno);
-        if (dup2(err_pipe[1], 2) < 0) child_fail(err_report[1], errno);
+        if (dup2(out_write, 1) < 0) child_fail(err_report[1], errno);
+        if (dup2(err_write, 2) < 0) child_fail(err_report[1], errno);
         if (null_fd > 2) close(null_fd);
-        if (out_pipe[1] > 2) close(out_pipe[1]);
-        if (err_pipe[1] > 2) close(err_pipe[1]);
+        if (out_write > 2) close(out_write);
+        if (err_write > 2) close(err_write);
 
         if (req.new_pgroup != 0) {
             if (setpgid(0, 0) != 0) child_fail(err_report[1], errno);
@@ -292,12 +314,12 @@ int32_t zc_spawn(
         child_fail(err_report[1], errno);
     }
 
-    close(out_pipe[1]);
-    close(err_pipe[1]);
+    close(out_write);
+    close(err_write);
     close(err_report[1]);
     close(null_fd);
-    out_pipe[1] = -1;
-    err_pipe[1] = -1;
+    out_write = -1;
+    err_write = -1;
     err_report[1] = -1;
     null_fd = -1;
 
@@ -332,8 +354,8 @@ int32_t zc_spawn(
     if (child_err != 0) {
         (void)kill(pid, SIGKILL);
         (void)wait_reap(pid);
-        close_if_open(&out_pipe[0]);
-        close_if_open(&err_pipe[0]);
+        close_if_open(&out_read);
+        close_if_open(&err_read);
         free_strvec(&argv);
         free_strvec(&envp);
         return set_error(res, child_err);
@@ -342,8 +364,8 @@ int32_t zc_spawn(
     free_strvec(&argv);
     free_strvec(&envp);
     res->pid = (int64_t)pid;
-    res->out_fd = out_pipe[0];
-    res->err_fd = err_pipe[0];
+    res->out_fd = out_read;
+    res->err_fd = err_read;
     res->status = 0;
     return 0;
 }

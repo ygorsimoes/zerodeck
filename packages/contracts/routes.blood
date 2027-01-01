@@ -72,13 +72,13 @@ pub const HTTP_ROUTES: [HttpRoute; 18] = [
 ]
 
 /// Default server-side RPC deadline: 60 s.
-priv const TIMEOUT_RPC_NS: u64 = 60000000000
+priv const TIMEOUT_RPC_NS: u64 = contracts.limits.RPC_TIMEOUT_NS
 /// Server-side install/uninstall deadline: 30 min.
-priv const TIMEOUT_INSTALL_NS: u64 = 1800000000000
+priv const TIMEOUT_INSTALL_NS: u64 = contracts.limits.INSTALL_TIMEOUT_NS
 /// Server-side `zerodeck/system/check` deadline: 180 s.
-priv const TIMEOUT_CHECK_NS: u64 = 180000000000
+priv const TIMEOUT_CHECK_NS: u64 = contracts.limits.SYSTEM_CHECK_TIMEOUT_NS
 /// Server-side `zerodeck/system/plan` deadline: 120 s.
-priv const TIMEOUT_PLAN_NS: u64 = 120000000000
+priv const TIMEOUT_PLAN_NS: u64 = contracts.limits.SYSTEM_PLAN_TIMEOUT_NS
 
 /// Exact 25 `CALL` routes in declaration order.
 /// A route not in this table is answered with `RouteNotFoundError` (fail-closed).

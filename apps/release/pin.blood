@@ -121,14 +121,13 @@ priv const REVIEW_MANUALLY_FILES: [str; 1] = [
     "docs/architecture/performance-budget.md",
 ]
 
-priv const SKIP_DIRS: [str; 10] = [
+priv const SKIP_DIRS: [str; 9] = [
     ".git",
     ".blood",
     ".dev-home",
     ".dev-homebrew",
     "node_modules",
     "dist",
-    ".astro",
     ".venv",
     "__pycache__",
     "notes",
@@ -1700,12 +1699,6 @@ priv fn pin_collect_allowlist(root: str) -> Vec<str> needs { std.sys.Fs } {
         }
     }
     pin_walk_suffix_files(root.clone(), "docs", [".md"], mut out)
-    pin_walk_suffix_files(
-        root.clone(),
-        "website/src",
-        [".astro", ".ts", ".tsx"],
-        mut out,
-    )
     pin_walk_suffix_files(
         root.clone(),
         ".github",

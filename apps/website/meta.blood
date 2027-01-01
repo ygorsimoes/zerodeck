@@ -1,0 +1,735 @@
+/// Documentation source discovery, `meta.json` parsing, titles/descriptions and shared helpers.
+namespace website
+
+/// Why the website build failed.
+@derive(Eq, Show)
+pub enum WebsiteError {
+    Invalid { message: str },
+    Io { message: str },
+}
+
+/// Human-readable message for a website build failure.
+pub fn WebsiteError.message(e: WebsiteError) -> str {
+    match e {
+        .Invalid { message } => message.clone(),
+        .Io { message } => message.clone(),
+    }
+}
+
+/// One canonical source file copied into the docs input set.
+pub struct SourceSpec {
+    pub source: str,
+    pub target: str,
+}
+
+/// One markdown source mapped to a generated docs path and URL slug.
+@derive(Eq)
+pub struct ManifestEntry {
+    pub source: str,
+    pub generated: str,
+    pub slug: str,
+}
+
+/// Parsed `meta.json` sidebar configuration.
+pub struct MetaConfig {
+    pub title: str,
+    pub pages: Vec<str>,
+    pub pages_index: str,
+    pub default_open: bool,
+}
+
+/// One parsed `meta.json` and its generated path relative to the docs content root.
+pub struct MetaFile {
+    pub generated: str,
+    pub config: MetaConfig,
+}
+
+/// One rendered documentation page source.
+pub struct DocPage {
+    pub source: str,
+    pub generated: str,
+    pub slug: str,
+    pub title: str,
+    pub description: str,
+    pub body: str,
+}
+
+/// Complete loaded documentation input set.
+pub struct SiteDocs {
+    pub pages: Vec<DocPage>,
+    pub manifest: Vec<ManifestEntry>,
+    pub metas: Vec<MetaFile>,
+}
+
+struct SyncPair {
+    source: str,
+    generated: str,
+}
+
+/// Joins a repository root (or `""`/`"."`) with a relative path.
+priv fn join_path(base: str, rel: str) -> str {
+    if rel.starts_with("/") {
+        return rel.clone()
+    }
+    if base.len() == 0u64 || base == "." {
+        return rel.clone()
+    }
+    if base.ends_with("/") {
+        "${base}${rel}"
+    } else {
+        "${base}/${rel}"
+    }
+}
+
+priv fn path_basename(p: str) -> str {
+    let s: str = if p.ends_with("/") && p.len() > 1u64 { p[0u64..(p.len() - 1u64)].clone() } else { p }
+    let i: u64 = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == 47u8 {
+            return s[(i + 1u64)..s.len()].clone()
+        }
+    }
+    s
+}
+
+/// Directory part of a relative POSIX path without `./`; `""` for a root-level file.
+priv fn path_parent_rel(p: str) -> str {
+    let i: u64 = p.len()
+    while i > 0u64 {
+        i -= 1u64
+        if p.byte(i) == 47u8 {
+            return p[0u64..i].clone()
+        }
+    }
+    ""
+}
+
+priv fn path_parent(p: str) -> str {
+    let i: u64 = p.len()
+    while i > 0u64 {
+        i -= 1u64
+        if p.byte(i) == 47u8 {
+            if i == 0u64 {
+                return "/"
+            }
+            return p[0u64..i].clone()
+        }
+    }
+    "."
+}
+
+priv fn sort_strings(mut items: Vec<str>) {
+    let i: u64 = 1u64
+    while i < items.len() {
+        let j: u64 = i
+        while j > 0u64 && items[j] < items[j - 1u64] {
+            let tmp: str = items[j].clone()
+            items[j] = items[j - 1u64].clone()
+            items[j - 1u64] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b == 10u8 || b == 13u8 {
+            out.push(text[start..i].clone())
+            if b == 13u8 && i + 1u64 < text.len() && text.byte(i + 1u64) == 10u8 {
+                i += 1u64
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < text.len() {
+        out.push(text[start..text.len()].clone())
+    } else if text.len() > 0u64 && (text.byte(text.len() - 1u64) == 10u8 || text.byte(text.len() - 1u64) == 13u8) {
+        out.push("")
+    }
+    out
+}
+
+/// Appends `s` escaped for HTML text or quoted attributes (`& < > " '`).
+priv fn push_html_escaped(mut out: std.bytes.Bytes, s: str) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 38u8 {
+            out.push_str("&amp;")
+        } else if b == 60u8 {
+            out.push_str("&lt;")
+        } else if b == 62u8 {
+            out.push_str("&gt;")
+        } else if b == 34u8 {
+            out.push_str("&quot;")
+        } else if b == 39u8 {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+}
+
+/// Returns `s` escaped for HTML text or quoted attributes.
+pub fn escape_html(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    push_html_escaped(mut out, s)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ─── docs source allowlist and Markdown helpers ───────────────────────────────────────────────
+
+priv fn ws_is_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn ws_is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn ws_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// Canonical docs source allowlist consumed by the Blood Web site generator and its tests.
+pub fn docs_source_specs() -> Vec<SourceSpec> {
+    let out: Vec<SourceSpec> = []
+    out.push(SourceSpec { source: "docs/README.md", target: "index.md" })
+    out.push(SourceSpec { source: "docs/meta.json", target: "meta.json" })
+    out.push(SourceSpec { source: "docs/guides/quickstart.md", target: "guides/quickstart.md" })
+    out.push(SourceSpec { source: "docs/guides/development.md", target: "guides/development.md" })
+    out.push(SourceSpec { source: "docs/guides/troubleshooting.md", target: "guides/troubleshooting.md" })
+    out.push(SourceSpec { source: "docs/guides/steamdeck.md", target: "guides/steamdeck.md" })
+    out.push(SourceSpec { source: "docs/guides/meta.json", target: "guides/meta.json" })
+    out.push(SourceSpec { source: "docs/architecture", target: "architecture" })
+    out.push(SourceSpec { source: "SECURITY.md", target: "security.md" })
+    out.push(SourceSpec { source: "CONTRIBUTING.md", target: "contributing.md" })
+    out.push(SourceSpec { source: "deploy/update/RELEASE.md", target: "release.md" })
+    out
+}
+
+priv fn slug_of_generated(generated: str) -> str {
+    let s: str = if generated.ends_with(".md") {
+        generated[0u64..(generated.len() - 3u64)].clone()
+    } else {
+        generated.clone()
+    }
+    if s == "index" {
+        s = ""
+    } else if s.ends_with("/index") {
+        s = s[0u64..(s.len() - 6u64)].clone()
+    }
+    let start: u64 = 0u64
+    while start < s.len() && s.byte(start) == 47u8 {
+        start += 1u64
+    }
+    let end: u64 = s.len()
+    while end > start && s.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    s[start..end].clone()
+}
+
+priv fn destination_for(spec: SourceSpec, file: str) -> str {
+    if spec.target.ends_with(".md") || spec.source.ends_with(".json") {
+        return spec.target.clone()
+    }
+    let prefix: str = if spec.source.ends_with("/") { spec.source.clone() } else { "${spec.source}/" }
+    let rel: str = if file.starts_with(prefix) { file[prefix.len()..file.len()].clone() } else { file.clone() }
+    let mapped: str = if rel == "README.md" {
+        "index.md".clone()
+    } else if rel.ends_with("/README.md") {
+        "${rel[0u64..(rel.len() - 9u64)]}index.md"
+    } else {
+        rel
+    }
+    join_path(spec.target.clone(), mapped)
+}
+
+priv fn collect_doc_files(repo_root: str, rel: str, mut out: Vec<str>) -> () needs { std.sys.Fs } fails { WebsiteError } {
+    let abs: str = join_path(repo_root.clone(), rel.clone())
+    let st = try {
+        std.sys.Fs.stat(abs.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => fail WebsiteError.Io { message: "failed to stat ${abs}: ${kind}" },
+    }
+    if st.kind is .File {
+        out.push(rel.clone())
+        return
+    }
+    let entries = try {
+        std.sys.Fs.list(abs.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => fail WebsiteError.Io { message: "failed to list ${abs}: ${kind}" },
+    }
+    let names: Vec<str> = []
+    for entry in entries {
+        if entry.name.starts_with(".") {
+            continue
+        }
+        names.push(entry.name.clone())
+    }
+    sort_strings(mut names)
+    for name in names {
+        let child_rel: str = join_path(rel.clone(), name.clone())
+        let child_abs: str = join_path(repo_root.clone(), child_rel.clone())
+        let cst = try {
+            std.sys.Fs.stat(child_abs.clone())?
+        } catch {
+            std.sys.IoError { kind, .. } => fail WebsiteError.Io { message: "failed to stat ${child_rel}: ${kind}" },
+        }
+        if cst.kind is .Dir {
+            collect_doc_files(repo_root.clone(), child_rel, mut out)?
+        } else if name.ends_with(".md") || name == "meta.json" {
+            out.push(child_rel)
+        }
+    }
+}
+
+priv fn strip_md_chars(s: str, chars: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        let skip: bool = false
+        let j: u64 = 0u64
+        while j < chars.len() {
+            if b == chars.byte(j) {
+                skip = true
+                break
+            }
+            j += 1u64
+        }
+        if !skip {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn title_of(content: str, fallback: str) -> str {
+    for line in split_lines(content) {
+        if line.starts_with("# ") {
+            let raw: str = line[2u64..line.len()].trim().clone()
+            let clean: str = strip_md_chars(raw, "*_`").trim().clone()
+            if clean.len() > 0u64 {
+                return clean
+            }
+        }
+    }
+    fallback.clone()
+}
+
+priv fn is_html_tag_line(trimmed: str) -> bool {
+    if trimmed.len() < 2u64 || trimmed.byte(0u64) != 60u8 {
+        return false
+    }
+    let idx: u64 = if trimmed.byte(1u64) == 47u8 { 2u64 } else { 1u64 }
+    idx < trimmed.len() && ws_is_alpha(trimmed.byte(idx))
+}
+
+priv fn is_standalone_html_tag(trimmed: str) -> bool {
+    is_html_tag_line(trimmed.clone()) && trimmed.ends_with(">")
+}
+
+priv fn is_rule_line(trimmed: str) -> bool {
+    if trimmed.len() < 3u64 {
+        return false
+    }
+    let ch: u8 = trimmed.byte(0u64)
+    if ch != 45u8 && ch != 42u8 && ch != 95u8 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < trimmed.len() {
+        if trimmed.byte(i) != ch {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_list_item(trimmed: str) -> bool {
+    if trimmed.len() >= 2u64 {
+        let c0: u8 = trimmed.byte(0u64)
+        if (c0 == 45u8 || c0 == 42u8 || c0 == 43u8) && trimmed.byte(1u64) == 32u8 {
+            return true
+        }
+    }
+    let i: u64 = 0u64
+    while i < trimmed.len() && ws_is_digit(trimmed.byte(i)) {
+        i += 1u64
+    }
+    i > 0u64 && i + 1u64 < trimmed.len() && trimmed.byte(i) == 46u8 && trimmed.byte(i + 1u64) == 32u8
+}
+
+priv fn is_heading_line(trimmed: str) -> bool {
+    let i: u64 = 0u64
+    while i < trimmed.len() && i < 6u64 && trimmed.byte(i) == 35u8 {
+        i += 1u64
+    }
+    i > 0u64 && i < trimmed.len() && trimmed.byte(i) == 32u8
+}
+
+priv fn is_block_start(trimmed: str, include_rules: bool) -> bool {
+    if is_html_tag_line(trimmed.clone()) {
+        return true
+    }
+    if include_rules && (trimmed.starts_with("<!--") || is_rule_line(trimmed.clone())) {
+        return true
+    }
+    is_heading_line(trimmed.clone())
+        || trimmed.starts_with("```")
+        || trimmed.starts_with("|")
+        || trimmed.starts_with(">")
+        || is_list_item(trimmed)
+}
+
+priv fn find_sub(haystack: str, needle: str, from: u64) -> Option<u64> {
+    if needle.len() == 0u64 {
+        return .Some(from)
+    }
+    if from >= haystack.len() || needle.len() > haystack.len() - from {
+        return .None
+    }
+    let limit: u64 = haystack.len() - needle.len()
+    let i: u64 = from
+    while i <= limit {
+        let matched: bool = true
+        let j: u64 = 0u64
+        while j < needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn strip_markdown_links(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0u64
+    while i < input.len() {
+        let is_img: bool = input.byte(i) == 33u8 && i + 1u64 < input.len() && input.byte(i + 1u64) == 91u8
+        let is_link: bool = input.byte(i) == 91u8
+        if is_img || is_link {
+            let text_start: u64 = if is_img { i + 2u64 } else { i + 1u64 }
+            match find_sub(input.clone(), "](", text_start) {
+                .Some(mid) => {
+                    match find_sub(input.clone(), ")", mid + 2u64) {
+                        .Some(end_idx) => {
+                            out.push_str(input[text_start..mid].clone())
+                            i = end_idx + 1u64
+                            continue
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        out.push_byte(input.byte(i))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn strip_markdown(value: str) -> str {
+    let unlinked: str = strip_markdown_links(value)
+    let stripped: str = strip_md_chars(unlinked, "`*_~")
+    let out = std.bytes.Bytes.with_capacity(stripped.len())
+    let prev_space: bool = true
+    let i: u64 = 0u64
+    while i < stripped.len() {
+        let b: u8 = stripped.byte(i)
+        if ws_is_ws(b) {
+            if !prev_space {
+                out.push_byte(32u8)
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of()).trim().clone()
+}
+
+priv fn description_of(body: str) -> str {
+    let lines: Vec<str> = split_lines(body)
+    let idx: u64 = 0u64
+    while idx < lines.len() {
+        let line: str = lines[idx].trim().clone()
+        if line.len() == 0u64 || is_block_start(line.clone(), true) {
+            idx += 1u64
+            continue
+        }
+        let collected: Vec<str> = []
+        while idx < lines.len() {
+            let current: str = lines[idx].trim().clone()
+            if current.len() == 0u64 {
+                break
+            }
+            if collected.len() > 0u64 && is_block_start(current.clone(), false) {
+                break
+            }
+            collected.push(current)
+            idx += 1u64
+        }
+        let text: str = strip_markdown(std.text.join(collected, " "))
+        if text.len() == 0u64 {
+            continue
+        }
+        if text.len() <= 160u64 {
+            return text
+        }
+        let cut: u64 = 157u64
+        while cut > 0u64 && (text.byte(cut) & 0xc0u8) == 0x80u8 {
+            cut -= 1u64
+        }
+        let truncated: str = text[0u64..cut].clone()
+        let last_space: Option<u64> = .None
+        let si: u64 = 0u64
+        while si < truncated.len() {
+            if truncated.byte(si) == 32u8 {
+                last_space = .Some(si)
+            }
+            si += 1u64
+        }
+        let chosen: str = match last_space {
+            .Some(pos) => if pos > 100u64 { truncated[0u64..pos].clone() } else { truncated },
+            .None => truncated,
+        }
+        let end_trim: u64 = chosen.len()
+        if end_trim > 0u64 {
+            let last_b: u8 = chosen.byte(end_trim - 1u64)
+            if last_b == 46u8 || last_b == 44u8 || last_b == 59u8 || last_b == 58u8 {
+                end_trim -= 1u64
+            }
+        }
+        let head: str = chosen[0u64..end_trim].clone()
+        return "${head}\u{2026}"
+    }
+    ""
+}
+
+priv fn without_leading_heading(content: str) -> str {
+    let lines: Vec<str> = split_lines(content)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line: str = lines[i].clone()
+        let trimmed: str = line.trim().clone()
+        if trimmed.len() == 0u64 {
+            i += 1u64
+            continue
+        }
+        if line.starts_with("# ") {
+            let kept: Vec<str> = []
+            let j: u64 = 0u64
+            while j < lines.len() {
+                if j != i {
+                    kept.push(lines[j].clone())
+                }
+                j += 1u64
+            }
+            return std.text.join(kept, "\n").trim_start().clone()
+        }
+        let is_comment: bool = trimmed.starts_with("<!--") && trimmed.ends_with("-->")
+        if is_standalone_html_tag(trimmed) || is_comment {
+            i += 1u64
+            continue
+        }
+        break
+    }
+    content.trim_start().clone()
+}
+
+priv fn fallback_title(source: str) -> str {
+    let base: str = path_basename(source)
+    let stem: str = if base.ends_with(".md") { base[0u64..(base.len() - 3u64)].clone() } else { base }
+    let out = std.bytes.Bytes.with_capacity(stem.len())
+    let i: u64 = 0u64
+    while i < stem.len() {
+        let b: u8 = stem.byte(i)
+        if b == 45u8 || b == 95u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ─── meta.json ──────────────────────────────────────────────────────────────────────────────
+
+fn meta_string_field(keys: [str], values: [std.json.Value], name: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < keys.len() && i < values.len() {
+        if keys[i] == name {
+            return match values[i] {
+                .Str { value } => .Some(value.clone()),
+                _ => .None,
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Parses a `meta.json` sidebar configuration.
+pub fn parse_meta_json(text: str, label: str) -> MetaConfig fails { WebsiteError } {
+    let doc: std.json.Value = try {
+        std.json.Value.parse_bytes(text)?
+    } catch {
+        std.json.Bad { .. } => fail WebsiteError.Invalid { message: "${label}: malformed JSON" },
+    }
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    match doc {
+        .Object { keys: k, values: v } => {
+            for i in 0..k.len() {
+                keys.push(k[i].clone())
+            }
+            for i in 0..v.len() {
+                values.push(v[i].clone())
+            }
+        }
+        _ => fail WebsiteError.Invalid { message: "${label}: top-level JSON value must be an object" },
+    }
+    let title: str = match meta_string_field(keys.view_of(), values.view_of(), "title") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let pages_index: str = match meta_string_field(keys.view_of(), values.view_of(), "pagesIndex") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let default_open: bool = false
+    let pages: Vec<str> = []
+    let i: u64 = 0u64
+    while i < keys.len() && i < values.len() {
+        if keys[i] == "defaultOpen" {
+            match values[i] {
+                .Bool { value } => default_open = value,
+                _ => fail WebsiteError.Invalid { message: "${label}: defaultOpen must be a boolean" },
+            }
+        } else if keys[i] == "pages" {
+            match values[i] {
+                .List { items } => {
+                    let ii: u64 = 0u64
+                    while ii < items.len() {
+                        match items.get(ii) {
+                            .Str { value } => pages.push(value.clone()),
+                            _ => fail WebsiteError.Invalid { message: "${label}: pages entries must be strings" },
+                        }
+                        ii += 1u64
+                    }
+                }
+                _ => fail WebsiteError.Invalid { message: "${label}: pages must be an array" },
+            }
+        }
+        i += 1u64
+    }
+    MetaConfig { title, pages, pages_index, default_open }
+}
+
+// ─── loading docs ────────────────────────────────────────────────────────────────────────────
+
+priv fn read_source_text(path: str) -> str needs { std.sys.Fs } fails { WebsiteError } {
+    try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => fail WebsiteError.Io { message: "failed to read ${path}: ${kind}" },
+        std.Malformed { .. } => fail WebsiteError.Invalid { message: "${path} is not valid UTF-8" },
+    }
+}
+
+/// Discovers, sorts and reads the allowlisted documentation sources.
+pub fn load_site_docs(repo_root: str) -> SiteDocs needs { std.sys.Fs } fails { WebsiteError } {
+    let specs: Vec<SourceSpec> = docs_source_specs()
+    let collected: Vec<SyncPair> = []
+    for spec in specs {
+        let files: Vec<str> = []
+        collect_doc_files(repo_root.clone(), spec.source.clone(), mut files)?
+        let fi: u64 = 0u64
+        while fi < files.len() {
+            let file: str = files[fi].clone()
+            let generated: str = destination_for(spec.clone(), file.clone())
+            collected.push(SyncPair { source: file, generated })
+            fi += 1u64
+        }
+    }
+    // Sort by source path (deterministic manifest order).
+    let si: u64 = 1u64
+    while si < collected.len() {
+        let sj: u64 = si
+        while sj > 0u64 && collected[sj].source < collected[sj - 1u64].source {
+            let tmp_source: str = collected[sj].source.clone()
+            let tmp_generated: str = collected[sj].generated.clone()
+            collected[sj] = SyncPair { source: collected[sj - 1u64].source.clone(), generated: collected[sj - 1u64].generated.clone() }
+            collected[sj - 1u64] = SyncPair { source: tmp_source, generated: tmp_generated }
+            sj -= 1u64
+        }
+        si += 1u64
+    }
+    let seen_gen: Vec<str> = []
+    let seen_src: Vec<str> = []
+    for pair in collected {
+        for k in 0..seen_gen.len() {
+            if seen_gen[k] == pair.generated {
+                fail WebsiteError.Invalid { message: "Documentation output collision: ${seen_src[k]} and ${pair.source} both map to ${pair.generated}" }
+            }
+        }
+        seen_gen.push(pair.generated.clone())
+        seen_src.push(pair.source.clone())
+    }
+    let pages: Vec<DocPage> = []
+    let manifest: Vec<ManifestEntry> = []
+    let metas: Vec<MetaFile> = []
+    for pair in collected {
+        let src_abs: str = join_path(repo_root.clone(), pair.source.clone())
+        let content: str = read_source_text(src_abs.clone())?
+        if path_basename(pair.generated.clone()) == "meta.json" {
+            let parsed: MetaConfig = parse_meta_json(content.clone(), pair.source.clone())?
+            metas.push(MetaFile { generated: pair.generated.clone(), config: parsed })
+            continue
+        }
+        let fallback: str = fallback_title(pair.source.clone())
+        let title: str = title_of(content.clone(), fallback)
+        let body: str = without_leading_heading(content.clone())
+        let description: str = description_of(body.clone())
+        let slug: str = slug_of_generated(pair.generated.clone())
+        pages.push(DocPage {
+            source: pair.source.clone(),
+            generated: pair.generated.clone(),
+            slug: slug.clone(),
+            title: title,
+            description: description,
+            body: body,
+        })
+        manifest.push(ManifestEntry {
+            source: pair.source.clone(),
+            generated: pair.generated.clone(),
+            slug: slug,
+        })
+    }
+    SiteDocs { pages, manifest, metas }
+}

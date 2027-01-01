@@ -1,0 +1,924 @@
+/// Black-box Decky Loader v4.0.0 comparator adapter (pin, cache fetch, qualification, launch env).
+///
+/// Legal boundary: Decky Loader is GPL-2.0 and is never copied into or committed to this
+/// repository. `bench/rivals.json` is the machine-readable pin (asset URL, SHA-256, byte size,
+/// license, packaging footnote and launch defaults); the pinned `PluginLoader` binary is
+/// downloaded at run time into an external cache directory and executed only as an external
+/// black-box process.
+namespace bench
+
+/// Default subdirectory under `${XDG_CACHE_HOME:-$HOME/.cache}` used for rival binaries.
+pub const RIVAL_CACHE_SUBPATH: str = "zerodeck-bench/rivals"
+
+/// Stable rival identifiers accepted by `fetch-rival` and the target registry.
+pub const DECKY_RIVAL_ID: str = "decky-loader"
+pub const DECKY_RIVAL_TARGET: str = "decky"
+
+/// Pinned rival metadata parsed and validated from `bench/rivals.json`.
+@derive(Eq)
+pub struct RivalPin {
+    pub schema_version: u64,
+    pub id: str,
+    pub target: str,
+    pub display_name: str,
+    pub repo: str,
+    pub version: str,
+    pub published_at: str,
+    pub asset_name: str,
+    pub url: str,
+    pub source_url: str,
+    pub sha256: str,
+    pub size_bytes: u64,
+    pub license: str,
+    pub packaging: str,
+    pub packaging_note: str,
+    pub launch_env: Vec<str>,
+    pub measured_date: Option<str>,
+}
+
+priv fn rival_error(message: str) -> BenchError {
+    BenchError.new(.Lifecycle, message.clone())
+}
+
+priv fn rival_refusal(message: str) -> BenchError {
+    BenchError.new(.TargetNotQualified, message.clone())
+}
+
+priv fn rp_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key.clone()) {
+        .Some(field) => .Some(field.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn rp_obj_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match rp_field(v, key) {
+        .Some(f) => if f.is_object() { .Some(f) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn rp_opt_str(v: std.json.Value, key: str) -> Option<str> {
+    match rp_field(v, key) {
+        .Some(f) => match f.as_str() {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn rp_req_str(v: std.json.Value, key: str, label: str) -> Result<str, BenchError> {
+    match rp_opt_str(v, key.clone()) {
+        .Some(s) => {
+            if s.len == 0u64 {
+                .Err(rival_error("${label}: field '${key}' must be non-empty"))
+            } else {
+                .Ok(s)
+            }
+        }
+        .None => .Err(rival_error("${label}: missing string field '${key}'")),
+    }
+}
+
+priv fn rp_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match rp_field(v, key) {
+        .Some(f) => f.as_u64(),
+        .None => .None,
+    }
+}
+
+/// True when `raw` is exactly 64 lowercase hexadecimal characters.
+pub fn is_sha256_hex(raw: str) -> bool {
+    if raw.len != 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < raw.len {
+        let b: u8 = raw.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Expected release asset URL for a pinned GitHub release asset.
+pub fn expected_rival_url(repo: str, version: str, asset_name: str) -> str {
+    "https://github.com/${repo}/releases/download/${version}/${asset_name}"
+}
+
+/// Expected release tag page URL for a pinned GitHub release.
+pub fn expected_rival_source_url(repo: str, version: str) -> str {
+    "https://github.com/${repo}/releases/tag/${version}"
+}
+
+priv fn validate_rival_pin(pin: RivalPin) -> Result<RivalPin, BenchError> {
+    if pin.schema_version != 1u64 {
+        return .Err(rival_error("rivals.json: unsupported schema_version ${pin.schema_version}"))
+    }
+    if !is_sha256_hex(pin.sha256.clone()) {
+        return .Err(rival_error("rivals.json: sha256 for '${pin.id}' must be 64 lowercase hex characters"))
+    }
+    if pin.size_bytes == 0u64 {
+        return .Err(rival_error("rivals.json: size_bytes for '${pin.id}' must be positive"))
+    }
+    let want_url: str = expected_rival_url(pin.repo.clone(), pin.version.clone(), pin.asset_name.clone())
+    if pin.url != want_url {
+        return .Err(rival_error("rivals.json: url for '${pin.id}' must be '${want_url}'"))
+    }
+    let want_source: str = expected_rival_source_url(pin.repo.clone(), pin.version.clone())
+    if pin.source_url != want_source {
+        return .Err(rival_error("rivals.json: source_url for '${pin.id}' must be '${want_source}'"))
+    }
+    if pin.license.len == 0u64 || pin.packaging.len == 0u64 {
+        return .Err(rival_error("rivals.json: license and packaging must be non-empty for '${pin.id}'"))
+    }
+    if pin.launch_env.len() == 0u64 {
+        return .Err(rival_error("rivals.json: launch_env must be non-empty for '${pin.id}'"))
+    }
+    .Ok(pin.clone())
+}
+
+priv fn parse_rival_entry(entry: std.json.Value, schema_version: u64) -> Result<RivalPin, BenchError> {
+    let label: str = "rivals.json entry"
+    let id: str = rp_req_str(entry.clone(), "id", label.clone())?
+    let target: str = rp_req_str(entry.clone(), "target", label.clone())?
+    let display_name: str = rp_req_str(entry.clone(), "display_name", label.clone())?
+    let repo: str = rp_req_str(entry.clone(), "repo", label.clone())?
+    let version: str = rp_req_str(entry.clone(), "version", label.clone())?
+    let published_at: str = rp_req_str(entry.clone(), "published_at", label.clone())?
+    let asset_name: str = rp_req_str(entry.clone(), "asset_name", label.clone())?
+    let url: str = rp_req_str(entry.clone(), "url", label.clone())?
+    let source_url: str = rp_req_str(entry.clone(), "source_url", label.clone())?
+    let sha256: str = rp_req_str(entry.clone(), "sha256", label.clone())?
+    let license: str = rp_req_str(entry.clone(), "license", label.clone())?
+    let packaging: str = rp_req_str(entry.clone(), "packaging", label.clone())?
+    let packaging_note: str = rp_opt_str(entry.clone(), "packaging_note") ?? "".clone()
+    let size_bytes: u64 = match rp_u64(entry.clone(), "size_bytes".clone()) {
+        .Some(n) => n,
+        .None => return .Err(rival_error("${label}: missing integer field 'size_bytes'")),
+    }
+    let launch_env_value: std.json.Value = match rp_obj_field(entry.clone(), "launch_env".clone()) {
+        .Some(v) => v,
+        .None => return .Err(rival_error("${label}: missing object field 'launch_env'")),
+    }
+    let launch_env: Vec<str> = []
+    let env_keys: [str; 4] = [
+        "CHOWN_PLUGIN_PATH".clone(),
+        "LIVE_RELOAD".clone(),
+        "LOG_LEVEL".clone(),
+        "SERVER_HOST".clone(),
+    ]
+    for key in env_keys {
+        match rp_opt_str(launch_env_value.clone(), key.clone()) {
+            .Some(value) => launch_env.push("${key}=${value}"),
+            .None => return .Err(rival_error("${label}: launch_env missing '${key}'")),
+        }
+    }
+    let measured_date: Option<str> = rp_opt_str(entry, "measured_date")
+    validate_rival_pin(RivalPin {
+        schema_version,
+        id,
+        target,
+        display_name,
+        repo,
+        version,
+        published_at,
+        asset_name,
+        url,
+        source_url,
+        sha256,
+        size_bytes,
+        license,
+        packaging,
+        packaging_note,
+        launch_env,
+        measured_date,
+    })
+}
+
+/// Parses and validates `bench/rivals.json`, returning the pinned Decky Loader entry.
+pub fn parse_decky_pin_text(text: str) -> Result<RivalPin, BenchError> {
+    let parsed = try {
+        std.json.Value.parse(text.clone())?
+    } catch {
+        std.json.Bad { .. } => return .Err(rival_error("rivals.json is not valid JSON")),
+    }
+    let schema_version: u64 = match rp_u64(parsed.clone(), "schema_version".clone()) {
+        .Some(v) => v,
+        .None => return .Err(rival_error("rivals.json: missing integer field 'schema_version'")),
+    }
+    if schema_version != 1u64 {
+        return .Err(rival_error("rivals.json: unsupported schema_version ${schema_version}"))
+    }
+    let rivals_v = match rp_field(parsed, "rivals".clone()) {
+        .Some(v) => v,
+        .None => return .Err(rival_error("rivals.json: missing 'rivals' array")),
+    }
+    if !rivals_v.is_array() {
+        return .Err(rival_error("rivals.json: 'rivals' must be an array"))
+    }
+    let n: u64 = rivals_v.len()
+    let i: u64 = 0u64
+    while i < n {
+        let .Some(entry) = rivals_v.at_view(i) else {
+            return .Err(rival_error("rivals.json: missing entry at index ${i}"))
+        };
+        let owned = entry.to_owned()
+        if rp_opt_str(owned.clone(), "id".clone()) == .Some(DECKY_RIVAL_ID.clone())
+            || rp_opt_str(owned.clone(), "target".clone()) == .Some(DECKY_RIVAL_TARGET.clone())
+        {
+            return parse_rival_entry(owned, schema_version)
+        }
+        i = i + 1u64
+    }
+    .Err(rival_error("rivals.json: pinned rival '${DECKY_RIVAL_ID}' not found"))
+}
+
+/// Loads `bench/rivals.json` from the resolved repository root and returns the Decky pin.
+pub fn load_decky_pin() -> Result<RivalPin, BenchError> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let root: str = resolve_bench_root()?
+    let path: str = "${root}/bench/rivals.json"
+    let text: str = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(rival_error("cannot read ${path}: ${kind}")),
+        std.Malformed { .. } => return .Err(rival_error("${path} is not valid UTF-8")),
+    }
+    parse_decky_pin_text(text)
+}
+
+/// Pure cache-directory resolution: explicit `ZERODECK_BENCH_RIVALS_DIR` wins, then
+/// `${XDG_CACHE_HOME:-$HOME/.cache}/zerodeck-bench/rivals`. The result must be absolute.
+pub fn rivals_dir_from_values(
+    explicit: Option<str>,
+    xdg_cache_home: Option<str>,
+    home: Option<str>,
+) -> Result<str, BenchError> {
+    match explicit {
+        .Some(raw) => {
+            let trimmed: str = std.text.trim(raw)
+            if trimmed.len == 0u64 {
+                return .Err(rival_error("ZERODECK_BENCH_RIVALS_DIR is empty"))
+            }
+            if !std.path.is_abs(trimmed.clone()) {
+                return .Err(rival_error("ZERODECK_BENCH_RIVALS_DIR must be absolute: ${trimmed}"))
+            }
+            return .Ok(strip_trailing_slashes(trimmed))
+        }
+        .None => {}
+    }
+    let base_opt: Option<str> = match xdg_cache_home {
+        .Some(x) => if std.text.trim(x.clone()).len > 0u64 { .Some(std.text.trim(x)) } else { .None },
+        .None => .None,
+    }
+    let .Some(base) = base_opt else {
+        let .Some(h) = home else {
+            return .Err(rival_error("cannot resolve rival cache dir: set ZERODECK_BENCH_RIVALS_DIR, XDG_CACHE_HOME or HOME"))
+        }
+        let trimmed_home: str = std.text.trim(h)
+        if trimmed_home.len == 0u64 {
+            return .Err(rival_error("HOME is empty; set ZERODECK_BENCH_RIVALS_DIR or XDG_CACHE_HOME"))
+        }
+        let cache_base: str = if std.path.is_abs(trimmed_home.clone()) {
+            "${trimmed_home}/.cache"
+        } else {
+            return .Err(rival_error("home directory must be absolute: ${trimmed_home}"))
+        }
+        return .Ok("${strip_trailing_slashes(cache_base)}/${RIVAL_CACHE_SUBPATH}")
+    }
+    if !std.path.is_abs(base.clone()) {
+        return .Err(rival_error("XDG_CACHE_HOME must be absolute: ${base}"))
+    }
+    .Ok("${strip_trailing_slashes(base)}/${RIVAL_CACHE_SUBPATH}")
+}
+
+priv fn strip_trailing_slashes(path: str) -> str {
+    let out: str = path.clone()
+    while out.len > 1u64 && out.ends_with("/") {
+        out = out[0u64..(out.len - 1u64)].clone()
+    }
+    out
+}
+
+/// Resolves the external rival cache directory from the process environment.
+pub fn resolve_rivals_dir() -> Result<str, BenchError> needs { std.sys.Env } {
+    let explicit: Option<str> = std.sys.Env.var_non_empty("ZERODECK_BENCH_RIVALS_DIR")
+    let xdg: Option<str> = match std.sys.Env.var("XDG_CACHE_HOME") {
+        .Some(v) => .Some(v),
+        .None => .None,
+    }
+    let home: Option<str> = match std.sys.Env.var("HOME") {
+        .Some(v) => .Some(v),
+        .None => .None,
+    }
+    rivals_dir_from_values(explicit, xdg, home)
+}
+
+/// Deterministic cache filename for a pinned rival artifact.
+pub fn rival_cache_path(cache_dir: str, pin: RivalPin) -> str {
+    "${strip_trailing_slashes(cache_dir)}/${pin.id}-${pin.version}-${pin.asset_name}"
+}
+
+priv fn candidate_cache_path(pin: RivalPin) -> Option<str> needs { std.sys.Env } {
+    match resolve_rivals_dir() {
+        .Ok(dir) => .Some(rival_cache_path(dir, pin)),
+        .Err(_) => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure SHA-256 (streaming, no std.crypto, no extra package dependencies)
+// ---------------------------------------------------------------------------
+
+priv fn sha_add32(a: u32, b: u32) -> u32 {
+    ((a.to_u64() + b.to_u64()) & 4294967295u64).to_u32()
+}
+
+priv fn sha_rotr32(x: u32, n: u32) -> u32 {
+    if n == 0u32 { x } else { (x >> n) | (x << (32u32 - n)) }
+}
+
+priv const SHA256_K: [u32; 64] = [
+    0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+    0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+    0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+    0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+    0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+    0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+    0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+    0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+    0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+    0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+    0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+    0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+    0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+    0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+    0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+    0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32
+]
+
+priv fn sha256_block(block: [u8], state: [u32; 8]) -> [u32; 8] {
+    let w: [u32; 64] = [0u32; 64]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let j: u64 = i * 4u64
+        w[i] = (block[j].to_u32() << 24u32)
+            | (block[j + 1u64].to_u32() << 16u32)
+            | (block[j + 2u64].to_u32() << 8u32)
+            | block[j + 3u64].to_u32()
+        i = i + 1u64
+    }
+    while i < 64u64 {
+        let s0: u32 = sha_rotr32(w[i - 15u64], 7u32) ^ sha_rotr32(w[i - 15u64], 18u32) ^ (w[i - 15u64] >> 3u32)
+        let s1: u32 = sha_rotr32(w[i - 2u64], 17u32) ^ sha_rotr32(w[i - 2u64], 19u32) ^ (w[i - 2u64] >> 10u32)
+        w[i] = sha_add32(sha_add32(sha_add32(w[i - 16u64], s0), w[i - 7u64]), s1)
+        i = i + 1u64
+    }
+    let a: u32 = state[0]
+    let b: u32 = state[1]
+    let c: u32 = state[2]
+    let d: u32 = state[3]
+    let e: u32 = state[4]
+    let f: u32 = state[5]
+    let g: u32 = state[6]
+    let h: u32 = state[7]
+    i = 0u64
+    while i < 64u64 {
+        let s1: u32 = sha_rotr32(e, 6u32) ^ sha_rotr32(e, 11u32) ^ sha_rotr32(e, 25u32)
+        let ch: u32 = (e & f) ^ ((e ^ 4294967295u32) & g)
+        let temp1: u32 = sha_add32(sha_add32(sha_add32(sha_add32(h, s1), ch), SHA256_K[i]), w[i])
+        let s0: u32 = sha_rotr32(a, 2u32) ^ sha_rotr32(a, 13u32) ^ sha_rotr32(a, 22u32)
+        let maj: u32 = (a & b) ^ (a & c) ^ (b & c)
+        let temp2: u32 = sha_add32(s0, maj)
+        h = g
+        g = f
+        f = e
+        e = sha_add32(d, temp1)
+        d = c
+        c = b
+        b = a
+        a = sha_add32(temp1, temp2)
+        i = i + 1u64
+    }
+    [
+        sha_add32(state[0], a),
+        sha_add32(state[1], b),
+        sha_add32(state[2], c),
+        sha_add32(state[3], d),
+        sha_add32(state[4], e),
+        sha_add32(state[5], f),
+        sha_add32(state[6], g),
+        sha_add32(state[7], h),
+    ]
+}
+
+priv struct RivalSha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: u64,
+    total_len: u64,
+}
+
+priv fn sha_state_new() -> RivalSha256 {
+    RivalSha256 {
+        state: [
+            0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+            0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32,
+        ],
+        buf: [0u8; 64],
+        buf_len: 0u64,
+        total_len: 0u64,
+    }
+}
+
+priv fn sha_state_update(mut s: RivalSha256, bytes: [u8]) -> RivalSha256 {
+    let off: u64 = 0u64
+    while off < bytes.len {
+        if s.buf_len == 64u64 {
+            s.state = sha256_block(s.buf, s.state)
+            s.buf_len = 0u64
+        }
+        let avail: u64 = 64u64 - s.buf_len
+        let left: u64 = bytes.len - off
+        let take: u64 = if avail < left { avail } else { left }
+        let i: u64 = 0u64
+        while i < take {
+            s.buf[s.buf_len + i] = bytes[off + i]
+            i = i + 1u64
+        }
+        s.buf_len = s.buf_len + take
+        s.total_len = s.total_len + take
+        off = off + take
+        if s.buf_len == 64u64 {
+            s.state = sha256_block(s.buf, s.state)
+            s.buf_len = 0u64
+        }
+    }
+    s
+}
+
+priv fn sha_hex_digit(value: u8) -> str {
+    if value < 10u8 {
+        "${value}"
+    } else {
+        match value {
+            10u8 => "a".clone(),
+            11u8 => "b".clone(),
+            12u8 => "c".clone(),
+            13u8 => "d".clone(),
+            14u8 => "e".clone(),
+            _ => "f".clone(),
+        }
+    }
+}
+
+priv fn sha_state_finish(mut s: RivalSha256) -> str {
+    if s.buf_len == 64u64 {
+        s.state = sha256_block(s.buf, s.state)
+        s.buf_len = 0u64
+    }
+    let total_bits: u64 = s.total_len * 8u64
+    s.buf[s.buf_len] = 128u8
+    s.buf_len = s.buf_len + 1u64
+    if s.buf_len > 56u64 {
+        while s.buf_len < 64u64 {
+            s.buf[s.buf_len] = 0u8
+            s.buf_len = s.buf_len + 1u64
+        }
+        s.state = sha256_block(s.buf, s.state)
+        s.buf_len = 0u64
+    }
+    while s.buf_len < 56u64 {
+        s.buf[s.buf_len] = 0u8
+        s.buf_len = s.buf_len + 1u64
+    }
+    let k: u64 = 0u64
+    while k < 8u64 {
+        s.buf[56u64 + k] = (total_bits >> ((7u64 - k) * 8u64)).to_u8()
+        k = k + 1u64
+    }
+    s.state = sha256_block(s.buf, s.state)
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let word: u32 = s.state[i]
+        let b0: u8 = ((word >> 24u32) & 255u32).to_u8()
+        let b1: u8 = ((word >> 16u32) & 255u32).to_u8()
+        let b2: u8 = ((word >> 8u32) & 255u32).to_u8()
+        let b3: u8 = (word & 255u32).to_u8()
+        out = "${out}${sha_hex_digit((b0 >> 4u8) & 15u8)}${sha_hex_digit(b0 & 15u8)}"
+        out = "${out}${sha_hex_digit((b1 >> 4u8) & 15u8)}${sha_hex_digit(b1 & 15u8)}"
+        out = "${out}${sha_hex_digit((b2 >> 4u8) & 15u8)}${sha_hex_digit(b2 & 15u8)}"
+        out = "${out}${sha_hex_digit((b3 >> 4u8) & 15u8)}${sha_hex_digit(b3 & 15u8)}"
+        i = i + 1u64
+    }
+    out
+}
+
+/// Streaming SHA-256 hex digest and byte length of a regular file.
+pub fn sha256_file_with_size(path: str) -> Result<(str, u64), BenchError> needs { std.sys.Fs } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path.clone(), .Read)?
+    } catch {
+        err => return .Err(rival_error("cannot open ${path}: ${err.kind}")),
+    }
+    let hasher: RivalSha256 = sha_state_new()
+    let buf = std.bytes.Bytes.new()
+    let total: u64 = 0u64
+    defer { std.sys.Fs.close_quiet(move fd) }
+    while true {
+        buf.clear()
+        let n: u64 = match (try std.sys.Fs.read_some(fd, mut buf)) {
+            .Ok(got) => got,
+            .Err(err) => return .Err(rival_error("cannot read ${path}: ${err.kind}")),
+        }
+        if n == 0u64 {
+            break
+        }
+        total = total + n
+        hasher = sha_state_update(mut hasher, buf.view_of())
+    }
+    .Ok((sha_state_finish(mut hasher), total))
+}
+
+/// Pure SHA-256 hex helper over an in-memory byte slice (tests and small fixtures).
+pub fn sha256_bytes_hex(bytes: [u8]) -> str {
+    let hasher: RivalSha256 = sha_state_new()
+    hasher = sha_state_update(mut hasher, bytes)
+    sha_state_finish(mut hasher)
+}
+
+// ---------------------------------------------------------------------------
+// Pin verification, qualification and cache fetch
+// ---------------------------------------------------------------------------
+
+priv fn verify_pinned_file(path: str, pin: RivalPin) -> Result<RivalPin, BenchError> needs { std.sys.Fs } {
+    let (digest, size) = sha256_file_with_size(path.clone())?
+    if size != pin.size_bytes {
+        return .Err(rival_refusal(
+            "pinned '${pin.id}' ${pin.version} size mismatch at ${path}: got ${size} bytes, expected ${pin.size_bytes}",
+        ))
+    }
+    if digest != pin.sha256 {
+        return .Err(rival_refusal(
+            "pinned '${pin.id}' ${pin.version} sha256 mismatch at ${path}: got ${digest}, expected ${pin.sha256}",
+        ))
+    }
+    .Ok(pin.clone())
+}
+
+priv fn set_executable_mode(path: str) -> Result<(), BenchError> needs { std.sys.Fs } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path.clone(), .Read)?
+    } catch {
+        err => return .Err(rival_error("cannot open ${path} for chmod: ${err.kind}")),
+    }
+    let res: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.set_file_mode(fd, 0o755u32)?)
+    } catch {
+        err => .Err(err),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match res {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err(rival_error("cannot chmod ${path}: ${err.kind}")),
+    }
+}
+
+/// Resolves and verifies the pinned Decky Loader binary: explicit `ZERODECK_BENCH_DECKY_BIN`,
+/// otherwise the fetched cache path. Refuses clearly when absent or when SHA-256/size differ.
+pub fn resolve_decky_bin() -> Result<str, BenchError> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let pin: RivalPin = load_decky_pin()?
+    let candidate: Option<str> = match std.sys.Env.var_non_empty("ZERODECK_BENCH_DECKY_BIN") {
+        .Some(v) => .Some(std.text.trim(v)),
+        .None => candidate_cache_path(pin.clone()),
+    }
+    let .Some(path) = candidate else {
+        return .Err(rival_refusal(
+            "target 'decky' is not qualified: pinned ${pin.id} ${pin.version} binary not found; run 'zerodeck-bench fetch-rival decky' or set ZERODECK_BENCH_DECKY_BIN",
+        ))
+    }
+    let exists: bool = match (try std.sys.Fs.exists(path.clone())) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    if !exists {
+        return .Err(rival_refusal(
+            "target 'decky' is not qualified: pinned ${pin.id} ${pin.version} binary not found at ${path}; run 'zerodeck-bench fetch-rival decky' or set ZERODECK_BENCH_DECKY_BIN",
+        ))
+    }
+    let st: std.sys.Stat = match (try std.sys.Fs.lstat(path.clone())) {
+        .Ok(s) => s,
+        .Err(err) => return .Err(rival_refusal("cannot inspect pinned Decky Loader binary ${path}: ${err.kind}")),
+    }
+    if !(st.kind is .File) {
+        return .Err(rival_refusal("pinned Decky Loader path is not a regular file: ${path}"))
+    }
+    let verified: Result<RivalPin, BenchError> = verify_pinned_file(path.clone(), pin.clone())
+    match verified {
+        .Ok(_) => {}
+        .Err(err) => {
+            return .Err(rival_refusal(
+                "target 'decky' is not qualified: ${err.message}",
+            ))
+        }
+    }
+    if (st.mode.to_u32() & 0o111u32) == 0u32 {
+        return .Err(rival_refusal("pinned Decky Loader binary is not executable: ${path} (run fetch-rival or chmod 0755)"))
+    }
+    .Ok(path)
+}
+
+/// Preflight gate for the Decky comparator: requires `--probe common` and a verified pinned binary.
+pub fn decky_preflight(probe: ProbeKind) -> Result<(), BenchError> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match probe {
+        .Common => {}
+        .Full => {
+            return .Err(rival_refusal(
+                "target 'decky' requires --probe common (Decky Loader has no /healthz or /readyz)",
+            ))
+        }
+    }
+    let _ = resolve_decky_bin()?
+    .Ok(())
+}
+
+priv fn trim_error_detail(text: str) -> str {
+    let single: str = std.text.replace(std.text.trim(text), "\n", " | ")
+    if single.len > 500u64 {
+        "${single[0u64..500u64]}..."
+    } else {
+        single
+    }
+}
+
+priv fn remove_if_exists(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; 0u64 } catch { _ => 0u64 }
+}
+
+priv fn ensure_cache_dir(dir: str) -> Result<str, BenchError> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    try {
+        std.sys.Fs.make_dir_all(dir.clone())?
+    } catch {
+        err => return .Err(rival_error("cannot create rival cache directory ${dir}: ${err.kind}")),
+    }
+    let resolved: str = try {
+        std.sys.Fs.resolve(dir.clone())?
+    } catch {
+        err => return .Err(rival_error("cannot resolve rival cache directory ${dir}: ${err.kind}")),
+    }
+    // The cache must live outside the repository checkout: never commit a rival binary.
+    let root_opt: Option<str> = match resolve_bench_root() {
+        .Ok(root) => .Some(root),
+        .Err(_) => .None,
+    }
+    match root_opt {
+        .Some(root) => {
+            let root_clean: str = strip_trailing_slashes(root)
+            if resolved == root_clean || std.text.starts_with(resolved.clone(), "${root_clean}/") {
+                return .Err(rival_error(
+                    "refusing rival cache inside the repository (${resolved}); set ZERODECK_BENCH_RIVALS_DIR outside the repo",
+                ))
+            }
+        }
+        .None => {}
+    }
+    .Ok(resolved)
+}
+
+/// Downloads the pinned rival into the external cache directory, verifies size and SHA-256
+/// fail-closed, sets mode 0755 and returns the cached path. Idempotent when the cached file
+/// already matches the pin.
+pub fn fetch_rival(requested: str) -> Result<str, BenchError> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    let req: str = std.text.trim(requested)
+    if req != DECKY_RIVAL_ID && req != DECKY_RIVAL_TARGET {
+        return .Err(BenchError.new(.Usage, "unknown rival '${req}'; expected 'decky' or 'decky-loader'"))
+    }
+    let pin: RivalPin = load_decky_pin()?
+    let dir_raw: str = resolve_rivals_dir()?
+    let dir: str = ensure_cache_dir(dir_raw)?
+    let dest: str = rival_cache_path(dir.clone(), pin.clone())
+
+    let exists: bool = match (try std.sys.Fs.exists(dest.clone())) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    if exists {
+        match verify_pinned_file(dest.clone(), pin.clone()) {
+            .Ok(_) => {
+                set_executable_mode(dest.clone())?
+                return .Ok(dest)
+            }
+            .Err(err) => {
+                return .Err(rival_error(
+                    "refusing cached rival ${dest}: ${err.message}; remove it and rerun fetch-rival",
+                ))
+            }
+        }
+    }
+
+    let pid: u32 = std.os.current_pid()
+    let tmp: str = "${dest}.part-${pid}"
+    remove_if_exists(tmp.clone())
+    let cmd = std.sys.command("curl".clone())
+    let curl_args: [str; 6] = [
+        "-fsSL".clone(),
+        "--proto".clone(),
+        "=https".clone(),
+        "--retry".clone(),
+        "2".clone(),
+        "--output".clone(),
+    ]
+    let i: u64 = 0u64
+    while i < curl_args.len() {
+        std.sys.arg(mut cmd, curl_args[i].clone())
+        i = i + 1u64
+    }
+    std.sys.arg(mut cmd, tmp.clone())
+    std.sys.arg(mut cmd, pin.url.clone())
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    let run_res: Result<std.sys.Output, std.sys.IoError> = try {
+        .Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        err => .Err(err),
+    }
+    match run_res {
+        .Ok(out) => {
+            let ok_code: bool = match out.status {
+                .Code { code } => code.to_i32() == 0i32,
+                _ => false,
+            }
+            if !ok_code {
+                remove_if_exists(tmp.clone())
+                return .Err(rival_error(
+                    "download failed for ${pin.url}: ${trim_error_detail(out.stderr.clone())}",
+                ))
+            }
+        }
+        .Err(err) => {
+            remove_if_exists(tmp.clone())
+            return .Err(rival_error("cannot run curl to download ${pin.url}: ${err.kind}"))
+        }
+    }
+
+    match verify_pinned_file(tmp.clone(), pin.clone()) {
+        .Ok(_) => {}
+        .Err(err) => {
+            remove_if_exists(tmp.clone())
+            return .Err(rival_error("download verification failed: ${err.message}"))
+        }
+    }
+    set_executable_mode(tmp.clone())?
+    let renamed: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.Fs.rename(tmp.clone(), dest.clone())?)
+    } catch {
+        err => .Err(err),
+    }
+    match renamed {
+        .Ok(()) => {}
+        .Err(err) => {
+            remove_if_exists(tmp)
+            return .Err(rival_error("cannot move verified rival into cache ${dest}: ${err.kind}"))
+        }
+    }
+    .Ok(dest)
+}
+
+// ---------------------------------------------------------------------------
+// Decky launch environment construction (pure + env-overridable knobs)
+// ---------------------------------------------------------------------------
+
+/// Overrides one `KEY=VALUE` entry in `entries`, appending it when `KEY` is not present.
+pub fn env_set_entry(entries: Vec<str>, entry: str) -> Vec<str> {
+    let eq: u64 = match (try entry.find("=")) {
+        .Ok(idx) => idx,
+        .Err(_) => return entries.clone(),
+    }
+    let key: str = entry[0u64..eq].clone()
+    let out: Vec<str> = []
+    let replaced: bool = false
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let existing: str = entries[i].clone()
+        let matches_key: bool = existing.len > key.len
+            && std.text.starts_with(existing.clone(), "${key}=")
+        if matches_key && !replaced {
+            out.push(entry.clone())
+            replaced = true
+        } else {
+            out.push(existing)
+        }
+        i = i + 1u64
+    }
+    if !replaced {
+        out.push(entry.clone())
+    }
+    out
+}
+
+/// Resolves the current effective user name from `/etc/passwd` (used for `UNPRIVILEGED_USER`).
+pub fn current_username() -> Option<str> needs { std.sys.Fs } {
+    let euid: u64 = (std.os.current_euid() ?? 0u32).to_u64()
+    let text: str = try {
+        std.sys.Fs.read_text("/etc/passwd".clone())?
+    } catch {
+        _ => return .None,
+    }
+    for line in std.text.lines(text) {
+        let parts = std.text.split(line.clone(), ":")
+        if parts.len() < 3u64 {
+            continue
+        }
+        let uid: u64 = std.text.parse_u64(parts[2u64].clone()) ?? continue
+        if uid == euid {
+            let name: str = parts[0u64].clone()
+            if name.len > 0u64 {
+                return .Some(name)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Builds the isolated non-root environment for a Decky Loader comparator launch with an explicit
+/// `UNPRIVILEGED_USER` (when set), scratch paths under `home`, and env overrides applied last.
+pub fn decky_launch_env_for_user(
+    home: str,
+    port: u16,
+    user: Option<str>,
+    overrides: Vec<str>,
+) -> Vec<str> {
+    let entries: Vec<str> = [
+        "HOME=${home}",
+        "UNPRIVILEGED_PATH=${home}",
+        "PRIVILEGED_PATH=${home}/homebrew",
+        "TMPDIR=${home}/tmp",
+        "XDG_CACHE_HOME=${home}/.cache",
+        "XDG_CONFIG_HOME=${home}/.config",
+        "XDG_DATA_HOME=${home}/.local/share",
+        "XDG_STATE_HOME=${home}/.local/state",
+        "CHOWN_PLUGIN_PATH=0",
+        "LIVE_RELOAD=0",
+        "LOG_LEVEL=WARNING",
+        "SERVER_HOST=127.0.0.1",
+        "SERVER_PORT=${port}",
+        "LANG=C.UTF-8",
+        "PYTHONDONTWRITEBYTECODE=1",
+    ]
+    let out: Vec<str> = entries.clone()
+    match user {
+        .Some(name) => {
+            if name.len > 0u64 {
+                out = env_set_entry(out, "UNPRIVILEGED_USER=${name}")
+            }
+        }
+        .None => {}
+    }
+    let i: u64 = 0u64
+    while i < overrides.len() {
+        out = env_set_entry(out, overrides[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+/// Builds the isolated non-root environment for a Decky Loader comparator launch.
+///
+/// Defaults: `CHOWN_PLUGIN_PATH=0`, `LIVE_RELOAD=0`, `LOG_LEVEL=WARNING`,
+/// `SERVER_HOST=127.0.0.1`, `SERVER_PORT=<ephemeral>`, and scratch `HOME`,
+/// `UNPRIVILEGED_PATH`, `PRIVILEGED_PATH`, `TMPDIR` and `XDG_*` directories under `home`.
+/// Each `KEY=VALUE` in `overrides` replaces the matching default (or appends a new key).
+pub fn decky_launch_env(home: str, port: u16, overrides: Vec<str>) -> Vec<str> {
+    decky_launch_env_for_user(home, port, .None, overrides)
+}
+
+/// Reads optional `ZERODECK_BENCH_DECKY_<KEY>` launch-env overrides for the pinned Decky runner.
+pub fn decky_env_overrides_from_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let mappings: [str; 5] = [
+        "CHOWN_PLUGIN_PATH",
+        "LIVE_RELOAD",
+        "LOG_LEVEL",
+        "SERVER_HOST",
+        "UNPRIVILEGED_USER",
+    ]
+    for key in mappings {
+        let env_name: str = "ZERODECK_BENCH_DECKY_${key}"
+        match std.sys.Env.var_non_empty(env_name) {
+            .Some(value) => out.push("${key}=${std.text.trim(value)}"),
+            .None => {}
+        }
+    }
+    out
+}

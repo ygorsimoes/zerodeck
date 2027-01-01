@@ -43,6 +43,33 @@ pub fn main() needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, s
             write_stdout_line(targets_text())
             0u8
         }
+        .Ok(.Summarize(args)) => match summarize_to_file(args.input, args.out, .None, .None, .None) {
+            .Ok(_) => 0u8,
+            .Err(err) => {
+                write_stderr_line("zerodeck-bench: ${err.message}")
+                BenchError.exit_code(err)
+            }
+        }
+        .Ok(.FetchRival(args)) => match fetch_rival(args.id) {
+            .Ok(path) => {
+                write_stdout_line(path)
+                0u8
+            }
+            .Err(err) => {
+                write_stderr_line("zerodeck-bench: ${err.message}")
+                BenchError.exit_code(err)
+            }
+        }
+        .Ok(.Gate(args)) => match run_gate_cli(args) {
+            .Ok((text, code)) => {
+                write_stdout_line(text)
+                code
+            }
+            .Err(err) => {
+                write_stderr_line("zerodeck-bench: ${err.message}")
+                BenchError.exit_code(err)
+            }
+        }
         .Ok(.RuntimeSmoke(smoke)) => match run_runtime_smoke(smoke) {
             .Ok(message) => {
                 write_stdout_line(message)

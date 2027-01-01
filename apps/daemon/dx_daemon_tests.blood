@@ -99,7 +99,7 @@ test "check-config failure prints a next line and no startup summary" {
         cfg.check_config = true
         cfg.host_uid = .None
         cfg.host_gid = .None
-        let code = run_daemon_with_ready(cfg, -1i32)
+        let code = run_daemon_with_ready(cfg, .None)
         assert code == 1i32
         let err = std.sys.Stdio.Capture.stderr_text()?
         assert std.text.contains(err.clone(), "check-config failed:")

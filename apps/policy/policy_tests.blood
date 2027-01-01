@@ -159,6 +159,20 @@ test "rejects empty lock, unclosed block, and duplicate dep" {
     assert errors_contain(dup.errors.view_of(), "duplicate dependency in lock")
 }
 
+test "allows blood-web origin while rejecting unlisted origins" {
+    let web_url: str = "https://github.com/anomalyco/blood-web.git"
+    let lock: str = "Lock {\n  deps: [\n    LockedDep {\n      name: \"web\"\n      url: \"${web_url}\"\n      version: \"0.1.0\"\n      commit: \"${VALID_COMMIT}\"\n      hash: \"${VALID_HASH}\"\n      path: \"pkg/web\"\n    }\n  ]\n}\n"
+    let meta: str = "{\n  \"schema\": 1,\n  \"license_source\": \"test\",\n  \"packages\": {\n    \"web\": {\n      \"version\": \"0.1.0\",\n      \"url\": \"${web_url}\",\n      \"commit\": \"${VALID_COMMIT}\",\n      \"hash\": \"${VALID_HASH}\",\n      \"path\": \"pkg/web\",\n      \"license\": \"MIT\"\n    }\n  }\n}\n"
+    let ok: LicenseReport = check_license_texts(lock, .Some(meta.clone()))
+    assert ok.is_ok()
+    assert ok.checked == 1u64
+
+    let evil_lock: str = "Lock {\n  deps: [\n    LockedDep { name: \"web\" url: \"https://github.com/anomalyco/blood-web.evil.git\" version: \"0.1.0\" commit: \"${VALID_COMMIT}\" hash: \"${VALID_HASH}\" path: \"pkg/web\" }\n  ]\n}\n"
+    let bad: LicenseReport = check_license_texts(evil_lock, .Some(meta.clone()))
+    assert !bad.is_ok()
+    assert errors_contain(bad.errors.view_of(), "disallowed origin")
+}
+
 test "rejects wrong origin, version, commit, hash, path, and ref" {
     let bad_lock: str = "Lock {\n  deps: [\n    LockedDep {\n      name: \"bad\"\n      url: \"https://evil.example/repo.git\"\n      version: \"not-semver\"\n      ref: \"refs/tags/v0.1.*\"\n      commit: \"41B020DE0F8213CCCFBD1D538D937CA0EB4B9C1A\"\n      hash: \"sha256:abcd\"\n      path: \"../escape\"\n    }\n  ]\n}\n"
     let meta: str = "{\n  \"schema\": 1,\n  \"license_source\": \"test\",\n  \"packages\": {\n    \"bad\": {\n      \"version\": \"not-semver\",\n      \"url\": \"https://evil.example/repo.git\",\n      \"commit\": \"41B020DE0F8213CCCFBD1D538D937CA0EB4B9C1A\",\n      \"hash\": \"sha256:abcd\",\n      \"path\": \"../escape\",\n      \"license\": \"MIT\"\n    }\n  }\n}\n"
@@ -275,8 +289,8 @@ test "real repository package.lock and package-licenses.json pass" {
     provide { std.sys.SystemFs } {
         let report: LicenseReport = check_license_files("package.lock", "package-licenses.json")
         assert report.is_ok()
-        assert report.checked == 16u64
-        assert format_license_human_ok(report.checked) == "check-license: ok (16 locked dependencies, licenses and origins verified)"
+        assert report.checked == 21u64
+        assert format_license_human_ok(report.checked) == "check-license: ok (21 locked dependencies, licenses and origins verified)"
     }
 }
 

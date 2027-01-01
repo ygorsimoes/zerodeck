@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from 'vite-plus/test';
 
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
-import { QamView } from '../src/qam/view.ts';
+const { QamView } = await import('../src/qam/view.ts');
 
 const baseProps = {
   selected: undefined,

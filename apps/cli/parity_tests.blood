@@ -1,0 +1,137 @@
+/// Cross-table parity for the `zerodeck` CLI registry.
+///
+/// `zerodeck_spec` (`spec.blood`) is the parser/completion source of truth, while help
+/// rendering (`render.blood`), `HelpTarget` (`commands.blood`) and the static
+/// Elvish/PowerShell completion data (`completions/`) are maintained separately. These tests
+/// iterate every subcommand and alias declared in the spec and fail when any table drifts.
+namespace zerodeck_cli
+
+/// Extracts the subcommand and alias names listed in the spec's own root `Commands:` rows.
+priv fn parity_spec_names() -> Vec<str> {
+    let spec = zerodeck_spec(EnvDefaults.default())
+    let rendered = cli.help(spec, cli.ROOT_CMD, cli.HelpLevel.Long)
+    let names = Vec.new<str>()
+    let in_commands = false
+    for line in std.text.lines(rendered) {
+        if !in_commands {
+            if line == "Commands:" {
+                in_commands = true
+            }
+            continue
+        }
+        if line.trim().len == 0u64 {
+            break
+        }
+        // Command rows start after the two-space section indent; wrapped descriptions start
+        // with spaces only.
+        if line.len <= 2u64 || !line.starts_with("  ") || line.byte(2u64) == 32u8 {
+            continue
+        }
+        let rest = line[2u64..line.len].clone()
+        let end = 0u64
+        while end + 1u64 < rest.len {
+            if rest.byte(end) == 32u8 && rest.byte(end + 1u64) == 32u8 {
+                break
+            }
+            end = end + 1u64
+        }
+        if end + 1u64 >= rest.len {
+            end = rest.len
+        }
+        let left = rest[0u64..end].clone()
+        for part in std.text.split(left, ", ") {
+            let name = part.trim()
+            if name.len > 0u64 {
+                names.push(name)
+            }
+        }
+    }
+    names
+}
+
+/// Minimal argv accepted by the parser for `name` (required positionals/options supplied).
+priv fn parity_valid_argv(name: str) -> Vec<str> {
+    let args = Vec.new<str>()
+    match name {
+        "qam" => {
+            args.push("qam")
+            args.push("status")
+        }
+        "switch" => {
+            args.push("switch")
+            args.push("stable")
+        }
+        "backup" => {
+            args.push("backup")
+            args.push("--output")
+            args.push("parity-backup.tar.gz")
+        }
+        "restore" => {
+            args.push("restore")
+            args.push("--archive")
+            args.push("parity-backup.tar.gz")
+            args.push("--sha256")
+            args.push("deadbeef")
+        }
+        _ => args.push(name.clone()),
+    }
+    args
+}
+
+priv fn parity_assert_contains(haystack: str, needle: str, context: str) needs { std.test.Asserts } {
+    if !haystack.contains(needle) {
+        std.test.fail_msg("${context}: missing '${needle}'")
+    }
+}
+
+test "every spec subcommand has a parser path a HelpTarget and per-command usage help" {
+    let names = parity_spec_names()
+    assert names.len() > 0u64
+    let i = 0u64
+    while i < names.len() {
+        let name = names[i]
+        let argv = parity_valid_argv(name.clone())
+        match parse(argv.view_of()) {
+            .Ok(_) => {}
+            .Err(err) => std.test.fail_msg("spec subcommand '${name}' did not parse: ${err.message}"),
+        }
+        let target: HelpTarget = match HelpTarget.parse(name.clone()) {
+            .Some(t) => t,
+            .None => {
+                std.test.fail_msg("spec subcommand '${name}' has no HelpTarget")
+                .Root
+            }
+        }
+        let text = help_text(target)
+        parity_assert_contains(text, "Usage: zerodeck", "per-command help for '${name}'")
+        i = i + 1u64
+    }
+}
+
+test "every spec subcommand appears in root help" {
+    let names = parity_spec_names()
+    let root = help_text(.Root)
+    let i = 0u64
+    while i < names.len() {
+        let name = names[i]
+        parity_assert_contains(root, name.clone(), "root help")
+        i = i + 1u64
+    }
+}
+
+test "every spec subcommand appears in static Elvish and PowerShell completions" {
+    let names = parity_spec_names()
+    let elvish = completion_script(.Elvish)
+    let powershell = completion_script(.PowerShell)
+    let i = 0u64
+    while i < names.len() {
+        let name = names[i]
+        parity_assert_contains(elvish.clone(), "cand ${name} ", "Elvish completion")
+        parity_assert_contains(
+            powershell.clone(),
+            "[CompletionResult]::new('${name}', '${name}', [CompletionResultType]::ParameterValue,",
+            "PowerShell completion",
+        )
+        i = i + 1u64
+    }
+}

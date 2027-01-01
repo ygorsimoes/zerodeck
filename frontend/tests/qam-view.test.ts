@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from 'vite-plus/test';
 
-import { createElement } from 'react';
+import { act, createElement, useState } from 'react';
+
+import { JSDOM } from 'jsdom';
 import { renderToStaticMarkup } from 'react-dom/server';
 
-import { QamView } from '../src/qam/view.ts';
+const { QamView } = await import('../src/qam/view.ts');
+import type { SystemStatus } from '../src/qam/system/types.ts';
 
 const baseProps = {
   selected: 'Demo',
@@ -95,7 +98,7 @@ test('backend and frontend failures are labelled separately', () => {
   assert.match(html, /Frontend failed: import failed/);
 });
 
-test('an action in progress disables its buttons', () => {
+test('an action in progress reports busy without natively disabling controls', () => {
   const html = renderToStaticMarkup(
     createElement(QamView, {
       ...baseProps,
@@ -104,7 +107,9 @@ test('an action in progress disables its buttons', () => {
       plugins: [{ name: 'Demo', version: '1.0', state: 'Running', disabled: false }],
     }),
   );
-  assert.match(html, /disabled=""/);
+  assert.match(html, /aria-busy="true"/);
+  assert.match(html, /aria-disabled="true"/);
+  assert.doesNotMatch(html, /\sdisabled=""/);
   assert.match(html, /Working…/);
 });
 
@@ -428,4 +433,283 @@ test('an out-of-range timestamp does not take down the panel', () => {
     failure: null,
   });
   assert.match(html, /unknown date/);
+});
+
+function installDom(): JSDOM {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+    url: 'http://127.0.0.1/',
+  });
+  const scope = globalThis as Record<string, unknown>;
+  for (const [name, value] of [
+    ['window', dom.window],
+    ['document', dom.window.document],
+    ['navigator', dom.window.navigator],
+    ['HTMLElement', dom.window.HTMLElement],
+    ['HTMLButtonElement', dom.window.HTMLButtonElement],
+    ['HTMLInputElement', dom.window.HTMLInputElement],
+    ['Event', dom.window.Event],
+    ['CustomEvent', dom.window.CustomEvent],
+    ['KeyboardEvent', dom.window.KeyboardEvent],
+    ['IS_REACT_ACT_ENVIRONMENT', true],
+  ] as const) {
+    Object.defineProperty(scope, name, { configurable: true, writable: true, value });
+  }
+  return dom;
+}
+
+const freshSystemStatus: SystemStatus = {
+  schema: 1,
+  installed: { version: '0.1.7', build_id: 'build' },
+  selected_channel: 'stable',
+  available: null,
+  rollback_available: false,
+  pinned: false,
+  preview: null,
+  operation: null,
+  pending_plan: null,
+  qam: { surface: 'overlay', phase: 'degraded', registered: false, mounted: true, visible: true },
+  admin_authorization: 'polkit',
+  capabilities: ['qam-status-v2', 'qam-admin-v1'],
+};
+
+test('focus follows selection, Back, removal and an emptied list without stealing on updates', async () => {
+  const dom = installDom();
+  const { createRoot } = await import('react-dom/client');
+  const root = createRoot(dom.window.document.getElementById('root') as HTMLElement);
+  type TestPlugin = {
+    name: string;
+    version: string;
+    state: string;
+    disabled: boolean;
+  };
+  const initialPlugins: TestPlugin[] = [
+    { name: 'Alpha', version: '1.0', state: 'Running', disabled: false },
+    { name: 'Beta', version: '1.0', state: 'Running', disabled: false },
+  ];
+  let setPluginsRef!: (updater: (previous: TestPlugin[]) => TestPlugin[]) => void;
+  let setTickRef!: (updater: (previous: number) => number) => void;
+  function Harness() {
+    const [selected, setSelected] = useState<string | undefined>();
+    const [plugins, setPlugins] = useState<TestPlugin[]>(initialPlugins);
+    const [tick, setTick] = useState(0);
+    setPluginsRef = setPlugins;
+    setTickRef = setTick;
+    return createElement(QamView, {
+      ...baseProps,
+      open: true,
+      selected,
+      plugins,
+      now: tick,
+      onSelect: setSelected,
+      onBack: () => setSelected(undefined),
+      onUninstall: () => {},
+    });
+  }
+  try {
+    await act(async () => {
+      root.render(createElement(Harness));
+    });
+    const doc = dom.window.document;
+    const alphaRow = doc.querySelector<HTMLButtonElement>('[data-plugin-name="Alpha"] button');
+    assert.ok(alphaRow, 'plugin rows expose data-plugin-name');
+
+    alphaRow.focus();
+    await act(async () => {
+      setTickRef((previous) => previous + 1);
+    });
+    assert.equal(doc.activeElement, alphaRow, 'a poll/health update must not steal row focus');
+
+    await act(async () => {
+      alphaRow.click();
+    });
+    assert.equal(
+      doc.activeElement?.getAttribute('aria-label'),
+      'Back to plugins',
+      'selecting a plugin focuses the detail Back control',
+    );
+
+    const back = doc.querySelector<HTMLButtonElement>('[aria-label="Back to plugins"]');
+    assert.ok(back);
+    await act(async () => {
+      back.click();
+    });
+    const restoredAlpha = doc.querySelector<HTMLButtonElement>('[data-plugin-name="Alpha"] button');
+    assert.equal(doc.activeElement, restoredAlpha, 'Back restores focus to the selected row');
+
+    const betaRow = doc.querySelector<HTMLButtonElement>('[data-plugin-name="Beta"] button');
+    assert.ok(betaRow);
+    await act(async () => {
+      betaRow.click();
+    });
+    await act(async () => {
+      setPluginsRef((plugins) => plugins.filter((plugin) => plugin.name !== 'Beta'));
+    });
+    assert.equal(
+      doc.activeElement?.closest('[data-plugin-name]')?.getAttribute('data-plugin-name'),
+      'Alpha',
+      'removing the selected plugin focuses the neighboring row',
+    );
+
+    await act(async () => {
+      setPluginsRef(() => []);
+    });
+    assert.equal(
+      doc.activeElement?.getAttribute('data-testid'),
+      'zerodeck-plugin-empty',
+      'emptying the list focuses its empty state',
+    );
+    assert.equal(doc.activeElement?.getAttribute('tabindex'), '-1');
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+  }
+});
+
+test('tab activation keeps focus on the tab and programmatic switches focus the heading', async () => {
+  const dom = installDom();
+  const { createRoot } = await import('react-dom/client');
+  const root = createRoot(dom.window.document.getElementById('root') as HTMLElement);
+  let setTabRef!: (tab: 'plugins' | 'system') => void;
+  function Harness() {
+    const [tab, setTab] = useState<'plugins' | 'system'>('plugins');
+    setTabRef = setTab;
+    return createElement(QamView, {
+      ...baseProps,
+      open: true,
+      tab,
+      selected: undefined,
+      plugins: [],
+      onOpenTab: setTab,
+    });
+  }
+  try {
+    await act(async () => {
+      root.render(createElement(Harness));
+    });
+    const doc = dom.window.document;
+    const pluginsTab = doc.querySelector<HTMLButtonElement>('#zerodeck-tab-plugins');
+    const systemTab = doc.querySelector<HTMLButtonElement>('#zerodeck-tab-system');
+    assert.ok(pluginsTab && systemTab);
+    assert.equal(pluginsTab.getAttribute('aria-controls'), 'zerodeck-tabpanel-plugins');
+    assert.equal(systemTab.getAttribute('aria-controls'), 'zerodeck-tabpanel-system');
+    const pluginsPanel = doc.querySelector('#zerodeck-tabpanel-plugins');
+    assert.equal(pluginsPanel?.getAttribute('role'), 'tabpanel');
+    assert.equal(pluginsPanel?.getAttribute('aria-labelledby'), 'zerodeck-tab-plugins');
+    assert.equal(pluginsPanel?.hasAttribute('aria-label'), false);
+
+    systemTab.focus();
+    await act(async () => {
+      systemTab.click();
+    });
+    assert.equal(doc.activeElement, systemTab, 'explicit tab activation keeps focus on the tab');
+    assert.equal(doc.querySelector('#zerodeck-tabpanel-system')?.getAttribute('role'), 'tabpanel');
+
+    const systemPanel = doc.querySelector<HTMLElement>('#zerodeck-tabpanel-system');
+    assert.ok(systemPanel);
+    assert.equal(systemPanel.getAttribute('aria-labelledby'), 'zerodeck-tab-system');
+    assert.equal(systemPanel.hasAttribute('aria-label'), false);
+    systemPanel.focus();
+    await act(async () => {
+      setTabRef('plugins');
+    });
+    const heading = doc.querySelector<HTMLElement>('#zerodeck-plugins-heading');
+    assert.ok(heading);
+    assert.equal(heading.tabIndex, -1);
+    assert.equal(doc.activeElement, heading, 'non-tab focus falls back to the tabpanel heading');
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+  }
+});
+
+test('SystemPanel keeps busy focusable, disables invalid policy and resets drafts on tab switch', async () => {
+  const dom = installDom();
+  const { createRoot } = await import('react-dom/client');
+  const root = createRoot(dom.window.document.getElementById('root') as HTMLElement);
+  type Status = typeof freshSystemStatus;
+  let setBusyRef!: (busy: boolean) => void;
+  let setStatusRef!: (status: Status | null) => void;
+  let setTabRef!: (tab: 'plugins' | 'system') => void;
+  function Harness() {
+    const [tab, setTab] = useState<'plugins' | 'system'>('system');
+    const [busy, setBusy] = useState(false);
+    const [status, setStatus] = useState<Status | null>(freshSystemStatus);
+    setTabRef = setTab;
+    setBusyRef = setBusy;
+    setStatusRef = setStatus;
+    return createElement(QamView, {
+      ...baseProps,
+      open: true,
+      tab,
+      selected: undefined,
+      plugins: [],
+      systemStatus: status,
+      systemBusy: busy,
+      onOpenTab: setTab,
+      onSystemCheck: () => {},
+    });
+  }
+  try {
+    await act(async () => {
+      root.render(createElement(Harness));
+    });
+    const doc = dom.window.document;
+    const checkButton = [...doc.querySelectorAll<HTMLButtonElement>('button')].find((button) =>
+      button.textContent?.includes('Check for updates'),
+    );
+    assert.ok(checkButton);
+    assert.equal(checkButton.disabled, false);
+    checkButton.focus();
+    await act(async () => {
+      setBusyRef(true);
+    });
+    const working = [...doc.querySelectorAll<HTMLButtonElement>('button')].find((button) =>
+      button.textContent?.includes('Working…'),
+    );
+    assert.ok(working);
+    assert.equal(working.disabled, false, 'in-flight check stays natively enabled');
+    assert.equal(working.getAttribute('aria-disabled'), 'true');
+    assert.equal(working.getAttribute('aria-busy'), 'true');
+    assert.equal(doc.activeElement, working, 'busy check retains focus');
+
+    await act(async () => {
+      setBusyRef(false);
+    });
+    const exact = doc.querySelector<HTMLInputElement>('#zerodeck-exact-version');
+    assert.ok(exact);
+    const valueSetter = Object.getOwnPropertyDescriptor(
+      dom.window.HTMLInputElement.prototype,
+      'value',
+    )?.set;
+    await act(async () => {
+      valueSetter?.call(exact, 'v0.2.0');
+      exact.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    });
+    assert.equal(exact.value, 'v0.2.0');
+
+    await act(async () => {
+      setTabRef('plugins');
+    });
+    await act(async () => {
+      setTabRef('system');
+    });
+    const resetExact = doc.querySelector<HTMLInputElement>('#zerodeck-exact-version');
+    assert.ok(resetExact);
+    assert.equal(resetExact.value, '', 'local drafts reset when the system tab remounts');
+
+    await act(async () => {
+      setStatusRef(null);
+    });
+    const invalidCheck = [...doc.querySelectorAll<HTMLButtonElement>('button')].find((button) =>
+      button.textContent?.includes('Check for updates'),
+    );
+    assert.ok(invalidCheck);
+    assert.equal(invalidCheck.disabled, true, 'policy-invalid states stay natively disabled');
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+  }
 });

@@ -32,14 +32,19 @@ dist/
 !deploy/update/tests/fixtures/*/dist/
 !deploy/update/tests/fixtures/*/dist/**
 
-# Website build output and generated documentation copies
-website/.astro/
-website/.source/
-website/.generated/
+# Website build output and test artifacts
+website/dist-blood/
 website/dist/
+website/.astro/
+website/.generated/
+website/public/
 website/test-results/
 website/playwright-report/
-website/public/docs/assets/
+website/results/
+website/.benchmarks-latest.json
+
+# Local benchmark runs (never committed; see bench/README.md)
+bench/results/
 
 # Blood build cache
 .blood/

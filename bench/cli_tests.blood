@@ -155,11 +155,14 @@ test "help and version commands classify without I/O and carry contract text" {
     assert parse_ok(["run", "--list-targets"]) is .ListTargets
 
     let help: str = help_text()
-    assert help.contains("Usage: zerodeck-bench run [OPTIONS]")
+    assert help.contains("zerodeck-bench summarize --input <RAW>")
+    assert help.contains("zerodeck-bench gate [OPTIONS]")
     assert help.contains("--profile <PROFILE>")
     assert help.contains("--targets <LIST>")
     assert help.contains("--scenario <SCENARIO>")
     assert help.contains("--output <DIR>")
+    assert help.contains("--protocol <VERSION>")
+    assert help.contains("--probe <PROBE>")
     assert help.contains("--list-targets")
     assert help.contains("smoke or quick")
 
@@ -177,6 +180,108 @@ test "error exit codes map usage/refusal to 2 and runtime/not-implemented to 1" 
     assert BenchError.exit_code(not_impl) == 1u8
     let lifecycle_err = BenchError.new(.Lifecycle, "failed")
     assert BenchError.exit_code(lifecycle_err) == 1u8
+}
+
+test "protocol and probe options parse with defaults and reject invalid values" {
+    match parse_ok(["run", "--protocol", "v2", "--probe", "common"]) {
+        .Run(config) => {
+            assert config.protocol == .V2
+            assert config.probe == .Common
+        }
+        _ => assert false,
+    }
+    match parse_ok(["run"]) {
+        .Run(config) => {
+            assert config.protocol == .V1
+            assert config.probe == .Full
+        }
+        _ => assert false,
+    }
+    expect_usage(["run", "--protocol", "v3"])
+    expect_usage(["run", "--probe", "bogus"])
+    expect_usage(["run", "--protocol"])
+    expect_usage(["run", "--protocol", "v1", "--protocol", "v2"])
+    expect_usage(["run", "--probe", "full", "--probe", "common"])
+}
+
+test "fetch-rival parses decky ids and rejects bad arity or unknown ids" {
+    match parse_ok(["fetch-rival", "decky"]) {
+        .FetchRival(args) => assert args.id == "decky",
+        _ => assert false,
+    }
+    match parse_ok(["fetch-rival", "decky-loader"]) {
+        .FetchRival(args) => assert args.id == "decky-loader",
+        _ => assert false,
+    }
+    match parse_ok(["--fetch-rival"]) {
+        .FetchRival(args) => assert args.id == "decky",
+        _ => assert false,
+    }
+    match parse_ok(["fetch-rival", "--help"]) {
+        .Help => {}
+        _ => assert false,
+    }
+    assert parse_err(["fetch-rival", "other"]).code == .Usage
+    assert parse_err(["fetch-rival", "decky", "extra"]).code == .Usage
+    assert help_text().contains("zerodeck-bench fetch-rival <decky|decky-loader>")
+}
+
+test "summarize and gate subcommands parse with defaults" {
+    match parse_ok(["summarize", "--input", "bench/results/run"]) {
+        .Summarize(args) => {
+            assert args.input == "bench/results/run"
+            assert args.out == "bench/results/latest.json"
+        }
+        _ => assert false,
+    }
+    match parse_ok(["summarize", "--input", "raw", "--out", "out.json"]) {
+        .Summarize(args) => {
+            assert args.input == "raw"
+            assert args.out == "out.json"
+        }
+        _ => assert false,
+    }
+    expect_usage(["summarize"])
+    expect_usage(["summarize", "--input", ""])
+
+    match parse_ok(["gate"]) {
+        .Gate(args) => {
+            assert args.input == .Some("bench/results/latest.json")
+            assert !args.fresh
+            assert !args.strict_timing
+            assert args.baseline == "bench/baseline.json"
+            assert args.budget == "bench/binary-size-budget.json"
+            assert args.bin_dir == ".blood/bin"
+            assert args.runner_class is .None
+        }
+        _ => assert false,
+    }
+    match parse_ok(["gate", "--runner-class", "github-ubuntu-latest"]) {
+        .Gate(args) => assert args.runner_class == .Some("github-ubuntu-latest".clone()),
+        _ => assert false,
+    }
+    expect_usage(["gate", "--runner-class", ""])
+    expect_usage(["gate", "--runner-class", "a", "--runner-class", "b"])
+    match parse_ok(["gate", "--fresh", "--strict-timing"]) {
+        .Gate(args) => {
+            assert args.input is .None
+            assert args.fresh
+            assert args.strict_timing
+        }
+        _ => assert false,
+    }
+    match parse_ok(["gate", "--input", "summary.json", "--baseline", "b.json", "--budget", "u.json", "--bin-dir", "bin"]) {
+        .Gate(args) => {
+            assert args.input == .Some("summary.json")
+            assert args.baseline == "b.json"
+            assert args.budget == "u.json"
+            assert args.bin_dir == "bin"
+        }
+        _ => assert false,
+    }
+    expect_usage(["gate", "--fresh", "--input", "x.json"])
+    expect_usage(["gate", "--fresh", "--run-dir", "x"])
+    expect_usage(["gate", "--input", "x.json", "--run-dir", "y"])
 }
 
 test "v1 profile specs match documented smoke and quick numbers" {

@@ -440,6 +440,9 @@ test "results JSON carries schema v1 raw data, exact metrics and N/A never seria
     idle_raw.pss_samples = [PssPoint {
         timestamp_ns: 1_000u64,
         total_kib: 2048u64,
+        pss_anon_kib: 1024u64,
+        pss_file_kib: 1024u64,
+        anon_huge_kib: 0u64,
         processes: 2u64,
         complete: true,
         missing_pids: [],

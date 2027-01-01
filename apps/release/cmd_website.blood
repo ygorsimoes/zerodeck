@@ -1,5 +1,9 @@
-/// CLI dispatcher for `zerodeck-release website <badge|sync-docs|check-dist>` (EXT-16).
+/// CLI dispatcher for `zerodeck-release website <badge|check-dist>` (EXT-16).
 namespace release
+
+priv fn website_default_dist_dir(repo_root: str) -> str {
+    ws_join_path(repo_root, "website/dist-blood")
+}
 
 priv fn run_website_command(globals: GlobalOpts, args: [str]) needs {
     std.sys.Stdio,
@@ -7,7 +11,7 @@ priv fn run_website_command(globals: GlobalOpts, args: [str]) needs {
     std.sys.Process,
 } {
     if args.len() == 0u64 {
-        usage_and_exit("usage: zerodeck-release website <badge|sync-docs|check-dist> [OPTIONS]")
+        usage_and_exit("usage: zerodeck-release website <badge|check-dist> [OPTIONS]")
         return
     }
     let sub: str = args[0u64].clone()
@@ -38,24 +42,10 @@ priv fn run_website_command(globals: GlobalOpts, args: [str]) needs {
             }
             .Err(msg) => fail_and_exit("[website] badge failed: ${msg}"),
         }
-    } else if sub == "sync-docs" {
-        let out_dir: Option<str> = optional_arg(rest.view_of(), "--out-dir")
-        let manifest: Option<str> = optional_arg(rest.view_of(), "--manifest")
-        let public_assets: Option<str> = optional_arg(rest.view_of(), "--public-assets")
-        let assets_src: Option<str> = optional_arg(rest.view_of(), "--assets-src")
-        let quiet: bool = arg_present(rest.view_of(), "--quiet")
-        match website_sync_docs(repo_root, out_dir, manifest, public_assets, assets_src) {
-            .Ok(_) => {
-                if !quiet {
-                    write_stdout("[website] synced canonical documentation to website/.generated/content/docs")
-                }
-            }
-            .Err(msg) => fail_and_exit("[website] sync-docs failed: ${msg}"),
-        }
     } else if sub == "check-dist" {
         let dist_dir: str = match optional_arg(rest.view_of(), "--dist") {
             .Some(v) => v,
-            .None => ws_join_path(repo_root, "website/dist"),
+            .None => website_default_dist_dir(repo_root),
         }
         match website_collect_dist_issues(dist_dir.clone()) {
             .Ok(issues) => {

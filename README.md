@@ -10,12 +10,12 @@
 
 **NATIVE · SIGNED UPDATES · MIT**
 
-[![CI](https://img.shields.io/github/actions/workflow/status/ygorsimoes/zerodeck/ci.yml?branch=main&style=plastic&logo=githubactions&logoColor=f4e9ea&label=CI&labelColor=0a0507)](https://github.com/ygorsimoes/zerodeck/actions/workflows/ci.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/ygorsimoes/zerodeck/ci.yml?branch=main&style=flat-square&logo=githubactions&logoColor=f2f2f2&label=CI&labelColor=0a0a0a)](https://github.com/ygorsimoes/zerodeck/actions/workflows/ci.yml)
 [![Blood](docs/assets/badge-blood.svg)](workspace.blood)
-[![SteamOS: Steam Deck](https://img.shields.io/badge/SteamOS-Steam_Deck-c1121f?style=plastic&logo=steamdeck&logoColor=f4e9ea&labelColor=0a0507)](docs/guides/steamdeck.md)
-[![Plugins: Decky-compatible](https://img.shields.io/badge/Plugins-Decky--compatible-6b4f54?style=plastic&labelColor=0a0507)](docs/architecture/compatibility-matrix.md)
-[![Docs: Website](https://img.shields.io/badge/Docs-Website-6b4f54?style=plastic&logo=astro&logoColor=f4e9ea&labelColor=0a0507)](https://ygorsimoes.github.io/zerodeck/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-c1121f?style=plastic&logo=opensourceinitiative&logoColor=f4e9ea&labelColor=0a0507)](LICENSE)
+[![SteamOS: Steam Deck](https://img.shields.io/badge/SteamOS-Steam_Deck-dc1f3a?style=flat-square&logo=steamdeck&logoColor=f2f2f2&labelColor=0a0a0a)](docs/guides/steamdeck.md)
+[![Plugins: Decky-compatible](https://img.shields.io/badge/Plugins-Decky--compatible-242424?style=flat-square&labelColor=0a0a0a)](docs/architecture/compatibility-matrix.md)
+[![Docs: Website](https://img.shields.io/badge/Docs-Website-242424?style=flat-square&labelColor=0a0a0a)](https://ygorsimoes.github.io/zerodeck/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-dc1f3a?style=flat-square&logo=opensourceinitiative&logoColor=f2f2f2&labelColor=0a0a0a)](LICENSE)
 
 [Why](#-why-zerodeck) · [Quick Start](#-quick-start) · [Features](#-features) · [Commands](#-commands) · [Documentation](#-documentation) · [Contributing](#-contributing)
 
@@ -34,11 +34,11 @@
 
 ## ✨ Why ZeroDeck
 
-ZeroDeck is a clean-room plugin loader built as one native Blood `0.0.28` daemon. It serves
+ZeroDeck is a clean-room plugin loader built as one native Blood `0.0.30` daemon. It serves
 the authenticated gateway on `127.0.0.1:1337`, renders a React panel in Steam CEF and supervises
 plugin workers without embedding an interpreter in the core.
 
-- 🩸 **One native daemon.** One Blood `0.0.28` binary on `std` and `pkg/http`; no interpreter embedded in the core.
+- 🩸 **One native daemon.** One Blood `0.0.30` binary on `std` and `pkg/http`; no interpreter embedded in the core.
 - 🧱 **Explicit capabilities.** Pure domain packages declare `caps: []`; file, clock and network access live in adapters at the edge.
 - 🛡️ **Least privilege by default.** `SafePath` jails around plugin static, asset and data routes; workers drop root when the plugin does not need it.
 - 🔐 **Verified or refused.** Archives must match SHA-256 (unless developer opt-in); updates are signed and monotonic; rollback works offline.
@@ -50,8 +50,14 @@ plugin workers without embedding an interpreter in the core.
 ```bash
 git clone https://github.com/ygorsimoes/zerodeck.git
 cd zerodeck
+just setup      # once on Docker-only hosts: builds the pinned dev and Blood images and installs deps
 ./scripts/dev
 ```
+
+On a Docker-only host, run `just setup` (or the two `docker build` commands from the `setup`
+recipe) once before the first `./scripts/dev`: the script reuses the pinned images but does not
+build them, and `./scripts/dev bootstrap --docker` does not build them either. A host with Blood
+`0.0.30` on `PATH` can run `./scripts/dev` directly.
 
 `./scripts/dev` (backed by the native Blood dev CLI in `apps/dev`) builds `zerodeckd`, `zerodeck`,
 `zerodeckctl` and `frontend/dist`, installs the
@@ -63,7 +69,7 @@ state in gitignored `./.dev-home`, and stops cleanly with `Ctrl-C`. Common comma
 
 **Local dev on Steam Deck:** run as your normal desktop user in Konsole and stop Decky Loader first
 (or pass `--port 1338`). Do **not** disable `steamos-readonly` or install packages with
-`pacman -S`: stock SteamOS has neither Docker nor Blood `0.0.28` nor a C/crypto compiler toolchain,
+`pacman -S`: stock SteamOS has neither Docker nor Blood `0.0.30` nor a C/crypto compiler toolchain,
 so building from source needs a compiler or Docker (otherwise use the prebuilt bundle path). HTTP/WS
 endpoints work without Steam; the in-Steam QAM tab requires Steam CEF debugging. Back up
 `~/homebrew` before changing an existing setup (see the
@@ -79,7 +85,7 @@ More: [Quickstart](docs/guides/quickstart.md) · [Development](docs/guides/devel
 - Jails every plugin static, asset and data route through `SafePath` and `SafePathSet`.
 - Persists settings and state with durable temp file, `fsync` and rename; remote archives fail closed on SHA-256.
 - Drops workers without the `root` flag to the host user over inherited `socketpair()` file descriptors.
-- Current release binary (Blood `0.0.28`, Linux x86_64, `--release --opt z`, unstripped): **2.10 MiB** `zerodeckd` (`2,201,320` bytes); smoke benchmark and full baseline methodology are documented in [performance budgets](docs/architecture/performance-budget.md).
+- Current release binary (Blood `0.0.30`, Linux x86_64, `--release --opt z`, unstripped): **1.90 MiB** `zerodeckd` (`1,994,824` bytes); smoke benchmark and full baseline methodology are documented in [performance budgets](docs/architecture/performance-budget.md).
 
 ## 🎮 Commands
 

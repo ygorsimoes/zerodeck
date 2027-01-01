@@ -103,7 +103,7 @@ priv fn start_python_host_probe(
     drop_gid: Option<u32>,
     drop_groups: Vec<u32>,
     now_ns: u64,
-) -> PythonProbeStart needs { std.sys.Fs, storage.SafeFs, processes.SpawnHost, std.sys.Net } {
+) -> PythonProbeStart needs { std.sys.Fs, storage.SafeFs, processes.SpawnHost, std.sys.Net, std.sys.Unix } {
     if !((try std.sys.Fs.exists(python_bin)) is .Ok(true)) {
         return .Done {
             outcome: PythonProbeOutcome {
@@ -198,8 +198,7 @@ priv fn start_python_host_probe(
             }
         }
     }
-    let out_fd = std.os.from_raw(spawned.out_fd)
-    let err_fd = std.os.from_raw(spawned.err_fd)
+    let (pid, out_fd, err_fd) = spawned.into_parts()
     let _ = try std.sys.Net.set_nonblocking(out_fd, true)
     let _ = try std.sys.Net.set_nonblocking(err_fd, true)
     let eff_timeout = if timeout_ms == 0u64 { PYTHON_PROBE_TIMEOUT_MS } else { timeout_ms }
@@ -207,7 +206,7 @@ priv fn start_python_host_probe(
     let deadline_ns = if now_ns > u64.MAX - budget_ns { u64.MAX } else { now_ns + budget_ns }
     .Pending {
         probe: PendingPythonProbe {
-            pid: spawned.pid,
+            pid,
             out_fd,
             err_fd,
             err_buf: std.bytes.Bytes.with_capacity(PYTHON_PROBE_STDERR_MAX),

@@ -37,7 +37,7 @@ priv shareable extern service SodiumSys {
 
 /// Outcome of verifying a detached Ed25519 signature over exact raw bytes.
 @derive(Copy, Eq)
-priv enum CheckResult {
+pub enum CheckResult {
     Valid,
     Invalid,
 }

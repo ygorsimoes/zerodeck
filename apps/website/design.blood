@@ -1,0 +1,450 @@
+/// Site assets, tokens/fonts, shared chrome, theme init and landing/404 markup.
+namespace website
+
+/// Content-hashed URLs registered with `web.build` for one site build.
+@derive(Eq, Show)
+pub struct SiteAssets {
+    pub css_url: str,
+    pub logo_url: str,
+    pub favicon_url: str,
+    pub apple_url: str,
+    pub og_url: str,
+    pub banner_dark_url: str,
+    pub banner_light_url: str,
+    pub font_display_url: str,
+    pub font_mono_400_url: str,
+    pub font_mono_700_url: str,
+    pub search_js_url: str,
+}
+
+struct Feature {
+    index: str,
+    title: str,
+    body: str,
+    href: str,
+    label: str,
+}
+
+/// Tiny synchronous pre-paint theme init (tier 50) plus delegated toggle handling.
+/// Defaults to dark, restores `localStorage["zd-theme"]`, and updates `data-theme` on `<html>`.
+pub fn theme_init_script() -> str {
+    "(function(){var k='zd-theme',r=document.documentElement;function t(v){r.setAttribute('data-theme',v)}var s='dark';try{s=localStorage.getItem(k)||'dark'}catch(e){}if(s!=='light')s='dark';t(s);function u(v){var b=document.querySelectorAll('[data-zd-theme-toggle]');for(var i=0;i<b.length;i++){b[i].setAttribute('aria-pressed',v==='dark'?'true':'false');b[i].setAttribute('aria-label',v==='light'?'Switch to dark theme':'Switch to light theme')}}u(s);document.addEventListener('DOMContentLoaded',function(){u(r.getAttribute('data-theme')||s)});document.addEventListener('click',function(e){var b=e.target&&e.target.closest&&e.target.closest('[data-zd-theme-toggle]');if(!b)return;var v=r.getAttribute('data-theme')==='light'?'dark':'light';t(v);try{localStorage.setItem(k,v)}catch(e){}u(v)})})()"
+}
+
+/// Progressive enhancement loader for search: the header trigger is a real link to the docs
+/// index, so Tier 0 works without JavaScript; when JS is available, the first activation opens
+/// the native `<dialog>`, installs the focus trap synchronously, restores focus to the trigger on
+/// close, reports a failed module load and appends the hashed search asset exactly once.
+/// Only plain left clicks are enhanced; modified or middle clicks follow the real docs link.
+/// Ctrl/Cmd+K opens search even with extra modifiers (deliberate: only Ctrl/Cmd+K is required).
+pub fn search_loader_script() -> str {
+    "(function(){var loaded=false;function fs(d){return Array.prototype.filter.call(d.querySelectorAll('a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex=\"-1\"])'),function(el){return el.getClientRects().length>0})}function fail(d){d.setAttribute('data-zd-search-state','error');var st=d.querySelector('[data-zd-search-status]');if(st)st.textContent='Search is unavailable right now. Try the documentation index instead.'}function bind(d){if(d.__zdSearchBound)return;d.__zdSearchBound=true;d.addEventListener('keydown',function(e){if(e.key==='Escape'){e.preventDefault();d.close();return}if(e.key!=='Tab')return;var f=fs(d);if(!f.length)return;var first=f[0],last=f[f.length-1],a=document.activeElement;if(e.shiftKey&&(a===first||!d.contains(a))){e.preventDefault();last.focus()}else if(!e.shiftKey&&(a===last||!d.contains(a))){e.preventDefault();first.focus()}});d.addEventListener('cancel',function(e){e.preventDefault();d.close()});d.addEventListener('click',function(e){if(e.target===d)d.close()});d.addEventListener('close',function(){var i=d.querySelector('[data-zd-search-input]');if(i)i.setAttribute('aria-expanded','false');var t=document.querySelector('[data-zd-search-open]');if(t)try{t.focus()}catch(e){}});var c=d.querySelector('[data-zd-search-close]');if(c)c.addEventListener('click',function(){d.close()})}function open(){var d=document.getElementById('zd-search-dialog');if(!d||typeof d.showModal!=='function')return false;bind(d);if(!d.open){try{d.showModal()}catch(e){return false}}if(!loaded){var u=d.getAttribute('data-zd-search-script');if(u){loaded=true;var s=document.createElement('script');s.type='module';s.src=u;s.setAttribute('data-zd-search-asset','');s.onerror=function(){fail(d)};document.head.appendChild(s)}}var i=document.getElementById('zd-search-input');if(i)try{i.focus()}catch(e){}return true}document.addEventListener('click',function(e){var t=e.target&&e.target.closest&&e.target.closest('[data-zd-search-open]');if(!t)return;if(e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;if(open())e.preventDefault()});document.addEventListener('keydown',function(e){if(!(e.ctrlKey||e.metaKey)||(e.key!=='k'&&e.key!=='K'))return;var t=document.querySelector('[data-zd-search-open]');if(t&&open())e.preventDefault()})})()"
+}
+
+priv fn mark_svg() -> str {
+    "<svg class=\"zd-mark\" viewBox=\"0 0 120 120\" width=\"28\" height=\"28\" fill=\"currentColor\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M60 4 C60 4 25 47 25 72 C25 93 40 110 60 110 C80 110 95 93 95 72 C95 47 60 4 60 4 Z M43,62 H77 V72.00 L53.00,85.00 H77 V95 H43 V85.00 L67.00,72.00 H43 Z\" fill-rule=\"evenodd\"/></svg>"
+}
+
+priv fn theme_sun_svg() -> str {
+    "<svg class=\"zd-theme-icon zd-theme-icon--light\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"square\" stroke-linejoin=\"miter\" aria-hidden=\"true\"><rect x=\"8\" y=\"8\" width=\"8\" height=\"8\"/><path d=\"M12 2v3M12 19v3M2 12h3M19 12h3M4.93 4.93l2.12 2.12M16.95 16.95l2.12 2.12M19.07 4.93l-2.12 2.12M7.05 16.95l-2.12 2.12\"/></svg>"
+}
+
+priv fn theme_moon_svg() -> str {
+    "<svg class=\"zd-theme-icon zd-theme-icon--dark\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"square\" stroke-linejoin=\"miter\" aria-hidden=\"true\"><path d=\"M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z\"/></svg>"
+}
+
+priv fn base_home(base: str) -> str {
+    if base.len() == 0u64 {
+        "/".clone()
+    } else if base.ends_with("/") {
+        base.clone()
+    } else {
+        "${base}/"
+    }
+}
+
+priv fn push_html_attr_escaped(mut out: std.bytes.Bytes, s: str) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 38u8 {
+            out.push_str("&amp;")
+        } else if b == 60u8 {
+            out.push_str("&lt;")
+        } else if b == 62u8 {
+            out.push_str("&gt;")
+        } else if b == 34u8 {
+            out.push_str("&quot;")
+        } else if b == 39u8 {
+            out.push_str("&#39;")
+        } else if b == 10u8 {
+            out.push_str("&#10;")
+        } else if b == 13u8 {
+            out.push_str("&#13;")
+        } else if b == 9u8 {
+            out.push_str("&#9;")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+}
+
+priv fn add_repo_asset(
+    mut site: web.build.Site,
+    repo_root: str,
+    rel: str,
+    logical: str,
+) -> str needs { std.sys.Fs } fails { WebsiteError } {
+    let path: str = join_path(repo_root.clone(), rel.clone())
+    try {
+        site.add_asset(logical, path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail WebsiteError.Io {
+            message: "failed to read site asset ${rel}: ${kind}",
+        },
+    }
+}
+
+/// Registers CSS, fonts and the shared brand/OG assets with content-hashed URLs.
+pub fn register_site_assets(
+    mut site: web.build.Site,
+    repo_root: str,
+) -> SiteAssets needs { std.sys.Fs } fails { WebsiteError } {
+    let logo_url: str = add_repo_asset(mut site, repo_root.clone(), "docs/assets/logo.svg", "logo.svg")?
+    let favicon_url: str = add_repo_asset(mut site, repo_root.clone(), "docs/assets/favicon-32x32.png", "favicon-32x32.png")?
+    let apple_url: str = add_repo_asset(mut site, repo_root.clone(), "docs/assets/apple-touch-icon.png", "apple-touch-icon.png")?
+    let og_url: str = add_repo_asset(mut site, repo_root.clone(), "docs/assets/og-image.png", "og-image.png")?
+    let banner_dark_url: str = add_repo_asset(mut site, repo_root.clone(), "docs/assets/banner-dark.svg", "banner-dark.svg")?
+    let banner_light_url: str = add_repo_asset(mut site, repo_root.clone(), "docs/assets/banner-light.svg", "banner-light.svg")?
+
+    let font_display_url: str = add_repo_asset(mut site, repo_root.clone(), "apps/website/assets/fonts/barlow-condensed-700-latin.woff2", "barlow-condensed-700-latin.woff2")?
+    let font_mono_400_url: str = add_repo_asset(mut site, repo_root.clone(), "apps/website/assets/fonts/ibm-plex-mono-400-latin.woff2", "ibm-plex-mono-400-latin.woff2")?
+    let font_mono_700_url: str = add_repo_asset(mut site, repo_root.clone(), "apps/website/assets/fonts/ibm-plex-mono-700-latin.woff2", "ibm-plex-mono-700-latin.woff2")?
+    let search_js_url: str = add_repo_asset(mut site, repo_root.clone(), "apps/website/assets/search.js", "search.js")?
+
+    let css_template: str = read_source_text(join_path(repo_root.clone(), "apps/website/assets/site.css"))?
+    let css_text: str = css_template
+        .replace("__ZD_FONT_DISPLAY__", font_display_url.clone())
+        .replace("__ZD_FONT_MONO_400__", font_mono_400_url.clone())
+        .replace("__ZD_FONT_MONO_700__", font_mono_700_url.clone())
+    let css_url: str = site.add_asset_bytes("site.css", std.bytes.of_str(css_text))
+
+    SiteAssets {
+        css_url,
+        logo_url,
+        favicon_url,
+        apple_url,
+        og_url,
+        banner_dark_url,
+        banner_light_url,
+        font_display_url,
+        font_mono_400_url,
+        font_mono_700_url,
+        search_js_url,
+    }
+}
+
+priv fn absolute_origin_url(url: str) -> str {
+    if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("//") {
+        url.clone()
+    } else {
+        "${SITE_ORIGIN}${url}"
+    }
+}
+
+/// Builds the shared `<head>` for every page: CSS, hashed icons/OG, dual theme-color tags,
+/// preloaded fonts, social metadata and the synchronous theme init script.
+pub fn site_head(
+    title: str,
+    description: str,
+    canonical: str,
+    noindex: bool,
+    assets: SiteAssets,
+) -> web.Head {
+    let more: Vec<web.Head.Tag> = []
+    more.push(web.Head.Tag {
+        kind: "script",
+        attrs: [],
+        body: theme_init_script(),
+    })
+    more.push(web.Head.Tag {
+        kind: "script",
+        attrs: [],
+        body: search_loader_script(),
+    })
+    let light_meta: web.Head.Tag = web.Head.Tag.attr(
+        web.Head.Tag.meta("theme-color", "#f6f1ea"),
+        "media",
+        "(prefers-color-scheme: light)",
+    )
+    let dark_meta: web.Head.Tag = web.Head.Tag.attr(
+        web.Head.Tag.meta("theme-color", "#0a0a0a"),
+        "media",
+        "(prefers-color-scheme: dark)",
+    )
+    more.push(light_meta)
+    more.push(dark_meta)
+
+    let social = web.Social {
+        card: .LargeImage,
+        site_name: "ZeroDeck",
+        image: absolute_origin_url(assets.og_url.clone()),
+        image_width: 1200u32,
+        image_height: 630u32,
+        image_alt: "ZeroDeck — A stupidly fast plugin loader for Steam Deck.",
+    }
+    web.Head {
+        title: title,
+        description: description,
+        canonical: canonical,
+        lang: "en",
+        color_scheme: "dark light",
+        icons: web.Icons {
+            svg: assets.logo_url.clone(),
+            png32: assets.favicon_url.clone(),
+            apple: assets.apple_url.clone(),
+        },
+        styles: [assets.css_url.clone()],
+        preload_fonts: [assets.font_mono_400_url.clone(), assets.font_display_url.clone()],
+        social: social,
+        noindex: noindex,
+        more: more,
+    }
+}
+
+/// Renders the shared site header (droplet-Z mark, uppercase wordmark, lowercase nav, toggle)
+/// plus the native search `<dialog>` markup. Without JavaScript the search trigger is a normal
+/// link to the docs index; `search_loader_script` enhances it to load the hashed search asset on
+/// first open.
+pub fn render_header(base: str, current: str, search_js_url: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("<header class=\"zd-site-header\" data-pagefind-ignore=\"all\"><div class=\"zd-site-header-inner\"><a class=\"zd-brand\" href=\"")
+    push_html_escaped(mut out, base_home(base.clone()))
+    out.push_str("\" aria-label=\"ZeroDeck home\">")
+    out.push_str(mark_svg())
+    out.push_str("<span class=\"zd-wordmark-text\">ZERODECK</span></a>\n")
+    out.push_str("<nav class=\"zd-site-nav\" aria-label=\"Main navigation\">\n")
+    out.push_str("<a class=\"zd-nav-link\" href=\"")
+    push_html_escaped(mut out, docs_route("", base.clone()))
+    out.push_str("\"")
+    if current == "docs" {
+        out.push_str(" aria-current=\"page\"")
+    }
+    out.push_str(">docs</a><span class=\"zd-sep\" aria-hidden=\"true\">|</span>\n")
+    out.push_str("<a class=\"zd-nav-link\" href=\"")
+    push_html_escaped(mut out, "${base}/#download")
+    out.push_str("\">download</a><span class=\"zd-sep\" aria-hidden=\"true\">|</span>\n")
+    out.push_str("<a class=\"zd-nav-link\" href=\"https://github.com/ygorsimoes/zerodeck\" rel=\"noopener noreferrer\">github</a><span class=\"zd-sep\" aria-hidden=\"true\">|</span>\n")
+    out.push_str("<a class=\"zd-nav-link zd-search-trigger\" href=\"")
+    push_html_escaped(mut out, docs_route("", base.clone()))
+    out.push_str("\" data-zd-search-open data-testid=\"search-trigger\" aria-haspopup=\"dialog\" aria-controls=\"zd-search-dialog\">search</a>\n")
+    out.push_str("<button type=\"button\" class=\"zd-theme-toggle\" data-zd-theme-toggle aria-label=\"Switch to light theme\" aria-pressed=\"true\" title=\"Toggle color theme\">")
+    out.push_str(theme_sun_svg())
+    out.push_str(theme_moon_svg())
+    out.push_str("</button>\n</nav></div>\n")
+    out.push_str("<dialog id=\"zd-search-dialog\" class=\"zd-search-dialog\" data-zd-search-dialog data-zd-search-script=\"")
+    push_html_attr_escaped(mut out, search_js_url)
+    out.push_str("\" aria-labelledby=\"zd-search-title\">\n<div class=\"zd-search-panel\">\n<div class=\"zd-search-head\"><p id=\"zd-search-title\" class=\"zd-search-title\">Search</p><button type=\"button\" class=\"zd-search-close\" data-zd-search-close aria-label=\"Close search\">close</button></div>\n")
+    out.push_str("<form class=\"zd-search-form\" role=\"search\" data-zd-search-form><label class=\"zd-search-label\" for=\"zd-search-input\">Search documentation</label><input id=\"zd-search-input\" class=\"zd-search-input\" type=\"search\" name=\"q\" autocomplete=\"off\" spellcheck=\"false\" placeholder=\"search docs\" data-zd-search-input aria-controls=\"zd-search-results\" aria-autocomplete=\"list\" aria-expanded=\"false\" /></form>\n")
+    out.push_str("<p class=\"zd-search-status\" role=\"status\" aria-live=\"polite\" data-zd-search-status>Type to search the documentation.</p>\n")
+    out.push_str("<ul class=\"zd-search-results\" id=\"zd-search-results\" data-zd-search-results role=\"listbox\" aria-label=\"Search results\"></ul>\n")
+    out.push_str("</div>\n</dialog>\n</header>\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Renders the shared footer (development line, revision, lowercase links).
+pub fn render_footer(base: str, revision: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("<footer class=\"zd-footer\" data-testid=\"site-footer\" data-pagefind-ignore=\"all\"><p class=\"zd-footer-dev\">development documentation from <code>main</code> — not official release documentation. rev <code class=\"zd-revision\" data-testid=\"site-revision\">")
+    push_html_escaped(mut out, revision.clone())
+    out.push_str("</code>.</p>\n<p class=\"zd-footer-links\"><a href=\"")
+    push_html_escaped(mut out, docs_route("", base.clone()))
+    out.push_str("\">docs</a><span class=\"zd-sep\" aria-hidden=\"true\">|</span><a href=\"")
+    push_html_escaped(mut out, "${base}/#download")
+    out.push_str("\">download</a><span class=\"zd-sep\" aria-hidden=\"true\">|</span><a href=\"https://github.com/ygorsimoes/zerodeck\" rel=\"noopener noreferrer\">github</a><span class=\"zd-sep\" aria-hidden=\"true\">|</span><a href=\"https://github.com/ygorsimoes/zerodeck/blob/main/SECURITY.md\" rel=\"noopener noreferrer\">security</a></p></footer>\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Renders the `/` landing page body (without `<body>` wrapper).
+pub fn render_landing(
+    base: str,
+    revision: str,
+    binary_budget: Option<str>,
+    search_js_url: str,
+    bench_teaser: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(12000u64)
+    let docs_home: str = docs_route("", base.clone())
+    let steam_guide: str = docs_route("guides/steamdeck", base.clone())
+    let quickstart: str = docs_route("guides/quickstart", base.clone())
+    let perf_budgets: str = docs_route("architecture/performance-budget", base.clone())
+
+    out.push_str("<a class=\"zd-skip-link\" href=\"#zd-main\">Skip to content</a>\n")
+    out.push_str(render_header(base.clone(), "home", search_js_url))
+    out.push_str("<main id=\"zd-main\" class=\"zd-landing\" data-pagefind-ignore=\"all\">\n")
+
+    // Hero
+    out.push_str("<section id=\"overview\" class=\"zd-hero\">\n<div class=\"zd-container\">\n")
+    out.push_str("<p class=\"zd-eyebrow\">// native blood · plugin loader</p>\n")
+    out.push_str("<h1 class=\"zd-hero-title\">ZeroDeck</h1>\n")
+    out.push_str("<p class=\"zd-hero-tagline\">a <mark class=\"zd-stamp\">STUPIDLY FAST</mark> plugin loader for Steam Deck.</p>\n")
+    out.push_str("<p class=\"zd-hero-copy\">A stupidly fast plugin loader for Steam Deck. One native Blood daemon, signed updates, offline rollback and a clean-room MIT implementation of the Decky plugin contract.</p>\n")
+    out.push_str("<p class=\"zd-status-line\"><span class=\"zd-status-tag\">early pre-alpha</span><span>no Blood-era ZeroDeck release has been published yet; legacy pre-Blood <code>v0.1.x</code> builds are historical only. Build from <code>main</code> with <code>./scripts/dev</code>.</span></p>\n")
+    out.push_str("<p class=\"zd-meta-row\">NATIVE · SIGNED UPDATES · MIT</p>\n")
+    out.push_str("<div class=\"zd-hero-actions\"><a class=\"zd-button zd-button--primary\" href=\"")
+    push_html_escaped(mut out, steam_guide.clone())
+    out.push_str("\">get started</a><a class=\"zd-button\" href=\"")
+    push_html_escaped(mut out, docs_home.clone())
+    out.push_str("\">documentation</a></div>\n")
+    out.push_str("<nav class=\"zd-section-nav\" aria-label=\"Page sections\"><a href=\"#quickstart\">quick start</a><a href=\"#download\">download</a><a href=\"#why-zerodeck\">why zerodeck</a></nav>\n")
+    out.push_str("</div>\n</section>\n")
+
+    out.push_str(bench_teaser.clone())
+
+    // Quick start
+    let install_cmd: str = build_from_main_command()
+    out.push_str("<section id=\"quickstart\" class=\"zd-section\" aria-labelledby=\"quickstart-title\">\n<div class=\"zd-container zd-columns\">\n<div class=\"zd-col\">\n")
+    out.push_str("<p class=\"zd-eyebrow\">// quick start</p>\n<h2 id=\"quickstart-title\">Build from main</h2>\n")
+    out.push_str("<p class=\"zd-section-lead\"><strong>Pre-release:</strong> no Blood-era ZeroDeck release has been published yet; legacy pre-Blood <code>v0.1.x</code> builds are historical only. Open Konsole in Desktop Mode as your normal desktop user and run the checked-in dev script to clone <code>main</code>, build and start ZeroDeck. Stop Decky Loader first — both use <code>127.0.0.1:1337</code>.</p>\n")
+    out.push_str("<ul class=\"zd-checklist\">\n")
+    out.push_str("<li><span class=\"zd-plus\" aria-hidden=\"true\">+</span><span>Builds from source with a compiler toolchain or Docker; on stock SteamOS without either, use a prebuilt bundle (never disable <code>steamos-readonly</code>).</span></li>\n")
+    out.push_str("<li><span class=\"zd-plus\" aria-hidden=\"true\">+</span><span>Needs no root and keeps plugins, settings, data, logs and binaries in <code>./.dev-home</code>.</span></li>\n")
+    out.push_str("<li><span class=\"zd-plus\" aria-hidden=\"true\">+</span><span>Pre-alpha: HTTP/WS endpoints work without Steam, while the native QAM tab requires Steam CEF debugging and physical verification.</span></li>\n")
+    out.push_str("</ul>\n<div class=\"zd-inline-links\"><a href=\"")
+    push_html_escaped(mut out, steam_guide.clone())
+    out.push_str("\">read the steam deck guide →</a><a href=\"")
+    push_html_escaped(mut out, quickstart.clone())
+    out.push_str("\">quickstart guide →</a></div>\n</div>\n")
+
+    out.push_str("<div class=\"zd-code-block\">\n<div class=\"zd-code-head\"><span>KONSOLE · DESKTOP MODE</span><a href=\"")
+    push_html_escaped(mut out, dev_script_url())
+    out.push_str("\">scripts/dev</a></div>\n<pre class=\"zd-code-surface\"><code id=\"install-command\" data-testid=\"install-command\" tabindex=\"0\">")
+    push_html_escaped(mut out, install_cmd.clone())
+    out.push_str("</code></pre>\n<div class=\"zd-code-actions\"><button type=\"button\" class=\"zd-copy-button\" data-bw-tap=\"copy\" data-bw-copy=\"")
+    push_html_attr_escaped(mut out, install_cmd.clone())
+    out.push_str("\" data-bw-done=\"Copied\">copy command</button><span class=\"zd-code-note\">no sudo · loopback only</span></div>\n</div>\n</div>\n</section>\n")
+
+    // Download
+    out.push_str("<section id=\"download\" class=\"zd-section\" aria-labelledby=\"download-title\">\n<div class=\"zd-container zd-columns\">\n<div class=\"zd-col\">\n")
+    out.push_str("<p class=\"zd-eyebrow\">// download</p>\n<h2 id=\"download-title\">Build from source <span class=\"zd-title-tag\">pre-release</span></h2>\n")
+    out.push_str("<p class=\"zd-section-lead\">No Blood-era ZeroDeck release archive has been published yet; legacy pre-Blood <code>v0.1.x</code> builds are historical only. Build from <code>main</code> with <code>./scripts/dev</code>, or copy a prebuilt runtime bundle into <code>~/.local/share/zerodeck</code>.</p>\n")
+    out.push_str("<p class=\"zd-note\">Stock SteamOS ships neither Docker nor a Blood compiler. Never run <code>steamos-readonly disable</code> or install packages with <code>pacman -S</code>; a main build is not a managed system install.</p>\n")
+    out.push_str("<p class=\"zd-budget\">")
+    match binary_budget {
+        .Some(size) => {
+            out.push_str("measured reference binary: <code>zerodeckd</code> — <strong>")
+            push_html_escaped(mut out, size.clone())
+            out.push_str("</strong> (Linux x86_64, <code>--opt z</code>). read the <a href=\"")
+            push_html_escaped(mut out, perf_budgets.clone())
+            out.push_str("\">performance budgets</a> for the full matrix and how to reproduce it.")
+        }
+        .None => {
+            out.push_str("measured reference binary: <code>zerodeckd</code> — read the <a href=\"")
+            push_html_escaped(mut out, perf_budgets.clone())
+            out.push_str("\">performance budgets</a> for current Linux x86_64 sizes and how to reproduce them.")
+        }
+    }
+    out.push_str("</p>\n<div class=\"zd-inline-links\"><a href=\"")
+    push_html_escaped(mut out, quickstart.clone())
+    out.push_str("\">install options →</a><a href=\"#quickstart\">copy the command →</a></div>\n</div>\n")
+
+    out.push_str("<div class=\"zd-col\">\n<ol class=\"zd-open-list\">\n")
+    out.push_str("<li><span class=\"zd-index\">01</span><span><strong>No release archives yet.</strong> The release train's install script, uninstall helper and signed channel archives are produced only by release packaging.</span></li>\n")
+    out.push_str("<li><span class=\"zd-index\">02</span><span><strong>Docker or native Blood.</strong> Builds need Docker Engine with Compose v2.20+, or native Blood with Clang, <code>lld</code>, <code>libsodium-dev</code>, <code>libssl-dev</code>, <code>git</code> and Python 3.10+.</span></li>\n")
+    out.push_str("<li><span class=\"zd-index\">03</span><span><strong>No root required.</strong> State lives in <code>./.dev-home</code> and the daemon listens on <code>http://127.0.0.1:1337</code>. Use <code>--port 1338</code> to coexist with Decky Loader.</span></li>\n")
+    out.push_str("<li><span class=\"zd-index\">04</span><span><strong>Read before installing.</strong> Check the <a href=\"")
+    push_html_escaped(mut out, docs_route("guides/steamdeck", base.clone()))
+    out.push_str("\">steam deck guide</a> and the <a href=\"")
+    push_html_escaped(mut out, docs_route("architecture/threat-model", base.clone()))
+    out.push_str("\">threat model</a>.</span></li>\n")
+    out.push_str("</ol>\n</div>\n</div>\n</section>\n")
+
+    // Why
+    let features: Vec<Feature> = []
+    features.push(Feature {
+        index: "01".clone(),
+        title: "Native core".clone(),
+        body: "One Blood daemon built on <code>std</code> and <code>pkg/http</code> — no bundled interpreter in the core.".clone(),
+        href: docs_route("architecture/wire-protocol", base.clone()),
+        label: "wire protocol".clone(),
+    })
+    features.push(Feature {
+        index: "02".clone(),
+        title: "Decky compatibility".clone(),
+        body: "Runs the tested subset of Decky plugin manifests, ESM and legacy frontend bundles, and Python backends. The compatibility matrix lists what works today and what is still partial.".clone(),
+        href: docs_route("architecture/compatibility-matrix", base.clone()),
+        label: "compatibility matrix".clone(),
+    })
+    features.push(Feature {
+        index: "03".clone(),
+        title: "Hardened by default".clone(),
+        body: "Path jails, atomic writes, verified downloads, signed updates and privilege drop.".clone(),
+        href: docs_route("architecture/threat-model", base.clone()),
+        label: "threat model".clone(),
+    })
+    let fast_body: str = match binary_budget.clone() {
+        .Some(size) => "Pre-Blood baseline (macOS arm64): 62 ms p95 startup and 9.4 MiB idle memory. The current Blood Linux x86_64 release binary is <strong>${escape_html(size.clone())}</strong>.".clone(),
+        .None => "Pre-Blood baseline (macOS arm64): 62 ms p95 startup and 9.4 MiB idle memory. The current Blood Linux x86_64 release binary sizes are tracked in the performance budgets.".clone(),
+    }
+    features.push(Feature {
+        index: "04".clone(),
+        title: "Fast and small".clone(),
+        body: fast_body,
+        href: perf_budgets.clone(),
+        label: "performance budgets".clone(),
+    })
+    features.push(Feature {
+        index: "05".clone(),
+        title: "MIT, clean-room".clone(),
+        body: "Built from public protocols and plugin contracts; no Decky Loader code is copied.".clone(),
+        href: "https://github.com/ygorsimoes/zerodeck/blob/main/LICENSE".clone(),
+        label: "MIT license".clone(),
+    })
+    features.push(Feature {
+        index: "06".clone(),
+        title: "Signed updates".clone(),
+        body: "Monotonic signed channels with explicit upgrades, version pinning and offline rollback.".clone(),
+        href: docs_route("architecture/preview-descriptors", base.clone()),
+        label: "preview descriptors".clone(),
+    })
+
+    out.push_str("<section id=\"why-zerodeck\" class=\"zd-section\" aria-labelledby=\"why-title\">\n<div class=\"zd-container\">\n")
+    out.push_str("<p class=\"zd-eyebrow\">// why zerodeck</p>\n<h2 id=\"why-title\" class=\"zd-section-title zd-section-title--why\">A smaller core,<br>with the guardrails built&nbsp;in.</h2>\n")
+    out.push_str("<p class=\"zd-section-lead\">Runs Decky plugins on a native Blood core, without copying Decky Loader code.</p>\n")
+    out.push_str("<ol class=\"zd-features\">\n")
+    for feature in features {
+        out.push_str("<li class=\"zd-feature\"><div class=\"zd-feature-head\"><span class=\"zd-index\">")
+        push_html_escaped(mut out, feature.index)
+        out.push_str("</span><h3>")
+        push_html_escaped(mut out, feature.title)
+        out.push_str("</h3></div><p>")
+        out.push_str(feature.body)
+        out.push_str("</p><a href=\"")
+        push_html_escaped(mut out, feature.href)
+        out.push_str("\">")
+        push_html_escaped(mut out, feature.label)
+        out.push_str(" →</a></li>\n")
+    }
+    out.push_str("</ol>\n</div>\n</section>\n</main>\n")
+    out.push_str(render_footer(base, revision))
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Renders the styled 404 page body (without `<body>` wrapper).
+pub fn render_not_found(base: str, revision: str, search_js_url: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("<a class=\"zd-skip-link\" href=\"#zd-main\">Skip to content</a>\n")
+    out.push_str(render_header(base.clone(), "not-found", search_js_url))
+    out.push_str("<main id=\"zd-main\" class=\"zd-not-found\" data-pagefind-ignore=\"all\">\n<div class=\"zd-container\">\n")
+    out.push_str("<p class=\"zd-eyebrow\"><span class=\"zd-stamp\">404</span> · not found</p>\n")
+    out.push_str("<h1 class=\"zd-not-found-title\">Page not found</h1>\n")
+    out.push_str("<p>The page you requested does not exist in this documentation.</p>\n")
+    out.push_str("<div class=\"zd-not-found-actions\"><a class=\"zd-button zd-button--primary\" href=\"")
+    push_html_escaped(mut out, base_home(base.clone()))
+    out.push_str("\">back to ZeroDeck</a><a class=\"zd-button\" href=\"")
+    push_html_escaped(mut out, docs_route("", base.clone()))
+    out.push_str("\">documentation</a></div>\n</div>\n</main>\n")
+    out.push_str(render_footer(base, revision))
+    std.text.from_utf8_lossy(out.view_of())
+}

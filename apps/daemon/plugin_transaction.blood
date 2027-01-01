@@ -384,6 +384,7 @@ test "W3-2.5 failed confirmation journal write rolls back candidate and restores
             journal,
         }
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         coord.plugins_dir = plugins_dir.clone()
         coord.python_host_ready = false
         let workers = Vec.new_linear<PluginWorker>()
@@ -412,6 +413,7 @@ test "W3-2.6 route timeouts separate 60s RPC from 30m install and expire disconn
 
         let t0: u64 = 1_000_000_000_000u64
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         let scope = replay.SyncScope.Session("tx-l3-test")
         let act = coord.handle_call_with(
             t0,
@@ -473,6 +475,7 @@ test "W3-2.6 per-plugin concurrent call cap queues 17th call and enforces IPC li
     provide { std.sys.Host, gateway_fetch.LiteralResolver, gateway_fetch.DisabledFetchTls } {
         let t0: u64 = 1_000_000_000_000u64
         let coord = CallCoordinator.new()
+        defer { provide { std.sys.Net.Live } { coord.release() } }
         let scope = replay.SyncScope.Session("tx-l3-cap")
         let i: u64 = 1u64
         while i <= 16u64 {

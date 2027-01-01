@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "measured_with": {
+    "blood_version": "0.0.30",
+    "build_flags": "--release --opt z",
+    "commit": "c62915233542cca2a0841b65011d74545a28f0a9",
+    "image": "zerodeck-blood-dev:0.0.30",
+    "os": "Linux x86_64 (Ubuntu 26.04.1)",
+    "date": "2027-01-01",
+    "runner_class": "local-docker"
+  },
+  "policy": {
+    "headroom_percent": 5,
+    "headroom_floor_bytes": 65536,
+    "rule": "limit_bytes = baseline_bytes + max(ceil(baseline_bytes * 5 / 100), 65536)"
+  },
+  "binaries": {
+    "zerodeckd": {
+      "baseline_bytes": 1994824,
+      "limit_bytes": 2094566
+    },
+    "zerodeckctl": {
+      "baseline_bytes": 1876480,
+      "limit_bytes": 1970304
+    },
+    "zerodeck-release": {
+      "baseline_bytes": 2324360,
+      "limit_bytes": 2440578
+    },
+    "zerodeck-install": {
+      "baseline_bytes": 1298136,
+      "limit_bytes": 1363672
+    },
+    "zerodeck": {
+      "baseline_bytes": 760824,
+      "limit_bytes": 826360
+    },
+    "zerodeck-recover": {
+      "baseline_bytes": 500752,
+      "limit_bytes": 566288
+    },
+    "zerodeck-signer": {
+      "baseline_bytes": 469544,
+      "limit_bytes": 535080
+    }
+  },
+  "total": {
+    "baseline_bytes": 9224920,
+    "limit_bytes": 9686166
+  }
+}

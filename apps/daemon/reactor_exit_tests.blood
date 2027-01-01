@@ -116,7 +116,7 @@ priv fn rx_run_with_ending_poll(fail_at: u64, root: str) -> (i32, u64) needs {
     defer layer_handle.release()
     let cfg = rx_config(root)
     let code = provide { ReactorFailPoll(layer_handle) } {
-        run_daemon_with_ready(cfg, -1i32)
+        run_daemon_with_ready(cfg, .None)
     }
     (code, handle.waits())
 }

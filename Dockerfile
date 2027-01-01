@@ -177,6 +177,9 @@ ARG PNPM_VERSION
 ARG PNPM_SHA256
 ARG PYRIGHT_VERSION=1.1.414
 ARG RUFF_VERSION=0.17.6
+ARG PAGEFIND_VERSION=1.6.0
+ARG PAGEFIND_SHA256_AMD64=004d40c9a644c995dadc42b8031196c6f17e7a6dacf9a6c15c63286dd6ead5f2
+ARG PAGEFIND_SHA256_ARM64=ad286f25e3109a2c6c740bb46998f75e1eae93df41f64c4699f0c2bc8db101ce
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -229,6 +232,22 @@ RUN case "${TARGETARCH:-amd64}" in \
     && rm -rf "${tmp}" \
     && just --version \
     && gh --version && ruff --version && pyright --version && pnpm --version
+
+# Pagefind standalone indexer (MIT), verified against SHA-256 digests pinned in this file (fail
+# closed). Pins live in tools/website-assets/pagefind.env and are synced by `just lint-infra`.
+RUN case "${TARGETARCH:-amd64}" in \
+        amd64) pagefind_arch="x86_64"; pagefind_sha="${PAGEFIND_SHA256_AMD64}" ;; \
+        arm64) pagefind_arch="aarch64"; pagefind_sha="${PAGEFIND_SHA256_ARM64}" ;; \
+        *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+    && tmp="$(mktemp -d)" \
+    && curl -fsSL -o "${tmp}/pagefind.tar.gz" \
+        "https://github.com/Pagefind/pagefind/releases/download/v${PAGEFIND_VERSION}/pagefind-v${PAGEFIND_VERSION}-${pagefind_arch}-unknown-linux-musl.tar.gz" \
+    && echo "${pagefind_sha}  ${tmp}/pagefind.tar.gz" | sha256sum -c - \
+    && tar -xzf "${tmp}/pagefind.tar.gz" -C "${tmp}" pagefind \
+    && install -m 0755 "${tmp}/pagefind" /usr/local/bin/pagefind \
+    && rm -rf "${tmp}" \
+    && test "$(pagefind --version)" = "pagefind ${PAGEFIND_VERSION}"
 
 # Day-to-day development image: `just <recipe>` runs here (see compose.yaml `dev`). The user takes
 # the host UID/GID so files written into the bind-mounted checkout keep the right owner.
@@ -285,7 +304,6 @@ RUN test "${#PNPM_SHA256}" -eq 64 \
     && pnpm --version
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
 COPY frontend/package.json frontend/
-COPY website/package.json website/
 RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
     pnpm install --frozen-lockfile --filter @zerodeck/frontend...
 COPY frontend/ frontend/

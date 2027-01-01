@@ -26,6 +26,12 @@ pub service SafeFs {
     fn lstat_owner(path: str, mut uid_out: u32, mut gid_out: u32) -> i32;
     /// Reads unprivileged available bytes (`f_bavail * f_frsize`) via `statvfs`, returning `0` or `-errno`.
     fn statvfs_free_bytes(path: str, mut free_bytes_out: u64) -> i32;
+    /// Reads `fstat` for a raw descriptor, returning `0` or `-errno`.
+    fn fstat_raw(fd: i32, mut out: std.sys.Stat) -> i32;
+    /// Reads `pread` bytes from a raw descriptor, returning the byte count or `-errno`.
+    fn pread_raw(fd: i32, mut buf: [u8], offset: i64) -> i64;
+    /// Closes a raw descriptor returned by `open_root`/`open_component`.
+    fn close_fd(fd: i32);
 }
 
 /// Public bundle for root wiring; consumers write `provide { storage.SafeFsHost }` without
@@ -42,8 +48,16 @@ priv extern service SafeFsSys {
     fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
     fn openat(dirfd: i32, name: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat";
     fn lstat(path: std.ffi.CStr, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "lstat";
+    fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat";
+    fn pread(fd: i32, mut buf: [u8], offset: i64) -> i64 fails { std.os.Errno } = "pread";
+    fn close(fd: i32) -> i32 = "close";
     fn statvfs_free_bytes(path: [u8], mut free_bytes_out: u64) -> i32 = "zc_storage_statvfs";
     fn set_umask(mask: u32) -> u32 = "zc_storage_umask";
+}
+
+/// True when an errno code is `EINTR` and the libc call should be retried.
+priv fn retry_on_eintr(code: i32) -> bool {
+    code == std.os.EINTR
 }
 
 /// Matches the C shim's rejection of empty, overlong and NUL-bearing paths with `-EINVAL`, and
@@ -139,7 +153,7 @@ priv fn open_component_native(dirfd: i32, name: str, is_last: bool) -> i32 needs
     }
 }
 
-layer SafeFs.Live: SafeFs needs { SafeFsSys } {
+pub layer SafeFs.Live: SafeFs needs { SafeFsSys } {
     fn open_root(path: str) -> i32 {
         if invalid_path(path.clone()) {
             return 0i32 - std.os.EINVAL
@@ -202,6 +216,85 @@ layer SafeFs.Live: SafeFs needs { SafeFsSys } {
     fn statvfs_free_bytes(path: str, mut free_bytes_out: u64) -> i32 {
         let bytes: [u8] = path;
         SafeFsSys.statvfs_free_bytes(bytes, mut free_bytes_out)
+    }
+
+    fn fstat_raw(fd: i32, mut out: std.sys.Stat) -> i32 {
+        let st: std.sys.CStat = std.sys.zero_stat()
+        let rc: i32 = fstat_raw_native(fd, mut st)
+        if rc == 0i32 {
+            out = std.sys.stat_meta(st)
+        }
+        rc
+    }
+
+    fn pread_raw(fd: i32, mut buf: [u8], offset: i64) -> i64 {
+        pread_raw_native(fd, mut buf, offset)
+    }
+
+    fn close_fd(fd: i32) {
+        close_fd_native(fd)
+    }
+}
+
+priv fn fstat_raw_native(fd: i32, mut st: std.sys.CStat) -> i32 needs { SafeFsSys } {
+    let done: bool = false
+    let result: i32 = 0i32
+    while !done {
+        let attempt: Result<i32, std.os.Errno> = try {
+            .Ok(SafeFsSys.fstat(fd, mut st)?)
+        } catch {
+            err => .Err(err),
+        }
+        match attempt {
+            .Ok(_) => {
+                result = 0i32
+                done = true
+            }
+            .Err(err) => match err {
+                std.os.Errno { code } => {
+                    if retry_on_eintr(code) {
+                        continue
+                    }
+                    result = if code > 0i32 { 0i32 - code } else { 0i32 - std.os.EIO }
+                    done = true
+                }
+            },
+        }
+    }
+    result
+}
+
+priv fn pread_raw_native(fd: i32, mut buf: [u8], offset: i64) -> i64 needs { SafeFsSys } {
+    let done: bool = false
+    let result: i64 = 0i64
+    while !done {
+        let attempt: Result<i64, std.os.Errno> = try {
+            .Ok(SafeFsSys.pread(fd, mut buf, offset)?)
+        } catch {
+            err => .Err(err),
+        }
+        match attempt {
+            .Ok(n) => {
+                result = n
+                done = true
+            }
+            .Err(err) => match err {
+                std.os.Errno { code } => {
+                    if retry_on_eintr(code) {
+                        continue
+                    }
+                    result = if code > 0i32 { 0i64 - code.to_i64() } else { 0i64 - std.os.EIO.to_i64() }
+                    done = true
+                }
+            },
+        }
+    }
+    result
+}
+
+priv fn close_fd_native(fd: i32) needs { SafeFsSys } {
+    if fd >= 0i32 {
+        let _ = SafeFsSys.close(fd)
     }
 }
 

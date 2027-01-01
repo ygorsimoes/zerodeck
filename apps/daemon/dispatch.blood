@@ -605,6 +605,25 @@ pub struct CallCoordinator {
     pub last_reactor_now_ns: u64,
 }
 
+/// Releases a coordinator, closing any in-flight CEF client descriptors.
+pub fn CallCoordinator.release(move coord: CallCoordinator) needs { std.sys.Net } {
+    let CallCoordinator { cef_pending_discover, cef_pending_inject, .. } = move coord
+    match move cef_pending_discover {
+        .Some(pending) => {
+            let CefPendingDiscover { client, depth: _ } = move pending
+            client.close()
+        },
+        .None => (),
+    }
+    match move cef_pending_inject {
+        .Some(pending) => {
+            let CefPendingInject { client, depth: _ } = move pending
+            client.close()
+        },
+        .None => (),
+    }
+}
+
 /// Creates a new `CallCoordinator` with default replay limits.
 pub fn CallCoordinator.new() -> CallCoordinator {
     CallCoordinator {

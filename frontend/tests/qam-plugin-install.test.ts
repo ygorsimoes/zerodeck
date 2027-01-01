@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from 'vite-plus/test';
 import { installLocalPlugin, uninstallPlugin } from '../src/qam/plugins/install.ts';
 import type { WSRouter } from '../src/wsrouter.ts';
 

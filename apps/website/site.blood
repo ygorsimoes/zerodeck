@@ -1,0 +1,684 @@
+/// `website` static-site builder: constructs the Blood Web `Site` for ZeroDeck.
+namespace website
+
+/// Origin and subpath GitHub Pages serves the site from.
+pub const SITE_ORIGIN: str = "https://ygorsimoes.github.io"
+pub const SITE_BASE_PATH: str = "/zerodeck"
+/// Default output directory relative to the repository root.
+pub const DEFAULT_OUT_DIR: str = "website/dist-blood"
+
+/// Canonical repository clone URL used in install instructions.
+pub fn repo_url() -> str {
+    "https://github.com/ygorsimoes/zerodeck.git"
+}
+
+/// Public URL of the checked-in developer script.
+pub fn dev_script_url() -> str {
+    "https://github.com/ygorsimoes/zerodeck/blob/main/scripts/dev"
+}
+
+/// Shell command that clones `main` and runs the checked-in dev script.
+pub fn build_from_main_command() -> str {
+    "git clone ${repo_url()}\ncd zerodeck\n./scripts/dev"
+}
+
+priv fn build_from_main_one_liner() -> str {
+    "git clone ${repo_url()} && cd zerodeck && ./scripts/dev"
+}
+
+// ─── Sidebar navigation ──────────────────────────────────────────────────────────────────────
+
+fn vec_has(items: [str], target: str) -> bool {
+    for item in items {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+fn find_meta_index(metas: [MetaFile], folder: str) -> Option<u64> {
+    let wanted: str = if folder.len() == 0u64 { "meta.json".clone() } else { "${folder}/meta.json" }
+    let i: u64 = 0u64
+    while i < metas.len() {
+        if metas[i].generated == wanted {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn find_direct_page_index(pages: [DocPage], folder: str, token: str) -> Option<u64> {
+    let wanted: str = if folder.len() == 0u64 { "${token}.md".clone() } else { "${folder}/${token}.md" }
+    let i: u64 = 0u64
+    while i < pages.len() {
+        if pages[i].generated == wanted {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn collect_page_tokens(pages: [DocPage], folder: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for page in pages {
+        if path_parent_rel(page.generated.clone()) == folder {
+            let base: str = path_basename(page.generated.clone())
+            if base.ends_with(".md") {
+                out.push(base[0u64..(base.len() - 3u64)].clone())
+            }
+        }
+    }
+    sort_strings(mut out)
+    out
+}
+
+fn collect_folder_tokens(metas: [MetaFile], folder: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for meta in metas {
+        if meta.generated == "meta.json" {
+            continue
+        }
+        if meta.generated.ends_with("/meta.json") {
+            let path: str = meta.generated[0u64..(meta.generated.len() - 10u64)].clone()
+            if path_parent_rel(path.clone()) == folder {
+                out.push(path_basename(path))
+            }
+        }
+    }
+    sort_strings(mut out)
+    out
+}
+
+fn folder_has_active(pages: [DocPage], folder: str, active_slug: str) -> bool {
+    for page in pages {
+        if page.slug.starts_with(folder) {
+            if page.slug.len() == folder.len() {
+                return true
+            }
+            if page.slug.byte(folder.len()) == 47u8 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn render_sidebar_page(
+    pages: [DocPage],
+    page_idx: u64,
+    active_slug: str,
+    base: str,
+    mut out: std.bytes.Bytes,
+) {
+    let page: DocPage = pages[page_idx]
+    let route: str = docs_route(page.slug.clone(), "")
+    let href: str = "${base}${route}"
+    let active: bool = page.slug == active_slug
+    out.push_str("<li class=\"zd-sidebar-item\"><a class=\"zd-sidebar-link")
+    if active {
+        out.push_str(" zd-sidebar-link--active")
+    }
+    out.push_str("\" href=\"")
+    push_html_escaped(mut out, href)
+    out.push_str("\"")
+    if active {
+        out.push_str(" aria-current=\"page\"")
+    }
+    out.push_str(">")
+    push_html_escaped(mut out, page.title.clone())
+    out.push_str("</a></li>\n")
+}
+
+priv fn render_sidebar_items(
+    pages: [DocPage],
+    metas: [MetaFile],
+    folder: str,
+    active_slug: str,
+    base: str,
+    mut out: std.bytes.Bytes,
+) {
+    let page_tokens: Vec<str> = collect_page_tokens(pages, folder.clone())
+    let folder_tokens: Vec<str> = collect_folder_tokens(metas, folder.clone())
+    let used_pages: Vec<str> = []
+    let used_folders: Vec<str> = []
+
+    let meta_idx_opt: Option<u64> = find_meta_index(metas, folder.clone())
+    let meta_pages: Vec<str> = match meta_idx_opt {
+        .Some(mi) => metas[mi].config.pages.clone(),
+        .None => [],
+    }
+    let pages_index: str = match meta_idx_opt {
+        .Some(mi) => metas[mi].config.pages_index.clone(),
+        .None => "".clone(),
+    }
+    let has_meta: bool = meta_idx_opt is .Some(_)
+
+    // Render the folder index page first when present and not explicitly ordered.
+    let index_token: str = ""
+    if pages_index.len() > 0u64 {
+        index_token = pages_index
+    } else if vec_has(page_tokens.view_of(), "index".clone()) {
+        index_token = "index".clone()
+    }
+    if index_token.len() > 0u64 && !vec_has(meta_pages.view_of(), index_token.clone()) {
+        match find_direct_page_index(pages, folder.clone(), index_token.clone()) {
+            .Some(pi) => {
+                render_sidebar_page(pages, pi, active_slug.clone(), base.clone(), mut out)
+                used_pages.push(index_token.clone())
+            }
+            .None => {}
+        }
+    }
+
+    let has_ellipsis: bool = !has_meta
+    let pi: u64 = 0u64
+    while pi < meta_pages.len() {
+        let token: str = meta_pages[pi]
+        if token == "..." {
+            has_ellipsis = true
+            pi += 1u64
+            continue
+        }
+        if vec_has(page_tokens.view_of(), token.clone()) && !vec_has(used_pages.view_of(), token.clone()) {
+            match find_direct_page_index(pages, folder.clone(), token.clone()) {
+                .Some(page_idx) => {
+                    render_sidebar_page(pages, page_idx, active_slug.clone(), base.clone(), mut out)
+                    used_pages.push(token.clone())
+                }
+                .None => {}
+            }
+        } else if vec_has(folder_tokens.view_of(), token.clone()) && !vec_has(used_folders.view_of(), token.clone()) {
+            let child_folder: str = if folder.len() == 0u64 { token.clone() } else { "${folder}/${token}" }
+            let child_meta_idx: Option<u64> = find_meta_index(metas, child_folder.clone())
+            let child_title: str = match child_meta_idx {
+                .Some(mi) => metas[mi].config.title.clone(),
+                .None => token.clone(),
+            }
+            let child_default_open: bool = match child_meta_idx {
+                .Some(mi) => metas[mi].config.default_open,
+                .None => false,
+            }
+            let open: bool = child_default_open || folder_has_active(pages, child_folder.clone(), active_slug.clone())
+            out.push_str("<li class=\"zd-sidebar-group\"><details class=\"zd-sidebar-section\"")
+            if open {
+                out.push_str(" open")
+            }
+            out.push_str("><summary class=\"zd-sidebar-section-title\">")
+            push_html_escaped(mut out, child_title)
+            out.push_str("</summary><ul class=\"zd-sidebar-list\">\n")
+            render_sidebar_items(pages, metas, child_folder, active_slug.clone(), base.clone(), mut out)
+            out.push_str("</ul></details></li>\n")
+            used_folders.push(token.clone())
+        }
+        pi += 1u64
+    }
+
+    if has_ellipsis {
+        for token in page_tokens {
+            if vec_has(used_pages.view_of(), token.clone()) {
+                continue
+            }
+            match find_direct_page_index(pages, folder.clone(), token.clone()) {
+                .Some(page_idx) => {
+                    render_sidebar_page(pages, page_idx, active_slug.clone(), base.clone(), mut out)
+                    used_pages.push(token.clone())
+                }
+                .None => {}
+            }
+        }
+        for token in folder_tokens {
+            if vec_has(used_folders.view_of(), token.clone()) {
+                continue
+            }
+            let child_folder: str = if folder.len() == 0u64 { token.clone() } else { "${folder}/${token}" }
+            let child_meta_idx: Option<u64> = find_meta_index(metas, child_folder.clone())
+            let child_title: str = match child_meta_idx {
+                .Some(mi) => metas[mi].config.title.clone(),
+                .None => token.clone(),
+            }
+            let open: bool = folder_has_active(pages, child_folder.clone(), active_slug.clone())
+            out.push_str("<li class=\"zd-sidebar-group\"><details class=\"zd-sidebar-section\"")
+            if open {
+                out.push_str(" open")
+            }
+            out.push_str("><summary class=\"zd-sidebar-section-title\">")
+            push_html_escaped(mut out, child_title)
+            out.push_str("</summary><ul class=\"zd-sidebar-list\">\n")
+            render_sidebar_items(pages, metas, child_folder, active_slug.clone(), base.clone(), mut out)
+            out.push_str("</ul></details></li>\n")
+            used_folders.push(token.clone())
+        }
+    }
+}
+
+/// Renders the documentation sidebar navigation for the active slug.
+pub fn render_sidebar(pages: [DocPage], metas: [MetaFile], active_slug: str, base: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let base_n: str = normalize_base(base.clone())
+    let sidebar_title: str = match find_meta_index(metas, "") {
+        .Some(mi) => {
+            if metas[mi].config.title.len() > 0u64 {
+                metas[mi].config.title.clone()
+            } else {
+                "Documentation".clone()
+            }
+        }
+        .None => "Documentation".clone(),
+    }
+    out.push_str("<nav class=\"zd-sidebar\" aria-label=\"Documentation\">\n<p class=\"zd-sidebar-title\">")
+    push_html_escaped(mut out, sidebar_title)
+    out.push_str("</p>\n<ul class=\"zd-sidebar-list\">\n")
+    render_sidebar_items(pages, metas, "", active_slug, base_n, mut out)
+    out.push_str("</ul>\n</nav>\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Renders the per-page table of contents markup.
+pub fn render_toc(toc: [TocEntry]) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("<nav class=\"zd-toc\" aria-label=\"On this page\">\n<p class=\"zd-toc-title\">On this page</p>\n<ul class=\"zd-toc-list\">\n")
+    for entry in toc {
+        out.push_str("<li class=\"zd-toc-item zd-toc-level-${entry.level}\"><a class=\"zd-toc-link\" href=\"#")
+        push_html_escaped(mut out, entry.id.clone())
+        out.push_str("\">")
+        push_html_escaped(mut out, entry.text.clone())
+        out.push_str("</a></li>\n")
+    }
+    out.push_str("</ul>\n</nav>\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ─── Document shells and LLM text endpoints ─────────────────────────────────────────────────
+
+priv fn render_pagination(
+    pages: [DocPage],
+    order: [u64],
+    active_slug: str,
+    base: str,
+) -> str {
+    let pos: u64 = order.len()
+    let i: u64 = 0u64
+    while i < order.len() {
+        if pages[order[i]].slug == active_slug {
+            pos = i
+            break
+        }
+        i += 1u64
+    }
+    if pos >= order.len() || order.len() <= 1u64 {
+        return "".clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("<nav class=\"zd-pagination\" aria-label=\"Documentation pagination\">\n")
+    if pos > 0u64 {
+        let prev_page: DocPage = pages[order[pos - 1u64]]
+        out.push_str("<a class=\"zd-pagination-link zd-pagination-prev\" href=\"")
+        push_html_escaped(mut out, docs_route(prev_page.slug.clone(), base.clone()))
+        out.push_str("\"><span class=\"zd-pagination-label\">prev</span><span class=\"zd-pagination-title\">")
+        push_html_escaped(mut out, prev_page.title.clone())
+        out.push_str("</span></a>\n")
+    } else {
+        out.push_str("<span class=\"zd-pagination-spacer\" aria-hidden=\"true\"></span>\n")
+    }
+    if pos + 1u64 < order.len() {
+        let next_page: DocPage = pages[order[pos + 1u64]]
+        out.push_str("<a class=\"zd-pagination-link zd-pagination-next\" href=\"")
+        push_html_escaped(mut out, docs_route(next_page.slug.clone(), base))
+        out.push_str("\"><span class=\"zd-pagination-label\">next</span><span class=\"zd-pagination-title\">")
+        push_html_escaped(mut out, next_page.title.clone())
+        out.push_str("</span></a>\n")
+    }
+    out.push_str("</nav>\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn render_doc_page_html(
+    title: str,
+    description: str,
+    content_html: str,
+    sidebar_html: str,
+    toc_html: str,
+    markdown_href: str,
+    pagination_html: str,
+    search_js_url: str,
+    revision: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(content_html.len() + sidebar_html.len() + toc_html.len() + 6144u64)
+    out.push_str("<a class=\"zd-skip-link\" href=\"#zd-main\">Skip to content</a>\n")
+    out.push_str(render_header(SITE_BASE_PATH.clone(), "docs", search_js_url))
+    out.push_str("<div class=\"zd-docs-layout\">\n")
+    out.push_str("<details class=\"zd-sidebar-mobile\"><summary class=\"zd-sidebar-mobile-summary\">docs menu</summary>\n")
+    out.push_str(sidebar_html.clone())
+    out.push_str("</details>\n<div class=\"zd-sidebar-desktop\">\n")
+    out.push_str(sidebar_html)
+    out.push_str("</div>\n")
+    out.push_str("<main id=\"zd-main\" class=\"zd-docs-main\">\n<article class=\"zd-docs-article\" data-pagefind-body>\n<h1 class=\"zd-docs-title\">")
+    push_html_escaped(mut out, title.clone())
+    out.push_str("</h1>\n")
+    if description.len() > 0u64 {
+        out.push_str("<p class=\"zd-docs-description\">")
+        push_html_escaped(mut out, description)
+        out.push_str("</p>\n")
+    }
+    out.push_str("<div class=\"zd-docs-body\">\n")
+    out.push_str(content_html)
+    out.push_str("</div>\n")
+    out.push_str("<p class=\"zd-docs-meta\"><a class=\"zd-markdown-link\" href=\"")
+    push_html_escaped(mut out, markdown_href)
+    out.push_str("\">view as markdown</a></p>\n")
+    out.push_str(pagination_html)
+    out.push_str("</article>\n</main>\n")
+    out.push_str(toc_html)
+    out.push_str("</div>\n")
+    out.push_str(render_footer(SITE_BASE_PATH.clone(), revision))
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn add_site_page(
+    mut site: web.build.Site,
+    route: str,
+    head: web.Head,
+    body_html: str,
+    in_sitemap: bool,
+) {
+    let rendered: str = web.page(head) { v =>
+        v.html(web.Html.trusted(body_html.clone()))
+    }
+    let patched: str = rendered.replace(
+        "<!doctype html><html lang=\"en\">",
+        "<!doctype html><html lang=\"en\" data-theme=\"dark\">",
+    )
+    site.add_html(route, patched, web.build.PageOptions { in_sitemap: in_sitemap })
+}
+
+priv fn rewrite_docs_asset_urls(html: str, assets: SiteAssets) -> str {
+    let out: str = html.clone()
+    out = out.replace("${SITE_BASE_PATH}/docs/assets/logo.svg", assets.logo_url.clone())
+    out = out.replace("${SITE_BASE_PATH}/docs/assets/favicon-32x32.png", assets.favicon_url.clone())
+    out = out.replace("${SITE_BASE_PATH}/docs/assets/apple-touch-icon.png", assets.apple_url.clone())
+    out = out.replace("${SITE_BASE_PATH}/docs/assets/og-image.png", assets.og_url.clone())
+    out = out.replace("${SITE_BASE_PATH}/docs/assets/banner-dark.svg", assets.banner_dark_url.clone())
+    out = out.replace("${SITE_BASE_PATH}/docs/assets/banner-light.svg", assets.banner_light_url.clone())
+    out.clone()
+}
+
+struct PageOrder {
+    key: str,
+    idx: u64,
+}
+
+priv fn sorted_page_order(pages: [DocPage]) -> Vec<u64> {
+    let entries: Vec<PageOrder> = []
+    let i: u64 = 0u64
+    while i < pages.len() {
+        entries.push(PageOrder {
+            key: docs_route(pages[i].slug.clone(), ""),
+            idx: i,
+        })
+        i += 1u64
+    }
+    let si: u64 = 1u64
+    while si < entries.len() {
+        let sj: u64 = si
+        while sj > 0u64 && entries[sj].key < entries[sj - 1u64].key {
+            let tmp_key: str = entries[sj].key.clone()
+            let tmp_idx: u64 = entries[sj].idx
+            entries[sj] = PageOrder { key: entries[sj - 1u64].key.clone(), idx: entries[sj - 1u64].idx }
+            entries[sj - 1u64] = PageOrder { key: tmp_key, idx: tmp_idx }
+            sj -= 1u64
+        }
+        si += 1u64
+    }
+    let out: Vec<u64> = []
+    for e in entries {
+        out.push(e.idx)
+    }
+    out
+}
+
+fn llms_header(first_line: str, revision: str) -> str {
+    let lines: Vec<str> = []
+    lines.push(first_line.clone())
+    lines.push("".clone())
+    lines.push("> **Development documentation from the `main` branch.** This is not the official documentation".clone())
+    lines.push("> for any released version. **Pre-release — No Blood-era ZeroDeck release has been published yet;".clone())
+    lines.push("> legacy pre-Blood `v0.1.x` builds are historical only.** There are no Blood-era official".clone())
+    lines.push("> artifacts or release notes yet. Build from `main` with `${build_from_main_one_liner()}`.".clone())
+    lines.push("".clone())
+    lines.push("Revision: `${revision}`".clone())
+    std.text.join(lines, "\n")
+}
+
+/// Builds `llms.txt` for the documentation index.
+pub fn build_llms_txt(pages: [DocPage], revision: str) -> str {
+    let lines: Vec<str> = []
+    lines.push(llms_header("# ZeroDeck documentation", revision))
+    lines.push("".clone())
+    for idx in sorted_page_order(pages) {
+        let page: DocPage = pages[idx]
+        lines.push("- [${page.title}](${markdown_route(page.slug.clone(), SITE_BASE_PATH)})")
+    }
+    lines.push("- [Benchmarks](${SITE_BASE_PATH}/benchmarks/)".clone())
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// Builds `llms-full.txt` with every page body in deterministic order.
+pub fn build_llms_full_txt(pages: [DocPage], revision: str) -> str {
+    let docs_text: Vec<str> = []
+    for idx in sorted_page_order(pages) {
+        let page: DocPage = pages[idx]
+        let route: str = docs_route(page.slug.clone(), "")
+        let url: str = "${SITE_BASE_PATH}${route}"
+        let body: str = page.body.trim().clone()
+        docs_text.push("# ${page.title}\n\nURL: ${url}\n\n${body}")
+    }
+    let joined: str = std.text.join(docs_text, "\n\n---\n\n")
+    "${llms_header("# ZeroDeck documentation (full)", revision)}\n\n${joined}\n"
+}
+
+// ─── Build entry ─────────────────────────────────────────────────────────────────────────────
+
+/// Builds the ZeroDeck static site into `out_dir` using the default repository root and revision.
+pub fn build_site(out_dir: str) -> web.build.Report needs { std.sys.Fs } fails { WebsiteError } {
+    build_site_at(".", out_dir, "unknown")?
+}
+
+/// Builds the ZeroDeck static site from `repo_root` into `out_dir` with the given revision string.
+pub fn build_site_at(
+    repo_root: str,
+    out_dir: str,
+    revision: str,
+) -> web.build.Report needs { std.sys.Fs } fails { WebsiteError } {
+    build_site_at_with_bench(repo_root, out_dir, revision, .None)?
+}
+
+/// Builds the ZeroDeck static site, reading benchmark summary JSON from `bench_path` when set
+/// (for example `ZERODECK_BENCH_RESULTS`), otherwise from committed `bench/latest.json` and
+/// finally `bench/baseline.json`.
+pub fn build_site_at_with_bench(
+    repo_root: str,
+    out_dir: str,
+    revision: str,
+    bench_path: Option<str>,
+) -> web.build.Report needs { std.sys.Fs } fails { WebsiteError } {
+    let bench_data: Option<BenchData> = load_benchmark_data(repo_root.clone(), bench_path)?
+    let docs: SiteDocs = load_site_docs(repo_root.clone())?
+    let rendered: Vec<RenderedDoc> = []
+    let ri: u64 = 0u64
+    while ri < docs.pages.len() {
+        let page: DocPage = docs.pages[ri]
+        let doc: RenderedDoc = render_markdown(
+            page.body.clone(),
+            page.source.clone(),
+            page.slug.clone(),
+            docs.manifest.view_of(),
+            repo_root.clone(),
+            SITE_BASE_PATH.clone(),
+        )?
+        rendered.push(doc)
+        ri += 1u64
+    }
+
+    // Validate all documentation fragment links against the rendered heading ids.
+    let pi: u64 = 0u64
+    while pi < docs.pages.len() {
+        let page: DocPage = docs.pages[pi]
+        let links: Vec<PageLink> = rendered[pi].links.clone()
+        for link in links {
+            let target_idx: Option<u64> = .None
+            let ti: u64 = 0u64
+            while ti < docs.pages.len() {
+                if docs.pages[ti].slug == link.target_slug {
+                    target_idx = .Some(ti)
+                    break
+                }
+                ti += 1u64
+            }
+            let target: u64 = match target_idx {
+                .Some(v) => v,
+                .None => fail WebsiteError.Invalid {
+                    message: "Broken link \"${link.href}\" in \"${page.source}\": unknown documentation page \"${link.target_slug}\"",
+                },
+            }
+            let found: bool = false
+            for id in rendered[target].ids {
+                if id == link.fragment {
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                let target_slug: str = docs.pages[target].slug.clone()
+                let target_label: str = if target_slug.len() == 0u64 { "(docs index)".clone() } else { target_slug }
+                fail WebsiteError.Invalid {
+                    message: "Broken heading link \"${link.href}\" in \"${page.source}\": no heading with id \"${link.fragment}\" in \"${target_label}\"",
+                }
+            }
+        }
+        pi += 1u64
+    }
+
+    let site = web.build.Site.new(out_dir.clone())
+    site.clean = true
+    site.origin = SITE_ORIGIN.clone()
+    site.base_path = SITE_BASE_PATH.clone()
+    site.emit_cf_headers = false
+
+    let assets: SiteAssets = register_site_assets(mut site, repo_root.clone())?
+    let binary_budget: Option<str> = match bench_data.clone() {
+        .Some(data) => match bench_find_metric(data, "binary_bytes".clone()) {
+            .Some(metric) => .Some(bench_format_value(metric.unit.clone(), metric.zerodeck.median)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+
+    let landing_head: web.Head = site_head(
+        "ZeroDeck",
+        "A stupidly fast plugin loader for Steam Deck. One native Blood daemon, signed updates, offline rollback and a clean-room MIT implementation of the Decky plugin contract.",
+        site.canonical("/"),
+        false,
+        assets.clone(),
+    )
+    let bench_teaser: str = render_landing_teaser(SITE_BASE_PATH.clone(), bench_data.clone())
+    let landing_body: str = render_landing(
+        SITE_BASE_PATH.clone(),
+        revision.clone(),
+        binary_budget.clone(),
+        assets.search_js_url.clone(),
+        bench_teaser,
+    )
+    add_site_page(mut site, "/", landing_head, landing_body, true)
+
+    let benchmarks_head: web.Head = site_head(
+        "Benchmarks — ZeroDeck",
+        "ZeroDeck benchmark results measured on every merge: binary size, startup, RPC latency, memory and plugin load against pinned Decky Loader.",
+        site.canonical("/benchmarks/"),
+        false,
+        assets.clone(),
+    )
+    let benchmarks_body: str = render_benchmarks_page(
+        SITE_BASE_PATH.clone(),
+        revision.clone(),
+        bench_data.clone(),
+        assets.search_js_url.clone(),
+    )
+    add_site_page(mut site, "/benchmarks/", benchmarks_head, benchmarks_body, true)
+    match bench_data.clone() {
+        .Some(data) => site.add_raw("benchmarks/latest.json", data.raw_json.clone()),
+        .None => {}
+    }
+
+    let not_found_head: web.Head = site_head(
+        "Page not found — ZeroDeck",
+        "The requested page was not found.",
+        site.canonical("/404.html"),
+        true,
+        assets.clone(),
+    )
+    let not_found_body: str = render_not_found(
+        SITE_BASE_PATH.clone(),
+        revision.clone(),
+        assets.search_js_url.clone(),
+    )
+    add_site_page(mut site, "/404.html", not_found_head, not_found_body, false)
+
+    let page_order: Vec<u64> = sorted_page_order(docs.pages.view_of())
+    let di: u64 = 0u64
+    while di < docs.pages.len() {
+        let page: DocPage = docs.pages[di]
+        let route: str = docs_route(page.slug.clone(), "")
+        let head_title: str = if page.title.starts_with("ZeroDeck") {
+            page.title.clone()
+        } else {
+            "${page.title} — ZeroDeck"
+        }
+        let head: web.Head = site_head(
+            head_title,
+            page.description.clone(),
+            site.canonical(route.clone()),
+            false,
+            assets.clone(),
+        )
+        let sidebar_html: str = render_sidebar(docs.pages.view_of(), docs.metas.view_of(), page.slug.clone(), SITE_BASE_PATH)
+        let toc_html: str = render_toc(rendered[di].toc.view_of())
+        let markdown_href: str = markdown_route(page.slug.clone(), SITE_BASE_PATH)
+        let pagination_html: str = render_pagination(
+            docs.pages.view_of(),
+            page_order.view_of(),
+            page.slug.clone(),
+            SITE_BASE_PATH,
+        )
+        let doc_body: str = render_doc_page_html(
+            page.title.clone(),
+            page.description.clone(),
+            rewrite_docs_asset_urls(rendered[di].html.clone(), assets.clone()),
+            sidebar_html,
+            toc_html,
+            markdown_href,
+            pagination_html,
+            assets.search_js_url.clone(),
+            revision.clone(),
+        )
+        add_site_page(mut site, route, head, doc_body, true)
+
+        let raw_rel: str = if page.slug.len() == 0u64 {
+            "docs.md".clone()
+        } else {
+            "docs/${page.slug}.md"
+        }
+        site.add_raw(raw_rel, "# ${page.title}\n\n${page.body}\n")
+        di += 1u64
+    }
+
+    site.add_raw("llms.txt", build_llms_txt(docs.pages.view_of(), revision.clone()))
+    site.add_raw("llms-full.txt", build_llms_full_txt(docs.pages.view_of(), revision))
+    try {
+        site.build()?
+    } catch {
+        std.sys.IoError { kind, .. } => fail WebsiteError.Io { message: "failed to write site into ${out_dir}: ${kind}" },
+    }
+}

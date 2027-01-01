@@ -28,6 +28,9 @@ native := if env("ZERODECK_NATIVE", "") =~ '^(1|true|yes)$' { "true" } else if e
 # Prefix that runs a command in the dev container (`-T` without a terminal, as in CI).
 dev := if native == "true" { "" } else { "docker compose run --rm $( [ -t 0 ] && [ -t 1 ] || echo -T ) dev" }
 
+# Website recipes also pass the optional benchmark results JSON path into the dev container.
+dev_web := if native == "true" { "" } else { "docker compose run --rm $( [ -t 0 ] && [ -t 1 ] || echo -T ) -e ZERODECK_BENCH_RESULTS dev" }
+
 # Prefix that runs a command in the root `privileged-test` container (`-T` without a terminal, as
 # in CI). Root-only suites always use Docker outside a container, even with ZERODECK_NATIVE=1.
 prv := if env("ZERODECK_IN_CONTAINER", "") != "" { "" } else { "docker compose run --rm $( [ -t 0 ] && [ -t 1 ] || echo -T ) privileged-test" }
@@ -53,6 +56,7 @@ debian_bookworm_slim_image := "debian:bookworm-slim@sha256:8fc23199a66929a35c183
 actionlint_image := "rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667"
 zizmor_image := "ghcr.io/zizmorcore/zizmor:1.33.1@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516"
 hadolint_image := "hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d"
+shellcheck_image := "koalaman/shellcheck:v0.10.0@sha256:2097951f02e735b613f4a34de20c40f937a6c8f18ecb170612c88c34517221fb"
 python_3_10_image := "python:3.10-slim-bookworm@sha256:5be5aaecb962a41567bc8041f1e9e3432cb085b037fe057f9a562630b2e4b370"
 python_3_11_image := "python:3.11-slim-bookworm@sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254"
 python_3_12_image := "python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2"
@@ -88,10 +92,15 @@ setup:
     {{ if native == "true" { "true" } else { "docker build --build-arg DEV_UID=\"${ZERODECK_BUILD_UID}\" --build-arg DEV_GID=\"${ZERODECK_BUILD_GID}\" -t " + blood_image + " -f tools/blood/Dockerfile tools/blood" } }}
     {{ dev }} just _deps
 
-# Core checks before a PR: Blood checks/tests/builds, policy tools, Python, frontend, website and release checks
+# Core checks before a PR: Blood checks/tests/builds, policy tools, docs links, Python, frontend, website and release checks
 [group('dev')]
 check:
     {{ dev }} just _check
+
+# Show grouped environment diagnostics (same as ./scripts/dev doctor)
+[group('dev')]
+doctor *args:
+    ./scripts/dev doctor {{ args }}
 
 # Build and run zerodeckd via scripts/dev (dev home ./.dev-home; extra args pass to scripts/dev, e.g. --port 1400)
 [group('dev')]
@@ -113,7 +122,7 @@ clean:
 # Check documentation links, local anchors and required pages
 [group('dev')]
 docs-links:
-    {{ dev }} just _docs-links
+    just _docs-links
 
 # Format frontend code
 [group('dev')]
@@ -123,12 +132,17 @@ fmt:
 # Lint everything without running tests
 [group('dev')]
 lint:
-    {{ dev }} just _blood-lint _py-lint _deps _fe-lint
+    {{ dev }} just _blood-lint _py-lint _deps _fe-lint _website-lint
 
-# Run every test suite (Blood native + VM, Python worker host, frontend)
+# Run Blood (native + VM lane), Python worker host and frontend tests (excludes website)
 [group('dev')]
 test:
     {{ dev }} just _blood-test _py-test _fe-test
+
+# Print the workspace package graph JSON from zerodeck-policy (extra args are forwarded)
+[group('dev')]
+graph *args:
+    just _graph {{ args }}
 
 # Probe Steam's loopback CEF targets (development only; not part of the release)
 [group('dev')]
@@ -190,43 +204,90 @@ check-policy:
 check-python:
     {{ dev }} just _py-lint _py-test
 
-# Frontend: biome, tsc, build, tests (isolated install for CI jobs)
+# Production dependency vulnerability report (pnpm audit --prod, fails on high/critical)
+[group('ci')]
+audit-deps:
+    {{ dev }} just _audit-deps
+
+# Frontend: Knip, dependency-cruiser, oxlint, oxfmt, tsc, build, tests (isolated install for CI jobs)
 [group('ci')]
 check-frontend:
-    {{ dev }} just _fe-deps-filtered _fe-lint _fe-build _fe-build-e2e _fe-test
+    {{ dev }} just _fe-deps-filtered _fe-lint _fe-fmt-check _fe-build _fe-build-e2e _fe-test
 
-# Website: typecheck, build, unit/E2E tests (isolated install for CI jobs)
+# Frontend: report unused files, exports, types and dependencies with Knip
+[group('ci')]
+fe-knip:
+    {{ dev }} just _fe-knip
+
+# Frontend: check architecture boundaries with dependency-cruiser
+[group('ci')]
+fe-arch:
+    {{ dev }} just _fe-arch
+
+# Website: biome, Blood static build, Pagefind index, dist checks, unit and Playwright tests
 [group('ci')]
 check-website:
-    {{ dev }} just _website-deps _website-lint _website-check _website-build _website-test
+    {{ dev_web }} just _website-deps _website-lint _website-check _website-test
 
-# Run the official website dev server
+# Smoke the documented Docker website preview (serve binding, landing and docs responses)
 [group('website')]
-website:
-    {{ if native == "true" { "pnpm --dir website dev" } else { "docker compose run --rm -p 127.0.0.1:${ZERODECK_WEBSITE_PORT:-4321}:4321 dev just _website-dev" } }}
+website-smoke:
+    just _website-smoke
 
-[private]
-_website-dev:
-    pnpm --dir website dev
+# Build and serve the Blood static website at http://127.0.0.1:4322/zerodeck/
+[group('website')]
+website: website-blood-build website-blood-serve
 
-# Build the static website
+# Build the Blood static website and its Pagefind search index into website/dist-blood
+# Manual/e2e verification (offline after the build):
+#   just website-blood-build
+#   just website-blood-check   # HTTP-probes the search asset, pagefind.js and index files
+#   just website-blood-serve   # http://127.0.0.1:4322/zerodeck/
+# Pagefind 1.6.0 has no --base-url flag; search.js passes baseUrl /zerodeck/ at runtime.
 [group('website')]
 website-build:
-    {{ dev }} just _website-deps _website-build
+    {{ dev_web }} just _website-blood-build _website-blood-search _website-blood-check-dist
 
-# Preview the built website
-[group('website')]
-website-preview:
-    {{ dev }} just _website-preview
-
-[private]
-_website-preview:
-    pnpm --dir website preview --port 4321
-
-# Run website unit and browser tests against the static build
+# Run website unit and Playwright tests against the Blood static build
 [group('website')]
 test-website:
-    {{ dev }} just _website-deps _website-build _website-test
+    {{ dev_web }} just _website-deps _website-check _website-test
+
+# Build the Blood static website and its Pagefind search index into website/dist-blood
+[group('website')]
+website-blood-build:
+    {{ dev_web }} just _website-blood-build _website-blood-search
+
+# Serve the Blood static build locally at http://127.0.0.1:4322/zerodeck/
+# Docker publishes the host port to the container interface, so the container listener binds
+# 0.0.0.0 while native runs keep the safe 127.0.0.1 default in serve_dist.mjs.
+[group('website')]
+website-blood-serve:
+    {{ if native == "true" { "node apps/website/serve_dist.mjs" } else { "docker compose run --rm -p 127.0.0.1:${ZERODECK_WEBSITE_BLOOD_PORT:-4322}:4322 dev node apps/website/serve_dist.mjs --host 0.0.0.0" } }}
+
+# Build the Blood site + Pagefind index, then run the dist check and offline HTTP probe
+[group('website')]
+website-blood-check:
+    {{ dev_web }} just _website-blood-build _website-blood-search _website-blood-check-dist _website-blood-probe
+
+[private]
+_website-blood-build:
+    blood pkg fetch
+    mkdir -p .blood/bin
+    blood build website.main -o .blood/bin/zerodeck-website
+    ./.blood/bin/zerodeck-website website/dist-blood
+
+[private]
+_website-blood-search:
+    tools/website-assets/pagefind.sh --site website/dist-blood --output-subdir pagefind
+
+[private]
+_website-blood-check-dist: _blood-build-release
+    {{ blood }} ./.blood/bin/zerodeck-release website check-dist --dist website/dist-blood
+
+[private]
+_website-blood-probe:
+    node apps/website/check_search_index.mjs --dir website/dist-blood
 
 # Python worker host tests on one interpreter, in the official python image (e.g. `just py-test-on 3.10`)
 [group('ci')]
@@ -372,7 +433,7 @@ _qualify-release dist tag profile source_sha source_ref release_id run_id run_at
         --scenarios-file "{{ scenarios_file }}" \
         --output "{{ dist }}/release-qualification.json"
 
-# Lint the infrastructure: version pins, sysroot sync, compose, workflows (actionlint, zizmor), Dockerfile (hadolint)
+# Lint the infrastructure: version pins, sysroot sync, compose, workflows (actionlint, zizmor), Dockerfile (hadolint), shellcheck and repo rules
 [group('ci')]
 lint-infra: _toolchain-sync _check-sysroot-sync
     docker compose config --quiet
@@ -382,6 +443,8 @@ lint-infra: _toolchain-sync _check-sysroot-sync
     docker run --rm -v "$PWD:/repo:ro" -w /repo {{ zizmor_image }} --offline --no-progress .
     docker run --rm -i -v "$PWD/.hadolint.yaml:/hadolint.yaml:ro" {{ hadolint_image }} \
         hadolint --config /hadolint.yaml - < Dockerfile
+    just _shellcheck
+    just _check-repo-rules
 
 # Clean-host diagnostics smoke: bare non-root Debian container, minimal PATH, no Blood/Docker
 [group('ci')]
@@ -455,6 +518,7 @@ down:
 [group('release')]
 logs:
     docker compose logs -f zerodeckd
+
 # Start the runtime image, wait until healthy, probe /healthz and stop it
 [group('release')]
 smoke *flags="--build": _blood-build-dev
@@ -496,25 +560,99 @@ dist tag image="zerodeck:runtime":
     just _dist all "{{ tag }}" "{{ image }}"
 
 # Compatibility alias: run the smoke benchmark (startup, idle PSS, RPC) on ZeroDeck
-[group('release')]
+[group('bench')]
 perf:
     just _perf
 
 # Compatibility alias: run the smoke RPC workload (ping, echo, pipeline) on ZeroDeck
-[group('release')]
+[group('bench')]
 perf-workload:
     just _perf-workload
 
 # Run the benchmark suite: profile (smoke|quick), comma-separated targets, scenario (startup|idle|rpc|all).
 # Builds zerodeck-bench and zerodeckd, then runs them as a non-root container user with results under bench/results.
-[group('release')]
+[group('bench')]
 bench profile="quick" targets="zerodeck" scenario="all":
     just _bench "{{ profile }}" "{{ targets }}" "{{ scenario }}"
 
 # Benchmark CI smoke: smoke profile, all v1 scenarios, ZeroDeck target (no thresholds).
-[group('release')]
+[group('bench')]
 bench-smoke:
     just _bench "smoke" "zerodeck" "all"
+
+# Benchmark gate: build the seven shipped release binaries, run a fresh quick v2 common-probe run
+# and enforce bench/binary-size-budget.json and bench/baseline.json (timing advisory, not strict).
+[group('bench')]
+bench-gate:
+    just _bench-gate
+
+# Compare ZeroDeck against the pinned Decky Loader comparator (quick, protocol v2, common probe).
+# Requires the verified rival binary in the external cache: run `just _bench-fetch-decky` first.
+# Writes the raw run under bench/results/<run>/ and summarizes it into bench/results/latest.json.
+[group('bench')]
+bench-vs-decky: _bench-build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rivals_dir="${ZERODECK_BENCH_RIVALS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/zerodeck-bench/rivals}"
+    mkdir -p "${rivals_dir}"
+    rivals_abs="$(cd "${rivals_dir}" && pwd)"
+    out="bench/results"
+    mkdir -p "${out}"
+    if [[ -z "${ZERODECK_BENCH_COMMIT:-}" ]]; then
+        ZERODECK_BENCH_COMMIT="${GITHUB_SHA:-$(git rev-parse HEAD 2>/dev/null || true)}"
+    fi
+    export ZERODECK_BENCH_COMMIT
+    export ZERODECK_BENCH_RIVALS_DIR="${rivals_abs}"
+    if [[ "{{ native }}" == "true" ]]; then
+        if [[ "$(id -u)" -eq 0 ]]; then
+            echo "error: run the benchmark as a non-root user; plugin workers refuse to load as root" >&2
+            exit 1
+        fi
+        ./bench/run.sh run --profile quick --targets zerodeck,decky --scenario all \
+            --protocol v2 --probe common --output "${out}"
+        run_dir="$(find "${out}" -mindepth 1 -maxdepth 1 -type d -name '*-quick-zerodeck+decky-all*' -printf '%T@ %p\n' | sort -n | tail -n 1 | cut -d' ' -f2-)"
+        [[ -n "${run_dir}" && -f "${run_dir}/results.json" ]] || {
+            echo "error: no zerodeck+decky quick run directory found under ${out}" >&2
+            exit 1
+        }
+        ./bench/run.sh summarize --input "${run_dir}" --out "${out}/latest.json"
+        echo "benchmark summary: ${out}/latest.json"
+        exit 0
+    fi
+    env_args=()
+    for name in ZERODECK_BENCH_DAEMON ZERODECK_BENCH_CGROUP ZERODECK_BENCH_IDLE_PLUGINS ZERODECK_BENCH_COMMIT ZERODECK_PYTHON_HOST ZERODECK_BENCH_ROOT ZERODECK_BENCH_DECKY_BIN ZERODECK_BENCH_RUNNER_CLASS; do
+        if [[ -n "${!name:-}" ]]; then
+            env_args+=(-e "${name}=${!name}")
+        fi
+    done
+    cache_dir="${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}"
+    mkdir -p "${cache_dir}"
+    run_uid="${DEV_UID}"
+    run_gid="${DEV_GID}"
+    if [[ "${run_uid}" == "0" ]]; then
+        # Plugin workers refuse to run as root; run the measured targets as the build user.
+        run_uid="{{ build_uid }}"
+        run_gid="{{ build_gid }}"
+        chown "${run_uid}:${run_gid}" "${out}"
+    fi
+    docker_run=(docker run --rm --user "${run_uid}:${run_gid}"
+        -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood -e PYTHONDONTWRITEBYTECODE=1
+        -e ZERODECK_BENCH_RIVALS_DIR="${rivals_abs}"
+        "${env_args[@]+${env_args[@]}}"
+        -v "$PWD:/workspace"
+        -v "${cache_dir}:/home/dev/.cache/blood"
+        -v "${rivals_abs}:${rivals_abs}"
+        -w /workspace
+        "{{ blood_image }}")
+    "${docker_run[@]}" ./bench/run.sh run --profile quick --targets zerodeck,decky --scenario all \
+        --protocol v2 --probe common --output "${out}"
+    run_dir="$(find "${out}" -mindepth 1 -maxdepth 1 -type d -name '*-quick-zerodeck+decky-all*' -printf '%T@ %p\n' | sort -n | tail -n 1 | cut -d' ' -f2-)"
+    [[ -n "${run_dir}" && -f "${run_dir}/results.json" ]] || {
+        echo "error: no zerodeck+decky quick run directory found under ${out}" >&2
+        exit 1
+    }
+    "${docker_run[@]}" ./bench/run.sh summarize --input "${run_dir}" --out "${out}/latest.json"
+    echo "benchmark summary: ${out}/latest.json"
 
 # Package only the managed generation archive (archive root: release.json, bin, python, frontend)
 [group('release')]
@@ -522,22 +660,22 @@ dist-managed tag image="zerodeck:runtime":
     just _dist managed "{{ tag }}" "{{ image }}"
 
 # Capture a comparable baseline (commit, binary digest, host, startup/idle/rpc) under bench/results/baseline-<label>
-[group('release')]
+[group('bench')]
 bench-baseline profile="quick" label="":
     just _bench-baseline "{{ profile }}" "{{ label }}"
 
 # Profile a Blood entry with `blood profile` (non-gating; default: bench.main -- --version)
-[group('release')]
+[group('bench')]
 bench-profile entry="bench.main" *args:
     {{ blood }} blood profile --release --alloc "{{ entry }}" {{ if args == "" { "-- --version" } else { args } }}
 
 # Save a `blood bench` microbenchmark baseline (non-gating; default name: baseline)
-[group('release')]
+[group('bench')]
 bench-save name="baseline" *args:
     {{ blood }} blood bench --save "{{ name }}" {{ args }} bench/benchmarks.blood
 
 # Compare `blood bench` microbenchmarks against a saved baseline (non-gating)
-[group('release')]
+[group('bench')]
 bench-compare baseline="baseline" *args:
     {{ blood }} blood bench --compare "{{ baseline }}" {{ args }} bench/benchmarks.blood
 
@@ -641,6 +779,32 @@ _dist mode tag image: _blood-build-release
 _perf:
     just _bench "smoke" "zerodeck" "all"
 
+# Fetch the SHA-256-pinned Decky Loader comparator into the external rival cache (Docker wrapped).
+# The cache directory must stay outside the repository and is mounted at the same absolute path.
+[private]
+_bench-fetch-decky: _bench-build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rivals_dir="${ZERODECK_BENCH_RIVALS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/zerodeck-bench/rivals}"
+    mkdir -p "${rivals_dir}"
+    rivals_abs="$(cd "${rivals_dir}" && pwd)"
+    if [[ "{{ native }}" == "true" ]]; then
+        ZERODECK_BENCH_RIVALS_DIR="${rivals_abs}" ./bench/run.sh fetch-rival decky
+        exit 0
+    fi
+    cache_dir="${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}"
+    mkdir -p "${cache_dir}"
+    exec docker run --rm --user "${DEV_UID}:${DEV_GID}" \
+        -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood -e PYTHONDONTWRITEBYTECODE=1 \
+        -e ZERODECK_BENCH_RIVALS_DIR="${rivals_abs}" \
+        -e ZERODECK_BENCH_ROOT=/workspace \
+        -v "$PWD:/workspace" \
+        -v "${cache_dir}:/home/dev/.cache/blood" \
+        -v "${rivals_abs}:${rivals_abs}" \
+        -w /workspace \
+        "{{ blood_image }}" \
+        ./bench/run.sh fetch-rival decky
+
 [private]
 _bench-build:
     {{ blood }} blood pkg fetch
@@ -692,6 +856,52 @@ _perf-workload:
     just _bench "smoke" "zerodeck" "rpc"
 
 [private]
+_bench-gate: _bench-build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ blood }} blood build --release --opt z zerodeck_cli.main -o .blood/bin/zerodeck
+    {{ blood }} blood build --release --opt z controller.main -o .blood/bin/zerodeckctl
+    {{ blood }} blood build --release --opt z installer.main -o .blood/bin/zerodeck-install
+    {{ blood }} blood build --release --opt z recover.main -o .blood/bin/zerodeck-recover
+    {{ blood }} blood build --release --opt z release.main -o .blood/bin/zerodeck-release
+    {{ blood }} blood build --release --opt z signer.main -o .blood/bin/zerodeck-signer
+    if [[ "{{ native }}" == "true" ]]; then
+        if [[ "$(id -u)" -eq 0 ]]; then
+            echo "error: run the benchmark gate as a non-root user; plugin workers refuse to load as root" >&2
+            exit 1
+        fi
+        exec ./bench/run.sh gate --fresh --baseline bench/baseline.json \
+            --budget bench/binary-size-budget.json --bin-dir .blood/bin --output bench/results
+    fi
+    env_args=()
+    for name in ZERODECK_BENCH_DAEMON ZERODECK_BENCH_CGROUP ZERODECK_BENCH_IDLE_PLUGINS ZERODECK_BENCH_COMMIT ZERODECK_PYTHON_HOST ZERODECK_BENCH_ROOT ZERODECK_BENCH_RUNNER_CLASS; do
+        if [[ -n "${!name:-}" ]]; then
+            env_args+=(-e "${name}=${!name}")
+        fi
+    done
+    cache_dir="${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}"
+    mkdir -p "${cache_dir}"
+    run_uid="${DEV_UID}"
+    run_gid="${DEV_GID}"
+    out="bench/results"
+    mkdir -p "${out}"
+    if [[ "${run_uid}" == "0" ]]; then
+        # Plugin workers refuse to run as root; run the gate as the build user.
+        run_uid="{{ build_uid }}"
+        run_gid="{{ build_gid }}"
+        chown "${run_uid}:${run_gid}" "${out}"
+    fi
+    exec docker run --rm --user "${run_uid}:${run_gid}" \
+        -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood -e PYTHONDONTWRITEBYTECODE=1 \
+        "${env_args[@]+${env_args[@]}}" \
+        -v "$PWD:/workspace" \
+        -v "${cache_dir}:/home/dev/.cache/blood" \
+        -w /workspace \
+        "{{ blood_image }}" \
+        ./bench/run.sh gate --fresh --baseline bench/baseline.json \
+            --budget bench/binary-size-budget.json --bin-dir .blood/bin --output bench/results
+
+[private]
 _bench-baseline profile label: _bench-build
     #!/usr/bin/env bash
     set -euo pipefail
@@ -717,7 +927,7 @@ _bench-baseline profile label: _bench-build
         "controller.main:zerodeckctl" \
         "release.main:zerodeck-release" \
         "installer.main:zerodeck-install" \
-        "cli.main:zerodeck" \
+        "zerodeck_cli.main:zerodeck" \
         "recover.main:zerodeck-recover" \
         "signer.main:zerodeck-signer"; do
         entry="${pair%%:*}"
@@ -729,6 +939,114 @@ _bench-baseline profile label: _bench-build
     done
     cat "${sizes}"
 
+# Publish a schema v2 benchmark summary into the orphan benchmarks checkout.
+# Writes/refreshes latest.json, results/<commit>.json and history.jsonl (one line per commit,
+# capped at the 100 newest); the workflow commits and pushes the checkout afterwards.
+[private]
+_bench-publish summary="bench/results/latest.json" publish_dir="benchmarks" dry_run="false":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    summary="{{ summary }}"
+    publish_dir="{{ publish_dir }}"
+    dry_run="{{ dry_run }}"
+    if [[ -d "${summary}" ]]; then
+        if [[ -f "${summary}/latest.json" ]]; then
+            summary="${summary}/latest.json"
+        else
+            echo "error: ${summary} has no latest.json; run summarize first" >&2
+            exit 1
+        fi
+    fi
+    [[ -f "${summary}" ]] || { echo "error: benchmark summary not found: ${summary}" >&2; exit 1; }
+    [[ -n "${publish_dir}" ]] || { echo "error: publish directory must not be empty" >&2; exit 1; }
+    mkdir -p "${publish_dir}"
+    summary_abs="$(cd "$(dirname "${summary}")" && pwd)/$(basename "${summary}")"
+    publish_abs="$(cd "${publish_dir}" && pwd)"
+    script="$(cat <<'PY'
+    import json
+    import os
+    import sys
+    from pathlib import Path
+
+    summary_path = Path(sys.argv[1])
+    publish_dir = Path(sys.argv[2])
+    dry_run = sys.argv[3] == "true"
+
+    raw = summary_path.read_text(encoding="utf-8")
+    summary = json.loads(raw)
+    if not isinstance(summary, dict):
+        raise SystemExit("error: benchmark summary must be a JSON object")
+    commit = summary.get("commit")
+    if not isinstance(commit, str) or len(commit) != 40 or any(c not in "0123456789abcdef" for c in commit):
+        raise SystemExit(f"error: benchmark summary has no 40-char lowercase hex commit: {commit!r}")
+    if summary.get("schema_version") != 2:
+        raise SystemExit(f"error: expected schema_version 2 summary, got {summary.get('schema_version')!r}")
+
+    latest_path = publish_dir / "latest.json"
+    result_path = publish_dir / "results" / f"{commit}.json"
+    history_path = publish_dir / "history.jsonl"
+    entry = json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
+    if "\n" in entry:
+        raise SystemExit("error: serialized history entry is not a single line")
+
+    entries = []
+    if history_path.is_file():
+        for number, line in enumerate(history_path.read_text(encoding="utf-8").splitlines(), 1):
+            if not line.strip():
+                continue
+            try:
+                parsed = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise SystemExit(f"error: {history_path}:{number} is not valid JSON: {exc}")
+            if isinstance(parsed, dict) and parsed.get("commit") == commit:
+                continue
+            entries.append(line)
+    entries.append(entry)
+    entries = entries[-100:]
+    history_text = "\n".join(entries) + "\n"
+
+    if dry_run:
+        print(f"would publish {commit}: {latest_path}, {result_path}, {history_path} ({len(entries)} history entries)")
+        raise SystemExit(0)
+
+    def write_atomic(path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+
+    body = raw if raw.endswith("\n") else raw + "\n"
+    write_atomic(latest_path, body)
+    write_atomic(result_path, body)
+    write_atomic(history_path, history_text)
+    print(f"published {commit}: {latest_path}, {result_path}, {history_path} ({len(entries)} history entries)")
+    PY
+    )"
+    if [[ "{{ native }}" == "true" ]]; then
+        python3 -c "${script}" "${summary_abs}" "${publish_abs}" "${dry_run}"
+        exit 0
+    fi
+    docker_args=(--rm --user "${DEV_UID}:${DEV_GID}"
+        -e HOME=/home/dev -e PYTHONDONTWRITEBYTECODE=1
+        -v "$PWD:/workspace" -w /workspace)
+    prefix="${PWD}/"
+    container_summary="${summary_abs}"
+    if [[ "${summary_abs}" == "${PWD}"/* ]]; then
+        container_summary="/workspace/${summary_abs#"${prefix}"}"
+    else
+        docker_args+=(-v "${summary_abs}:${summary_abs}:ro")
+    fi
+    container_publish="${publish_abs}"
+    if [[ "${publish_abs}" == "${PWD}" ]]; then
+        container_publish="/workspace"
+    elif [[ "${publish_abs}" == "${PWD}"/* ]]; then
+        container_publish="/workspace/${publish_abs#"${prefix}"}"
+    else
+        docker_args+=(-v "${publish_abs}:${publish_abs}")
+    fi
+    exec docker run "${docker_args[@]}" "{{ blood_image }}" \
+        python3 -c "${script}" "${container_summary}" "${container_publish}" "${dry_run}"
+
 [private]
 _test-release-package archive:
     bash deploy/update/tests/release.sh "{{ archive }}"
@@ -738,6 +1056,11 @@ _test-release-package archive:
 _check-runtime tag image:
     #!/usr/bin/env bash
     set -euo pipefail
+    maps="$(docker run --rm --entrypoint find "{{ image }}" /opt/zerodeck/frontend -type f -name '*.js.map' -print)"
+    if [[ -n "${maps}" ]]; then
+        echo "unexpected source maps in /opt/zerodeck/frontend: ${maps}" >&2
+        exit 1
+    fi
     base="http://127.0.0.1:${ZERODECK_PORT:-1337}"
     expected="${ZERODECK_EXPECTED_BUILD_ID:?set ZERODECK_EXPECTED_BUILD_ID to the build id embedded in the image}"
     # A disposable home writable by the image's own unprivileged user. A checkout directory owned by
@@ -906,11 +1229,27 @@ _check-runtime tag image:
 # ─── Implementations (run where the public recipe decided: container or native) ─────────────────
 
 [private]
-_check: _blood-lint _blood-test _dto-check _blood-build _release-security-check _py-lint _py-test _deps _fe-lint _fe-build _fe-build-e2e _fe-test _website-lint _website-check _website-build _website-test _release-script-checks
+_check: _blood-lint _blood-test _dto-check _blood-build _release-security-check _docs-links _py-lint _py-test _deps _fe-lint _fe-fmt-check _fe-build _fe-build-e2e _fe-test _website-lint _website-check _website-test _release-script-checks
 
 [private]
 _fmt: _deps
-    pnpm exec biome format --write frontend website
+    pnpm --dir frontend format
+    pnpm exec biome format --write website
+
+[private]
+_shellcheck:
+    docker run --rm -v "$PWD:/repo:ro" -w /repo {{ shellcheck_image }} \
+        -x -P scripts -f gcc \
+        scripts/dev scripts/dev.sh scripts/lib/*.sh scripts/tests/website-smoke.sh tools/*.sh \
+        deploy/update/install.sh deploy/update/uninstall.sh deploy/update/tests/*.sh
+
+[private]
+_check-repo-rules:
+    {{ dev }} bash -c 'python3 tools/check-repo-rules.py && python3 tools/test-check-repo-rules.py'
+
+[private]
+_audit-deps:
+    pnpm audit --prod --audit-level=high
 
 [private]
 _dev-smoke:
@@ -929,9 +1268,9 @@ _blood-build-policy:
 [private]
 _blood-test: _blood-build-policy
     {{ blood }} ./.blood/bin/zerodeck-policy test-gate --engine native
-    # `blood test --engine vm` across the whole workspace refuses the 277 host-effect tests and
-    # 4 tests that hit Blood's 64 MiB VM byte cap (exit 2). `BLOOD_TEST_VM=1` runs the VM
-    # lane for pure tests while keeping host-effect/native-only tests executed instead of refused.
+    # `blood test --engine vm` across the whole workspace refuses host-effect tests and tests
+    # above Blood's 64 MiB VM byte cap (exit 2). `BLOOD_TEST_VM=1` makes test-gate select pure
+    # packages (caps: [] / test_caps: [] / no FFI) and invoke `blood test --engine vm` explicitly.
     {{ blood }} env BLOOD_TEST_VM=1 ./.blood/bin/zerodeck-policy test-gate
 
 [private]
@@ -1105,6 +1444,15 @@ _py-lint:
     fi
 
 [private]
+_graph *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ blood }} blood pkg fetch >&2
+    {{ blood }} mkdir -p .blood/bin >&2
+    {{ blood }} blood build policy.main -o .blood/bin/zerodeck-policy >&2
+    {{ blood }} ./.blood/bin/zerodeck-policy graph --json {{ args }}
+
+[private]
 _policy-check: _blood-build-release _blood-build-policy
     {{ blood }} ./.blood/bin/zerodeck-policy graph
     {{ blood }} ./.blood/bin/zerodeck-policy license
@@ -1152,6 +1500,37 @@ _toolchain-sync: _blood-build-release
     else
         expect "Dockerfile blood Ubuntu base vs tools/blood/Dockerfile" "${ubuntu_main}" "${ubuntu_blood}"
     fi
+    # `gh` pins live in both Dockerfiles (dev image and Blood release stage); keep them in sync.
+    gh_version_main="$(sed -n 's/^ARG GH_VERSION=//p' Dockerfile | head -n1)"
+    gh_version_blood="$(sed -n 's/^ARG GH_VERSION=//p' tools/blood/Dockerfile | head -n1)"
+    gh_amd64_main="$(sed -n 's/^ARG GH_SHA256_AMD64=//p' Dockerfile | head -n1)"
+    gh_amd64_blood="$(sed -n 's/^ARG GH_SHA256_AMD64=//p' tools/blood/Dockerfile | head -n1)"
+    gh_arm64_main="$(sed -n 's/^ARG GH_SHA256_ARM64=//p' Dockerfile | head -n1)"
+    gh_arm64_blood="$(sed -n 's/^ARG GH_SHA256_ARM64=//p' tools/blood/Dockerfile | head -n1)"
+    if [[ -z "${gh_version_main}" || -z "${gh_version_blood}" ]]; then
+        echo "error: Dockerfiles must declare ARG GH_VERSION" >&2
+        fail=1
+    else
+        expect "GH_VERSION Dockerfile vs tools/blood/Dockerfile" "${gh_version_main}" "${gh_version_blood}"
+    fi
+    if [[ -z "${gh_amd64_main}" || -z "${gh_amd64_blood}" ]]; then
+        echo "error: Dockerfiles must declare ARG GH_SHA256_AMD64" >&2
+        fail=1
+    else
+        expect "GH_SHA256_AMD64 Dockerfile vs tools/blood/Dockerfile" "${gh_amd64_main}" "${gh_amd64_blood}"
+    fi
+    if [[ -z "${gh_arm64_main}" || -z "${gh_arm64_blood}" ]]; then
+        echo "error: Dockerfiles must declare ARG GH_SHA256_ARM64" >&2
+        fail=1
+    else
+        expect "GH_SHA256_ARM64 Dockerfile vs tools/blood/Dockerfile" "${gh_arm64_main}" "${gh_arm64_blood}"
+    fi
+    for gh_sha in "${gh_amd64_main}" "${gh_arm64_main}"; do
+        if [[ ! "${gh_sha}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "error: Dockerfile has an invalid gh SHA-256 digest: ${gh_sha}" >&2
+            fail=1
+        fi
+    done
     pnpm="$(sed -n 's/.*"packageManager": "pnpm@\([^"]*\)".*/\1/p' package.json)"
     expect "Dockerfile pnpm vs package.json packageManager" "${pnpm}" \
         $(grep -oE 'pnpm@[0-9][0-9.]*' Dockerfile | cut -d@ -f2) \
@@ -1161,6 +1540,29 @@ _toolchain-sync: _blood-build-release
     playwright="$(sed -n 's/^ARG PLAYWRIGHT_VERSION=//p' Dockerfile)"
     expect "website @playwright/test catalog vs Dockerfile PLAYWRIGHT_VERSION" "${playwright}" \
         "$(sed -n 's/^  "@playwright\/test": \^//p' pnpm-workspace.yaml)"
+    # Pagefind standalone indexer pin: tools/website-assets/pagefind.env is the source for the
+    # Dockerfile toolchain ARGs and the user-space fallback in tools/website-assets/pagefind.sh.
+    pagefind_env="tools/website-assets/pagefind.env"
+    if [[ ! -f "${pagefind_env}" ]]; then
+        echo "error: missing ${pagefind_env}" >&2
+        fail=1
+    else
+        pagefind_version="$(sed -n 's/^PAGEFIND_VERSION=//p' "${pagefind_env}" | head -n1)"
+        pagefind_amd64="$(sed -n 's/^PAGEFIND_SHA256_AMD64=//p' "${pagefind_env}" | head -n1)"
+        pagefind_arm64="$(sed -n 's/^PAGEFIND_SHA256_ARM64=//p' "${pagefind_env}" | head -n1)"
+        expect "Dockerfile PAGEFIND_VERSION vs ${pagefind_env}" "${pagefind_version}" \
+            "$(sed -n 's/^ARG PAGEFIND_VERSION=//p' Dockerfile | head -n1)"
+        expect "Dockerfile PAGEFIND_SHA256_AMD64 vs ${pagefind_env}" "${pagefind_amd64}" \
+            "$(sed -n 's/^ARG PAGEFIND_SHA256_AMD64=//p' Dockerfile | head -n1)"
+        expect "Dockerfile PAGEFIND_SHA256_ARM64 vs ${pagefind_env}" "${pagefind_arm64}" \
+            "$(sed -n 's/^ARG PAGEFIND_SHA256_ARM64=//p' Dockerfile | head -n1)"
+        for digest in "${pagefind_amd64}" "${pagefind_arm64}"; do
+            if [[ ! "${digest}" =~ ^[0-9a-f]{64}$ ]]; then
+                echo "error: ${pagefind_env} has an invalid Pagefind SHA-256 digest: ${digest}" >&2
+                fail=1
+            fi
+        done
+    fi
     # Node.js tarball pin: tools/node-toolchain.env is the source for `scripts/dev` user-space
     # downloads and must match the ARGs checked by the frontend-build stage.
     node_env="tools/node-toolchain.env"
@@ -1215,7 +1617,7 @@ _toolchain-sync: _blood-build-release
             fi
         done < <(sed -nE 's/^FROM[[:space:]]+([^[:space:]]+).*/\1/p' "${df}")
     done
-    [[ "${fail}" -eq 0 ]] && echo "toolchain pins in sync (blood ${blood}, pnpm ${pnpm}, node ${node_version:-missing}, ${ubuntu_main})"
+    [[ "${fail}" -eq 0 ]] && echo "toolchain pins in sync (blood ${blood}, pnpm ${pnpm}, node ${node_version:-missing}, pagefind ${pagefind_version:-missing}, ${ubuntu_main})"
     exit "${fail}"
 
 [private]
@@ -1224,32 +1626,47 @@ _deps:
 
 [private]
 _fe-deps-filtered:
-    pnpm install --frozen-lockfile --filter @zerodeck/frontend... --filter ".>@biomejs/biome" --config.confirmModulesPurge=false
+    pnpm install --frozen-lockfile --filter @zerodeck/frontend... --config.confirmModulesPurge=false
 
 [private]
 _website-deps:
-    if [[ "${ZERODECK_DEPS_READY:-0}" != "1" ]]; then pnpm install --frozen-lockfile --filter @zerodeck/website... --filter ".>@biomejs/biome" --config.confirmModulesPurge=false; fi
+    if [[ "${ZERODECK_DEPS_READY:-0}" != "1" ]]; then pnpm install --frozen-lockfile --filter zerodeck --filter ".>@biomejs/biome" --config.confirmModulesPurge=false; fi
 
 [private]
-_fe-lint:
+_fe-knip:
+    pnpm --dir frontend unused
+
+[private]
+_fe-arch:
+    pnpm --dir frontend arch
+
+[private]
+_fe-governance: _fe-knip _fe-arch
+
+[private]
+_fe-lint: _fe-governance
     pnpm --dir frontend lint
     pnpm --dir frontend typecheck
 
 [private]
+_fe-fmt-check:
+    pnpm --dir frontend format:check
+
+[private]
 _website-lint:
-    pnpm --dir website lint
+    pnpm exec biome check website
 
 [private]
-_website-check:
-    pnpm --dir website check
-
-[private]
-_website-build:
-    pnpm --dir website build
+_website-check: _website-blood-build _website-blood-search _website-blood-check-dist _website-blood-probe
 
 [private]
 _website-test:
-    pnpm --dir website test
+    node --test website/tests/dist.test.ts website/tests/brand.test.ts
+    pnpm exec playwright test --config website/playwright.config.ts
+
+[private]
+_website-smoke:
+    bash scripts/tests/website-smoke.sh
 
 [private]
 _fe-build:
@@ -1266,7 +1683,7 @@ _browser-smoke base: _bench-build
 
 [private]
 _fe-test:
-    node --test frontend/tests/
+    pnpm --dir frontend test
 
 [private]
 _qam-probe *args:

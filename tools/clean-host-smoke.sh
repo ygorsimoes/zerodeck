@@ -49,6 +49,7 @@ mkdir -p \
   "${WORK}/bin-blood-old"
 
 # Docker CLI present but the daemon socket is unreachable.
+# shellcheck disable=SC2016 # Stub body expands variables when executed, not when written.
 write_stub "${WORK}/bin-docker-down/docker" '#!/bin/sh
 case "${1:-}" in
   info)
@@ -66,6 +67,7 @@ case "${1:-}" in
 esac'
 
 # Docker CLI present but the current user cannot access the daemon socket.
+# shellcheck disable=SC2016 # Stub body expands variables when executed, not when written.
 write_stub "${WORK}/bin-docker-denied/docker" '#!/bin/sh
 case "${1:-}" in
   info)
@@ -82,10 +84,11 @@ case "${1:-}" in
     ;;
 esac'
 
-# Host Blood present, but not the pinned version from tools/blood/toolchain.env.
+# Host Blood present, but never the pinned version from tools/blood/toolchain.env.
+# shellcheck disable=SC2016 # Stub body expands variables when executed, not when written.
 write_stub "${WORK}/bin-blood-old/blood" '#!/bin/sh
 if [ "${1:-}" = "--version" ]; then
-  echo "blood 0.0.24 (store vintage #00000000)"
+  echo "blood 0.0.0-old (fixture)"
   exit 0
 fi
 echo "blood stub: $*" >&2
@@ -168,12 +171,14 @@ expect_absent() {
 write_bootstrap_stubs() {
   local dir="$1" with_blood="$2" with_xz="$3"
   mkdir -p "${dir}"
+  # shellcheck disable=SC2016 # Stub body expands variables when executed, not when written.
   write_stub "${dir}/clang" '#!/bin/sh
 if [ "${1:-}" = "--version" ]; then echo "clang version 18.0.0"; exit 0; fi
 exit 0'
   write_stub "${dir}/ld.lld" '#!/bin/sh
 echo "LLD 18.0.0"
 exit 0'
+  # shellcheck disable=SC2016 # Stub body expands variables when executed, not when written.
   write_stub "${dir}/python3" '#!/bin/sh
 case "${1:-}" in
   --version) echo "Python 3.11.0" ;;
@@ -183,23 +188,23 @@ esac'
   write_stub "${dir}/git" '#!/bin/sh
 exit 0'
   if [[ "${with_blood}" == "1" ]]; then
-    write_stub "${dir}/blood" '#!/bin/sh
-if [ "${1:-}" = "--version" ]; then echo "blood 0.0.28 (fixture)"; exit 0; fi
-if [ "${1:-}" = "pkg" ]; then exit 0; fi
-if [ "${1:-}" = "build" ]; then
+    write_stub "${dir}/blood" "#!/bin/sh
+if [ \"\${1:-}\" = \"--version\" ]; then echo \"blood ${BLOOD_VERSION} (fixture)\"; exit 0; fi
+if [ \"\${1:-}\" = \"pkg\" ]; then exit 0; fi
+if [ \"\${1:-}\" = \"build\" ]; then
   shift
-  while [ $# -gt 0 ]; do
-    if [ "$1" = "-o" ]; then
+  while [ \$# -gt 0 ]; do
+    if [ \"\$1\" = \"-o\" ]; then
       shift
-      mkdir -p "$(dirname "$1")"
-      printf "#!/bin/sh\nexit 0\n" > "$1"
-      chmod 0755 "$1"
+      mkdir -p \"\$(dirname \"\$1\")\"
+      printf \"#!/bin/sh\\\\nexit 0\\\\n\" > \"\$1\"
+      chmod 0755 \"\$1\"
     fi
     shift
   done
   exit 0
 fi
-exit 0'
+exit 0"
   fi
   if [[ "${with_xz}" == "1" ]]; then
     write_stub "${dir}/xz" '#!/bin/sh
@@ -246,6 +251,38 @@ if [[ "${MODE}" == "bootstrap" ]]; then
     fail "corrupted Node.js tarball populated the user-space install"
   fi
   pass "corrupted Node.js tarball left the user-space install empty"
+
+  # Missing host Blood with corrupted Blood and Node tarballs: bootstrap must fail closed on the
+  # Blood digest before the corrupted Node.js tarball or any /downloads permission error.
+  write_bootstrap_stubs "${WORK}/bin-no-blood" 0 1
+  EXTRA_ENV=(
+    "ZERODECK_BLOOD_TARBALL=${WORK}/corrupt-blood.tar.gz"
+    "ZERODECK_NODE_TARBALL=${WORK}/corrupt-node.tar.xz"
+  )
+  run_dev bootstrap-missing-blood-digest "${WORK}/bin-no-blood" \
+    bootstrap --native --build-only --yes --no-demo-plugin \
+    --home "${WORK}/home-bootstrap-missing-blood-digest/dev-home" --port 19337
+  expect_nonzero "missing host Blood with corrupted tarballs fails closed"
+  expect_contains "SHA-256 verification failed for Blood" "missing host Blood reports the Blood digest mismatch first"
+  expect_absent "SHA-256 verification failed for Node.js" "missing host Blood fails before the corrupted Node.js tarball"
+  expect_absent "cannot create download directory /downloads" "missing host Blood never falls back to /downloads"
+  expect_absent "Permission denied" "missing host Blood reports no raw permission error"
+  pass "missing host Blood failed on the Blood digest before the Node tarball"
+
+  # Without a local Blood tarball and with no network, the download fails after creating the
+  # downloads directory under the resolved user cache (never /downloads).
+  EXTRA_ENV=("ZERODECK_NODE_TARBALL=${WORK}/corrupt-node.tar.xz")
+  run_dev bootstrap-missing-blood-download "${WORK}/bin-no-blood" \
+    bootstrap --native --build-only --yes --no-demo-plugin \
+    --home "${WORK}/home-bootstrap-missing-blood-download/dev-home" --port 19337
+  expect_nonzero "missing host Blood without network fails closed"
+  expect_absent "cannot create download directory /downloads" "missing host Blood download never targets /downloads"
+  expect_absent "Permission denied" "missing host Blood download reports no raw permission error"
+  expect_contains "failed to download" "missing host Blood reports the failed pinned download"
+  if [[ ! -d "${WORK}/home-bootstrap-missing-blood-download/.cache/blood/downloads" ]]; then
+    fail "missing host Blood did not create downloads under the resolved Blood cache"
+  fi
+  pass "missing host Blood resolved CACHE_HOST for the downloads directory"
 
   # Missing xz is preflighted before any Node.js download or checksum work.
   write_bootstrap_stubs "${WORK}/bin-host-no-xz" 1 0
@@ -370,7 +407,7 @@ expect_contains "next:" "--docker missing CLI prints a next step"
 # 3. Host Blood wrong version is distinguished from no Blood.
 run_dev wrong-blood "${WORK}/bin-blood-old" --native --home "${WORK}/home-wrong/dev-home" --no-frontend --no-demo-plugin --port 19337
 expect_nonzero "wrong host Blood version fails"
-expect_ci_contains '0\.0\.24|version' "wrong Blood diagnostic names the version"
+expect_ci_contains '0\.0\.0-old|version' "wrong Blood diagnostic names the version"
 expect_ci_contains "${BLOOD_VERSION_RE}" "wrong Blood diagnostic names the pinned version"
 expect_contains "next:" "wrong Blood diagnostic prints a next step"
 

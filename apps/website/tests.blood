@@ -1,0 +1,1104 @@
+/// Tests for the `website` static-site builder and docs pipeline.
+namespace website
+
+priv fn test_join(root: str, rel: str) -> str {
+    join_path(root.clone(), rel.clone())
+}
+
+priv fn test_write_file(root: str, rel: str, content: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let abs: str = test_join(root.clone(), rel)
+    std.sys.Fs.make_dir_all(path_parent(abs.clone()))?
+    std.sys.Fs.write(abs, std.bytes.of_str(content))?
+}
+
+priv fn test_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn check_emitted_asset_links(html: str, out_dir: str) -> u64 needs { std.sys.Fs } {
+    let prefix: str = "/zerodeck/assets/"
+    let found: u64 = 0u64
+    let from: u64 = 0u64
+    loop {
+        match find_sub(html.clone(), prefix.clone(), from) {
+            .Some(pos) => {
+                let start: u64 = pos + prefix.len()
+                let end: u64 = start
+                while end < html.len() {
+                    let b: u8 = html.byte(end)
+                    if b == 34u8 || b == 39u8 || b == 60u8 || b == 62u8 || b == 32u8 || b == 41u8 {
+                        break
+                    }
+                    end += 1u64
+                }
+                let asset_rel: str = html[start..end].clone()
+                assert asset_rel.len() > 0u64
+                assert test_exists("${out_dir}/assets/${asset_rel}")
+                found += 1u64
+                from = end
+            }
+            .None => break,
+        }
+    }
+    found
+}
+
+priv fn find_stylesheet_url(html: str) -> Option<str> {
+    let marker: str = "rel=\"stylesheet\" href=\""
+    match find_sub(html.clone(), marker.clone(), 0u64) {
+        .Some(pos) => {
+            let start: u64 = pos + marker.len()
+            let end: u64 = start
+            while end < html.len() && html.byte(end) != 34u8 {
+                end += 1u64
+            }
+            .Some(html[start..end].clone())
+        }
+        .None => .None,
+    }
+}
+
+priv fn find_search_script_url(html: str) -> Option<str> {
+    let marker: str = "data-zd-search-script=\""
+    match find_sub(html.clone(), marker.clone(), 0u64) {
+        .Some(pos) => {
+            let start: u64 = pos + marker.len()
+            let end: u64 = start
+            while end < html.len() && html.byte(end) != 34u8 {
+                end += 1u64
+            }
+            .Some(html[start..end].clone())
+        }
+        .None => .None,
+    }
+}
+
+priv fn dir_has_asset(dir: str, prefix: str, suffix: str) -> bool needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    for entry in entries {
+        if entry.name.starts_with(prefix.clone()) && entry.name.ends_with(suffix.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+struct RawHtmlCase {
+    input: str,
+    forbidden: str,
+    present: str,
+}
+
+priv fn create_links_fixture(root: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    test_write_file(root.clone(), "CONTRIBUTING.md", "# Contributing\n")?
+    test_write_file(root.clone(), "SECURITY.md", "# Security\n")?
+    test_write_file(root.clone(), "AGENTS.md", "# Agents\n")?
+    test_write_file(root.clone(), "LICENSE", "MIT\n")?
+    test_write_file(root.clone(), "deploy/update/RELEASE.md", "# Release\n")?
+    test_write_file(root.clone(), "deploy/update/README.md", "# Manual\n")?
+    test_write_file(root.clone(), "docs/README.md", "# Docs\n")?
+    test_write_file(root.clone(), "docs/architecture/adr/README.md", "# ADR index\n")?
+    test_write_file(root.clone(), "docs/assets/logo.svg", "<svg/>")?
+}
+
+priv fn remark_manifest() -> Vec<ManifestEntry> {
+    let manifest: Vec<ManifestEntry> = []
+    manifest.push(ManifestEntry {
+        source: "docs/README.md".clone(),
+        generated: "index.md".clone(),
+        slug: "".clone(),
+    })
+    manifest.push(ManifestEntry {
+        source: "CONTRIBUTING.md".clone(),
+        generated: "contributing.md".clone(),
+        slug: "contributing".clone(),
+    })
+    manifest.push(ManifestEntry {
+        source: "SECURITY.md".clone(),
+        generated: "security.md".clone(),
+        slug: "security".clone(),
+    })
+    manifest.push(ManifestEntry {
+        source: "deploy/update/RELEASE.md".clone(),
+        generated: "release.md".clone(),
+        slug: "release".clone(),
+    })
+    manifest.push(ManifestEntry {
+        source: "docs/architecture/adr/README.md".clone(),
+        generated: "architecture/adr/index.md".clone(),
+        slug: "architecture/adr".clone(),
+    })
+    manifest
+}
+
+priv fn expect_link(
+    url: str,
+    source: str,
+    manifest: [ManifestEntry],
+    root: str,
+) -> str needs { std.sys.Fs } fails { WebsiteError } {
+    resolve_relative_link(url, source, manifest, root, "/zerodeck")?
+}
+
+test "remark links resolve published docs relative to canonical source with base and anchors" {
+    provide { std.sys.MemFs } {
+        let root: str = "/zc-links-a"
+        create_links_fixture(root.clone())?
+        let manifest: Vec<ManifestEntry> = remark_manifest()
+        assert expect_link("../CONTRIBUTING.md", "docs/README.md", manifest.view_of(), root.clone())? == "/zerodeck/docs/contributing/"
+        assert expect_link("../SECURITY.md#report-a-vulnerability", "docs/README.md", manifest.view_of(), root.clone())? == "/zerodeck/docs/security/#report-a-vulnerability"
+        assert expect_link("../deploy/update/RELEASE.md", "docs/README.md", manifest.view_of(), root.clone())? == "/zerodeck/docs/release/"
+        assert expect_link("architecture/adr/README.md", "docs/README.md", manifest.view_of(), root.clone())? == "/zerodeck/docs/architecture/adr/"
+        assert expect_link("../../../deploy/update/RELEASE.md", "docs/architecture/adr/README.md", manifest.view_of(), root.clone())? == "/zerodeck/docs/release/"
+        assert expect_link("../../README.md", "docs/architecture/adr/README.md", manifest.view_of(), root.clone())? == "/zerodeck/docs/"
+        assert expect_link("assets/logo.svg", "docs/README.md", manifest.view_of(), root.clone())? == "/zerodeck/docs/assets/logo.svg"
+    }
+}
+
+test "remark links send non-published repo files to GitHub blob and tree URLs" {
+    provide { std.sys.MemFs } {
+        let root: str = "/zc-links-b"
+        create_links_fixture(root.clone())?
+        let manifest: Vec<ManifestEntry> = remark_manifest()
+        assert expect_link("../AGENTS.md", "docs/README.md", manifest.view_of(), root.clone())? == "https://github.com/ygorsimoes/zerodeck/blob/main/AGENTS.md"
+        assert expect_link("../deploy/update/README.md", "docs/README.md", manifest.view_of(), root.clone())? == "https://github.com/ygorsimoes/zerodeck/blob/main/deploy/update/README.md"
+        assert expect_link("../docs/architecture", "docs/README.md", manifest.view_of(), root.clone())? == "https://github.com/ygorsimoes/zerodeck/tree/main/docs/architecture"
+        assert expect_link("../CONTRIBUTING.md", "docs/README.md", manifest.view_of(), root.clone())? == "/zerodeck/docs/contributing/"
+    }
+}
+
+test "remark links fail on unknown internal markdown links and preserve external URLs" {
+    provide { std.sys.MemFs } {
+        let root: str = "/zc-links-c"
+        create_links_fixture(root.clone())?
+        let manifest: Vec<ManifestEntry> = remark_manifest()
+        let missing: Result<str, WebsiteError> = try {
+            .Ok(expect_link("missing.md", "docs/README.md", manifest.view_of(), root.clone())?)
+        } catch {
+            e => .Err(e),
+        }
+        match missing {
+            .Ok(_) => assert false,
+            .Err(e) => assert WebsiteError.message(e).contains("Unknown markdown link \"missing.md\""),
+        }
+        let missing2: Result<str, WebsiteError> = try {
+            .Ok(expect_link("../NOPE.md", "docs/README.md", manifest.view_of(), root.clone())?)
+        } catch {
+            e => .Err(e),
+        }
+        match missing2 {
+            .Ok(_) => assert false,
+            .Err(e) => assert WebsiteError.message(e).contains("Unknown markdown link"),
+        }
+        assert expect_link("https://example.com/docs.md", "docs/README.md", manifest.view_of(), root.clone())? == "https://example.com/docs.md"
+        assert expect_link("#section", "docs/README.md", manifest.view_of(), root.clone())? == "#section"
+        assert expect_link("/zerodeck/docs/", "docs/README.md", manifest.view_of(), root.clone())? == "/zerodeck/docs/"
+    }
+}
+
+test "remark links rewrite link, image and raw HTML destinations" {
+    provide { std.sys.MemFs } {
+        let root: str = "/zc-links-d"
+        create_links_fixture(root.clone())?
+        let manifest: Vec<ManifestEntry> = remark_manifest()
+        let raw: str = rewrite_raw_html(
+            "<img src=\"assets/logo.svg\"><a href=\"../AGENTS.md\">Agents</a>",
+            "docs/README.md",
+            manifest.view_of(),
+            root.clone(),
+            "/zerodeck",
+        )?
+        assert raw == "<img src=\"/zerodeck/docs/assets/logo.svg\"><a href=\"https://github.com/ygorsimoes/zerodeck/blob/main/AGENTS.md\">Agents</a>"
+
+        let markdown: str = "[Contributing](../CONTRIBUTING.md#start)\n\n![logo](assets/logo.svg)\n"
+        let rendered: RenderedDoc = render_markdown(
+            markdown,
+            "docs/README.md",
+            "",
+            manifest.view_of(),
+            root.clone(),
+            "/zerodeck",
+        )?
+        assert rendered.html.contains("href=\"/zerodeck/docs/contributing/#start\"")
+        assert rendered.html.contains("src=\"/zerodeck/docs/assets/logo.svg\"")
+    }
+}
+
+test "raw HTML blocks render sanitized markup and rewrite relative links" {
+    provide { std.sys.MemFs } {
+        let root: str = "/zc-raw-html"
+        create_links_fixture(root.clone())?
+        let manifest: Vec<ManifestEntry> = remark_manifest()
+        let markdown: str = "<div align=\"center\">\n\n<img src=\"assets/logo.svg\" alt=\"ZeroDeck\" width=\"88\" onerror=\"alert(1)\" />\n\n<script>alert(1)</script>\n\n<a href=\"javascript:alert(1)\">bad</a>\n\n<a href=\"../AGENTS.md\" onclick=\"alert(1)\">Agents</a>\n\n<img src=\"data:text/html;base64,AAAA\" alt=\"bad\">\n\n<img src=\"data:image/png;base64,AAAA\" alt=\"ok\">\n\nPress <kbd>Ctrl</kbd> now.\n\n</div>\n"
+        let rendered: RenderedDoc = render_markdown(
+            markdown,
+            "docs/README.md",
+            "",
+            manifest.view_of(),
+            root.clone(),
+            "/zerodeck",
+        )?
+        assert rendered.html.contains("<div align=\"center\">")
+        assert rendered.html.contains("<img src=\"/zerodeck/docs/assets/logo.svg\" alt=\"ZeroDeck\" width=\"88\">")
+        assert rendered.html.contains("<a>bad</a>")
+        assert rendered.html.contains("<a href=\"https://github.com/ygorsimoes/zerodeck/blob/main/AGENTS.md\">Agents</a>")
+        assert rendered.html.contains("<img src=\"data:image/png;base64,AAAA\" alt=\"ok\">")
+        assert rendered.html.contains("<kbd>Ctrl</kbd>")
+        assert rendered.html.contains("</div>")
+        assert !rendered.html.contains("<script")
+        assert !rendered.html.contains("alert(1)")
+        assert !rendered.html.contains("javascript:")
+        assert !rendered.html.contains("data:text")
+        assert !rendered.html.contains("onerror")
+        assert !rendered.html.contains("onclick")
+    }
+}
+
+test "raw HTML sanitizer rejects obfuscated schemes, unsafe data images and escaping vectors" {
+    provide { std.sys.MemFs } {
+        let root: str = "/zc-raw-vectors"
+        create_links_fixture(root.clone())?
+        let manifest: Vec<ManifestEntry> = remark_manifest()
+        let cases: Vec<RawHtmlCase> = []
+        cases.push(RawHtmlCase {
+            input: "<p>SAFE_VB</p><a href=\"vbscript:msgbox(1)\">bad</a>".clone(),
+            forbidden: "vbscript:".clone(),
+            present: "<a>bad</a>".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<p>SAFE_CASE</p><a href=\"JaVaScRiPt:alert(1)\">bad</a>".clone(),
+            forbidden: "alert(1)".clone(),
+            present: "<p>SAFE_CASE</p>".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<p>SAFE_TAB</p><a href=\"java\tscript:alert(1)\">bad</a>".clone(),
+            forbidden: "alert(1)".clone(),
+            present: "<p>SAFE_TAB</p>".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<p>SAFE_NL</p><a href=\"java\nscript:alert(1)\">bad</a>".clone(),
+            forbidden: "alert(1)".clone(),
+            present: "<p>SAFE_NL</p>".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<p>SAFE_FILE</p><a href=\"file:///etc/passwd\">bad</a>".clone(),
+            forbidden: "file:".clone(),
+            present: "<p>SAFE_FILE</p>".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<p>SAFE_SVG</p><img src=\"data:image/svg+xml;base64,PHN2Zz4=\" alt=\"svg\">".clone(),
+            forbidden: "svg+xml".clone(),
+            present: "<img alt=\"svg\">".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<p>SAFE_SVG2</p><img src=\"DATA:IMAGE/SVG+XML;base64,PHN2Zz4=\" alt=\"svg2\">".clone(),
+            forbidden: "SVG+XML".clone(),
+            present: "<img alt=\"svg2\">".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<p>SAFE_UNCLOSED</p><div><span".clone(),
+            forbidden: "<span".clone(),
+            present: "&lt;span".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "SAFE_COMMENT<!-- UNTERMINATED_SECRET".clone(),
+            forbidden: "UNTERMINATED_SECRET".clone(),
+            present: "SAFE_COMMENT".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<p>SAFE_IFRAME</p><iframe src=\"x\">iframe-secret</iframe>".clone(),
+            forbidden: "iframe".clone(),
+            present: "SAFE_IFRAME".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<p>SAFE_OBJECT</p><object data=\"x\">object-secret</object>".clone(),
+            forbidden: "object".clone(),
+            present: "SAFE_OBJECT".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<p>SAFE_EMBED</p><embed src=\"x\">embed-secret</embed>".clone(),
+            forbidden: "embed".clone(),
+            present: "SAFE_EMBED".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<p>SAFE_TEMPLATE</p><template><p>template-secret</p></template>".clone(),
+            forbidden: "template".clone(),
+            present: "SAFE_TEMPLATE".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<p>SAFE_SCRIPT</p><script>script-secret".clone(),
+            forbidden: "script-secret".clone(),
+            present: "SAFE_SCRIPT".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<p>SAFE_STYLE</p><div style=\"background:url(javascript:alert(1))\">ok</div>".clone(),
+            forbidden: "style".clone(),
+            present: "<div>ok</div>".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<div title='say \"hi\" <bad> & ok'>SAFE_ATTR</div>".clone(),
+            forbidden: "<bad>".clone(),
+            present: "title=\"say &quot;hi&quot; &lt;bad&gt; &amp; ok\"".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<div title=\"&#x3c;script&#x3e;\">SAFE_ENTITY</div>".clone(),
+            forbidden: "<script".clone(),
+            present: "title=\"&amp;#x3c;script&amp;#x3e;\"".clone(),
+        })
+        for case in cases {
+            let html: str = rewrite_raw_html(
+                case.input.clone(),
+                "docs/README.md".clone(),
+                manifest.view_of(),
+                root.clone(),
+                "/zerodeck".clone(),
+            )?
+            assert !html.contains(case.forbidden.clone())
+            assert html.contains(case.present.clone())
+        }
+    }
+}
+
+test "build-from-main command clones main and runs the checked-in dev script" {
+    provide { std.sys.SystemFs } {
+        let cmd: str = build_from_main_command()
+        assert cmd.contains("git clone https://github.com/ygorsimoes/zerodeck.git\n")
+        assert cmd.contains("\ncd zerodeck\n")
+        assert cmd.contains("\n./scripts/dev")
+        assert !cmd.contains("releases/")
+        assert dev_script_url() == "https://github.com/ygorsimoes/zerodeck/blob/main/scripts/dev"
+        assert repo_url() == "https://github.com/ygorsimoes/zerodeck.git"
+        let st = std.sys.Fs.stat("scripts/dev")?
+        assert st.kind is .File
+        assert (st.mode.to_u32() & 0o111u32) != 0u32
+    }
+}
+
+priv fn write_build_fixture(root: str, quickstart_heading: bool) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    test_write_file(root.clone(), "docs/assets/logo.svg", "<svg/>")?
+    test_write_file(root.clone(), "docs/assets/favicon-32x32.png", "png32")?
+    test_write_file(root.clone(), "docs/assets/apple-touch-icon.png", "apple")?
+    test_write_file(root.clone(), "docs/assets/og-image.png", "og")?
+    test_write_file(root.clone(), "docs/assets/banner-dark.svg", "<svg id=\"dark\"/>")?
+    test_write_file(root.clone(), "docs/assets/banner-light.svg", "<svg id=\"light\"/>")?
+    test_write_file(root.clone(), "apps/website/assets/fonts/barlow-condensed-700-latin.woff2", "barlow")?
+    test_write_file(root.clone(), "apps/website/assets/fonts/ibm-plex-mono-400-latin.woff2", "mono400")?
+    test_write_file(root.clone(), "apps/website/assets/fonts/ibm-plex-mono-700-latin.woff2", "mono700")?
+    test_write_file(root.clone(), "apps/website/assets/site.css", ":root { --zd-fixture: 1; }\nbody::before { background-image: url(\"data:image/svg+xml,fixture\"); }\n")?
+    test_write_file(root.clone(), "apps/website/assets/search.js", "const PAGEFIND_CONFIG = { bundlePath: \"/zerodeck/pagefind/\", baseUrl: \"/zerodeck/\", script: \"/zerodeck/pagefind/pagefind.js\" };\nasync function init() { const pagefind = await import(PAGEFIND_CONFIG.script); await pagefind.options({ basePath: PAGEFIND_CONFIG.bundlePath, baseUrl: PAGEFIND_CONFIG.baseUrl }); }\n// zd-search-result\n")?
+    test_write_file(root.clone(), "docs/README.md", "<div align=\"center\">\n\n<img src=\"assets/logo.svg\" alt=\"ZeroDeck\" width=\"88\" />\n\n# Docs\n\n[Steam Deck guide](guides/steamdeck.md)\n\n</div>\n")?
+    test_write_file(root.clone(), "docs/meta.json", "{\n  \"title\": \"Documentation\",\n  \"pages\": [\"guides\", \"architecture\", \"contributing\", \"security\", \"release\", \"...\"],\n  \"pagesIndex\": \"index\",\n  \"defaultOpen\": true\n}\n")?
+    test_write_file(root.clone(), "docs/guides/meta.json", "{\n  \"title\": \"Guides\",\n  \"icon\": \"book-open\",\n  \"defaultOpen\": true,\n  \"pages\": [\"quickstart\", \"development\", \"troubleshooting\", \"steamdeck\", \"...\"]\n}\n")?
+    test_write_file(root.clone(), "docs/guides/quickstart.md", if quickstart_heading {
+        "# Quickstart\n\n## Start here\n\nStart here.\n"
+    } else {
+        "# Quickstart\n\n## Removed heading\n\nStart here.\n"
+    })?
+    test_write_file(root.clone(), "docs/guides/development.md", "# Development\n\nContributor guide.\n")?
+    test_write_file(root.clone(), "docs/guides/troubleshooting.md", "# Troubleshooting\n\nFixes.\n")?
+    test_write_file(root.clone(), "docs/guides/steamdeck.md", "# Steam Deck\n\n> [!NOTE]\n> **Read this first.**\n\n## Install\n\nSee [Quickstart](quickstart.md#start-here).\n")?
+    test_write_file(root.clone(), "docs/architecture/meta.json", "{\n  \"title\": \"Architecture\",\n  \"icon\": \"layers\",\n  \"defaultOpen\": false,\n  \"pages\": [\"overview\", \"adr\", \"...\"]\n}\n")?
+    test_write_file(root.clone(), "docs/architecture/overview.md", "# Overview\n\nBody.\n")?
+    test_write_file(root.clone(), "docs/architecture/adr/meta.json", "{\n  \"title\": \"Architecture decision records\",\n  \"icon\": \"scroll-text\",\n  \"defaultOpen\": false,\n  \"pages\": [\"...\"]\n}\n")?
+    test_write_file(root.clone(), "docs/architecture/adr/README.md", "# Architecture decision records\n\nIndex.\n")?
+    test_write_file(root.clone(), "docs/architecture/adr/0001-one.md", "# ADR one\n\nBody.\n")?
+    test_write_file(root.clone(), "SECURITY.md", "# Security policy\n\nBody.\n")?
+    test_write_file(root.clone(), "CONTRIBUTING.md", "# Contributing\n\nBody.\n")?
+    test_write_file(root.clone(), "deploy/update/RELEASE.md", "# Release runbook\n\nBody.\n")?
+}
+
+test "fixture build renders every page, sidebar order, links, sitemap, llms, robots and 404" {
+    provide { std.sys.MemFs } {
+        let root: str = "/zc-build-fixture"
+        let out_dir: str = "/zc-build-out"
+        write_build_fixture(root.clone(), true)?
+        let rep = build_site_at(root.clone(), out_dir.clone(), "rev-test")?
+        assert rep.pages.len() == 14u64
+        assert rep.runtime_emitted
+        assert rep.tap_emitted
+
+        let index_html: str = std.sys.Fs.read_text("${out_dir}/index.html")?
+        assert index_html.contains("<title>ZeroDeck</title>")
+        assert index_html.contains("<h1 class=\"zd-hero-title\">ZeroDeck</h1>")
+        assert index_html.contains("https://github.com/ygorsimoes/zerodeck")
+        assert index_html.contains("/zerodeck/docs/")
+        assert index_html.contains("<html lang=\"en\" data-theme=\"dark\">")
+        assert index_html.contains("<script>(function(){var k='zd-theme'")
+        assert index_html.contains("blood-tap")
+        assert index_html.contains("A stupidly fast plugin loader for Steam Deck.")
+        assert index_html.contains("STUPIDLY FAST")
+        assert index_html.contains("NATIVE · SIGNED UPDATES · MIT")
+        assert index_html.contains("early pre-alpha")
+        assert index_html.contains("zerodeckd")
+        assert index_html.contains("zd-theme-toggle")
+        assert index_html.contains("(prefers-color-scheme: dark)")
+        assert index_html.contains("(prefers-color-scheme: light)")
+        assert !index_html.contains(" style=")
+        assert !test_exists("${out_dir}/_headers")
+        assert check_emitted_asset_links(index_html.clone(), out_dir.clone()) >= 1u64
+
+        let docs_index: str = std.sys.Fs.read_text("${out_dir}/docs/index.html")?
+        assert docs_index.contains("<title>Docs — ZeroDeck</title>")
+        assert docs_index.contains("href=\"/zerodeck/docs/guides/steamdeck/\"")
+        assert docs_index.contains("href=\"/zerodeck/docs/contributing/\"")
+        assert docs_index.contains("<nav class=\"zd-sidebar\" aria-label=\"Documentation\">")
+        assert docs_index.contains("class=\"zd-toc\"")
+        assert docs_index.contains("<html lang=\"en\" data-theme=\"dark\">")
+        assert docs_index.contains("class=\"zd-sidebar-mobile\"")
+        assert docs_index.contains("class=\"zd-theme-toggle\"")
+        assert docs_index.contains("ZERODECK")
+        assert docs_index.contains("data-testid=\"site-revision\">rev-test</code>")
+        assert !docs_index.contains("blood-tap")
+        assert !docs_index.contains(" style=")
+        assert docs_index.contains("<div align=\"center\">")
+        assert docs_index.contains("alt=\"ZeroDeck\" width=\"88\"")
+        assert docs_index.contains("/zerodeck/assets/logo.")
+        assert check_emitted_asset_links(docs_index.clone(), out_dir.clone()) >= 1u64
+
+        let steam: str = std.sys.Fs.read_text("${out_dir}/docs/guides/steamdeck/index.html")?
+        assert steam.contains("<title>Steam Deck — ZeroDeck</title>")
+        assert steam.contains("href=\"/zerodeck/docs/guides/quickstart/#start-here\"")
+        assert steam.contains("zd-alert-note")
+        assert steam.contains("id=\"install\"")
+        assert steam.contains("zd-sidebar-link--active")
+        let sidebar_start: Option<u64> = find_sub(steam.clone(), "<nav class=\"zd-sidebar\"", 0u64)
+        let sidebar_end: Option<u64> = find_sub(steam.clone(), "</nav>", 0u64)
+        assert sidebar_start is .Some(_)
+        assert sidebar_end is .Some(_)
+        let q_pos: u64 = find_sub(steam.clone(), "href=\"/zerodeck/docs/guides/quickstart/\"", 0u64) ?? 0u64
+        let d_pos: u64 = find_sub(steam.clone(), "href=\"/zerodeck/docs/guides/development/\"", 0u64) ?? 0u64
+        let t_pos: u64 = find_sub(steam.clone(), "href=\"/zerodeck/docs/guides/troubleshooting/\"", 0u64) ?? 0u64
+        let s_pos: u64 = find_sub(steam.clone(), "href=\"/zerodeck/docs/guides/steamdeck/\"", 0u64) ?? 0u64
+        assert q_pos > 0u64 && q_pos < d_pos && d_pos < t_pos && t_pos < s_pos
+        assert steam.contains("<summary class=\"zd-sidebar-section-title\">Guides</summary>")
+
+        let sitemap: str = std.sys.Fs.read_text("${out_dir}/sitemap.xml")?
+        assert sitemap.contains("<loc>https://ygorsimoes.github.io/zerodeck/</loc>")
+        assert sitemap.contains("<loc>https://ygorsimoes.github.io/zerodeck/docs/</loc>")
+        assert sitemap.contains("<loc>https://ygorsimoes.github.io/zerodeck/docs/guides/steamdeck/</loc>")
+        assert !sitemap.contains("404.html")
+
+        let raw_root: str = std.sys.Fs.read_text("${out_dir}/docs.md")?
+        assert raw_root.starts_with("# Docs\n")
+        let raw_steam: str = std.sys.Fs.read_text("${out_dir}/docs/guides/steamdeck.md")?
+        assert raw_steam.starts_with("# Steam Deck\n")
+
+        let llms: str = std.sys.Fs.read_text("${out_dir}/llms.txt")?
+        assert llms.contains("ZeroDeck documentation")
+        assert llms.contains("not the official documentation")
+        assert llms.contains("Revision: `rev-test`")
+        assert llms.contains("- [Docs](/zerodeck/docs.md)")
+        assert llms.contains("- [Steam Deck](/zerodeck/docs/guides/steamdeck.md)")
+        let full: str = std.sys.Fs.read_text("${out_dir}/llms-full.txt")?
+        assert full.contains("URL: /zerodeck/docs/guides/steamdeck/")
+        assert full.contains("Architecture decision records")
+        let robots: str = std.sys.Fs.read_text("${out_dir}/robots.txt")?
+        assert robots.contains("Sitemap: https://ygorsimoes.github.io/zerodeck/sitemap.xml")
+        let not_found: str = std.sys.Fs.read_text("${out_dir}/404.html")?
+        assert not_found.contains("<meta name=\"robots\" content=\"noindex\">")
+        assert not_found.contains("Page not found")
+        assert not_found.contains("<html lang=\"en\" data-theme=\"dark\">")
+        assert not_found.contains("zd-theme-toggle")
+        assert !not_found.contains(" style=")
+    }
+}
+
+test "search dialog markup and hashed lazy script asset are emitted" {
+    provide { std.sys.MemFs } {
+        let root: str = "/zc-search-fixture"
+        let out_dir: str = "/zc-search-out"
+        write_build_fixture(root.clone(), true)?
+        let rep = build_site_at(root.clone(), out_dir.clone(), "rev-test")?
+        assert rep.pages.len() == 14u64
+
+        let docs_index: str = std.sys.Fs.read_text("${out_dir}/docs/index.html")?
+        assert docs_index.contains("data-testid=\"search-trigger\"")
+        assert docs_index.contains("<a class=\"zd-nav-link zd-search-trigger\" href=\"/zerodeck/docs/\"")
+        assert docs_index.contains("aria-haspopup=\"dialog\"")
+        assert docs_index.contains("aria-controls=\"zd-search-dialog\"")
+        assert docs_index.contains(">search</a>")
+        assert docs_index.contains("<dialog id=\"zd-search-dialog\" class=\"zd-search-dialog\" data-zd-search-dialog data-zd-search-script=\"/zerodeck/assets/search.")
+        assert docs_index.contains("aria-labelledby=\"zd-search-title\"")
+        assert docs_index.contains("data-zd-search-input")
+        assert docs_index.contains("data-zd-search-form")
+        assert docs_index.contains("data-zd-search-close")
+        assert docs_index.contains("data-zd-search-status")
+        assert docs_index.contains("aria-live=\"polite\"")
+        assert docs_index.contains("data-zd-search-results")
+        assert docs_index.contains("role=\"listbox\"")
+        assert docs_index.contains("<script>(function(){var loaded=false;")
+        assert docs_index.contains("addEventListener('cancel'")
+        assert docs_index.contains("e.shiftKey")
+        assert docs_index.contains("if(e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;")
+        assert docs_index.contains("s.onerror=function(){fail(d)}")
+
+        let script_url: str = find_search_script_url(docs_index.clone()) ?? "".clone()
+        assert script_url.starts_with("/zerodeck/assets/search.")
+        assert script_url.ends_with(".js")
+        assert dir_has_asset("${out_dir}/assets", "search.".clone(), ".js".clone())
+        let script_rel: str = script_url[10u64..script_url.len()].clone()
+        assert test_exists("${out_dir}/${script_rel}")
+        let script: str = std.sys.Fs.read_text("${out_dir}/${script_rel}")?
+        assert script.contains("/zerodeck/pagefind/pagefind.js")
+        assert script.contains("bundlePath: \"/zerodeck/pagefind/\"")
+        assert script.contains("baseUrl: \"/zerodeck/\"")
+        assert script.contains("pagefind.options")
+        assert script.contains("zd-search-result")
+
+        // Index hygiene: docs articles are indexed; landing, 404, header and footer are excluded.
+        assert docs_index.contains("<article class=\"zd-docs-article\" data-pagefind-body>")
+        assert docs_index.contains("<header class=\"zd-site-header\" data-pagefind-ignore=\"all\">")
+        assert docs_index.contains("<footer class=\"zd-footer\" data-testid=\"site-footer\" data-pagefind-ignore=\"all\">")
+        let landing: str = std.sys.Fs.read_text("${out_dir}/index.html")?
+        assert landing.contains("<main id=\"zd-main\" class=\"zd-landing\" data-pagefind-ignore=\"all\">")
+        assert !landing.contains("data-pagefind-body")
+        assert landing.contains("data-testid=\"search-trigger\"")
+        assert landing.contains("data-zd-search-dialog")
+        let not_found: str = std.sys.Fs.read_text("${out_dir}/404.html")?
+        assert not_found.contains("<main id=\"zd-main\" class=\"zd-not-found\" data-pagefind-ignore=\"all\">")
+        assert !not_found.contains("data-pagefind-body")
+        assert not_found.contains("data-zd-search-dialog")
+    }
+}
+
+test "removed heading breaks a link and fails the build" {
+    provide { std.sys.MemFs } {
+        let root: str = "/zc-build-removed-heading"
+        write_build_fixture(root.clone(), false)?
+        let res: Result<web.build.Report, WebsiteError> = try {
+            .Ok(build_site_at(root.clone(), "/zc-build-out-bad".clone(), "rev-test".clone())?)
+        } catch {
+            e => .Err(e),
+        }
+        match res {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                let msg: str = WebsiteError.message(e)
+                assert msg.contains("no heading with id \"start-here\"")
+                assert msg.contains("docs/guides/steamdeck.md")
+            }
+        }
+    }
+}
+
+test "markdown renders syntax highlighting, mermaid, tables, inline code and alerts" {
+    provide { std.sys.MemFs } {
+        let manifest: Vec<ManifestEntry> = []
+        let markdown: str = "## Heading\n\n> [!WARNING]\n> **Careful** now.\n\n| A | B |\n|---|---|\n| `x` | y |\n\n```bash\nif true; then echo hi; fi\n```\n\n```json\n{\"a\": 1}\n```\n\n```text\nplain <tag>\n```\n\n```mermaid\ngraph TD\n  A --> B\n```\n"
+        let rendered: RenderedDoc = render_markdown(
+            markdown,
+            "docs/README.md",
+            "",
+            manifest.view_of(),
+            "/".clone(),
+            "/zerodeck",
+        )?
+        assert rendered.html.contains("<h2 id=\"heading\" class=\"zd-heading\">Heading</h2>")
+        assert rendered.html.contains("zd-alert-warning")
+        assert rendered.html.contains("<p class=\"zd-alert-title\">Warning</p>")
+        assert rendered.html.contains("<table class=\"zd-table\">")
+        assert rendered.html.contains("<code>x</code>")
+        assert rendered.html.contains("<pre class=\"zd-code\" tabindex=\"0\" data-lang=\"bash\"><code>")
+        assert rendered.html.contains("zd-tok-keyword")
+        assert rendered.html.contains("<pre class=\"zd-code\" tabindex=\"0\" data-lang=\"json\"><code>")
+        assert rendered.html.contains("<pre class=\"zd-code\" tabindex=\"0\" data-lang=\"text\"><code>plain &lt;tag&gt;</code></pre>")
+        assert rendered.html.contains("<pre class=\"zd-mermaid\" tabindex=\"0\"><code>graph TD")
+        assert rendered.html.contains("A --&gt; B")
+        assert !rendered.html.contains("<script")
+        assert rendered.toc.len() == 1u64
+        assert rendered.toc[0u64].id == "heading"
+    }
+}
+
+test "real docs render every meta.json page, rewritten links, sitemap, llms and 404" {
+    provide { std.sys.SystemFs } {
+        let out_dir: str = "/var/tmp/zerodeck-website-test-dist"
+        let _ = try { std.sys.Fs.remove_tree(out_dir.clone())? }
+        let docs: SiteDocs = load_site_docs(".")?
+        assert docs.metas.len() == 4u64
+        assert docs.pages.len() >= 40u64
+
+        // Every page listed by the four meta.json files is in the loaded page set.
+        let required_slugs: [str; 7] = [
+            "",
+            "guides/steamdeck",
+            "architecture/wire-protocol",
+            "architecture/adr",
+            "architecture/adr/0001-confirmed-plugin-updates",
+            "contributing",
+            "security",
+        ]
+        for slug in required_slugs {
+            let found: bool = false
+            for page in docs.pages {
+                if page.slug == slug {
+                    found = true
+                    break
+                }
+            }
+            assert found
+        }
+
+        let rep = build_site_at(".", out_dir.clone(), "testrev")?
+        assert rep.pages.len() == docs.pages.len() + 3u64
+        let sitemap: str = std.sys.Fs.read_text("${out_dir}/sitemap.xml")?
+        for page in docs.pages {
+            let html_rel: str = if page.slug.len() == 0u64 {
+                "docs/index.html".clone()
+            } else {
+                "docs/${page.slug}/index.html"
+            }
+            assert test_exists("${out_dir}/${html_rel}")
+            let raw_rel: str = if page.slug.len() == 0u64 {
+                "docs.md".clone()
+            } else {
+                "docs/${page.slug}.md"
+            }
+            assert test_exists("${out_dir}/${raw_rel}")
+            let canonical: str = if page.slug.len() == 0u64 {
+                "https://ygorsimoes.github.io/zerodeck/docs/".clone()
+            } else {
+                "https://ygorsimoes.github.io/zerodeck/docs/${page.slug}/"
+            }
+            assert sitemap.contains("<loc>${canonical}</loc>")
+        }
+
+        let index_html: str = std.sys.Fs.read_text("${out_dir}/docs/index.html")?
+        assert index_html.contains("href=\"/zerodeck/docs/guides/steamdeck/\"")
+        assert index_html.contains("href=\"/zerodeck/docs/contributing/\"")
+        assert index_html.contains("href=\"https://github.com/ygorsimoes/zerodeck/blob/main/AGENTS.md\"")
+        assert index_html.contains("<nav class=\"zd-sidebar\"")
+        assert index_html.contains("class=\"zd-toc\"")
+        assert index_html.contains("<table class=\"zd-table\">")
+        assert index_html.contains("<code>")
+        assert index_html.contains("data-testid=\"site-revision\">testrev</code>")
+        assert index_html.contains("class=\"zd-theme-toggle\"")
+        assert index_html.contains("<details class=\"zd-sidebar-mobile\"")
+        assert index_html.contains("<div align=\"center\">")
+        assert index_html.contains("alt=\"ZeroDeck\" width=\"88\"")
+        assert check_emitted_asset_links(index_html.clone(), out_dir.clone()) >= 1u64
+        assert !index_html.contains(" style=")
+        assert !index_html.contains("blood-tap")
+
+        let quickstart: str = std.sys.Fs.read_text("${out_dir}/docs/guides/quickstart/index.html")?
+        assert quickstart.contains("<pre class=\"zd-code\" tabindex=\"0\" data-lang=\"bash\"><code>")
+        assert quickstart.contains("zd-tok-keyword")
+        assert quickstart.contains("class=\"zd-heading\"")
+        assert quickstart.contains("class=\"zd-pagination\"")
+        assert quickstart.contains("zd-pagination-link")
+        assert !quickstart.contains(" style=")
+
+        let threat: str = std.sys.Fs.read_text("${out_dir}/docs/architecture/threat-model/index.html")?
+        assert threat.contains("<pre class=\"zd-mermaid\" tabindex=\"0\"><code>")
+        assert threat.contains("<html lang=\"en\" data-theme=\"dark\">")
+        assert threat.contains("<script>(function(){var k='zd-theme'")
+        assert !threat.contains("blood-tap")
+
+        let steam: str = std.sys.Fs.read_text("${out_dir}/docs/guides/steamdeck/index.html")?
+        assert steam.contains("zd-alert-important")
+        assert steam.contains("id=\"install\"")
+        assert steam.contains("<li class=\"zd-toc-item zd-toc-level-2\"><a class=\"zd-toc-link\" href=\"#install\">Install</a></li>")
+        let catalog: str = std.sys.Fs.read_text("${out_dir}/docs/architecture/blood-catalog/index.html")?
+        assert catalog.contains("zd-alert-note")
+
+        let llms: str = std.sys.Fs.read_text("${out_dir}/llms.txt")?
+        assert llms.contains("Revision: `testrev`")
+        assert llms.contains("[ZeroDeck documentation](/zerodeck/docs.md)")
+        assert llms.contains("/zerodeck/docs/architecture/wire-protocol.md")
+        let full: str = std.sys.Fs.read_text("${out_dir}/llms-full.txt")?
+        assert full.contains("URL: /zerodeck/docs/")
+        assert full.contains("Security policy")
+        assert full.contains("Architecture decision records")
+        let robots: str = std.sys.Fs.read_text("${out_dir}/robots.txt")?
+        assert robots.contains("Sitemap: https://ygorsimoes.github.io/zerodeck/sitemap.xml")
+        let not_found: str = std.sys.Fs.read_text("${out_dir}/404.html")?
+        assert not_found.contains("noindex")
+        assert not_found.contains("<html lang=\"en\" data-theme=\"dark\">")
+        assert not_found.contains("zd-theme-toggle")
+        assert not_found.contains("data-pagefind-ignore=\"all\"")
+        assert !not_found.contains("data-pagefind-body")
+        assert !not_found.contains(" style=")
+        assert check_emitted_asset_links(not_found.clone(), out_dir.clone()) >= 1u64
+
+        // Landing copy, theme metadata and hashed asset references.
+        let landing: str = std.sys.Fs.read_text("${out_dir}/index.html")?
+        assert landing.contains("<title>ZeroDeck</title>")
+        assert landing.contains("<h1 class=\"zd-hero-title\">ZeroDeck</h1>")
+        assert landing.contains("A stupidly fast plugin loader for Steam Deck.")
+        assert landing.contains("a <mark class=\"zd-stamp\">STUPIDLY FAST</mark> plugin loader for Steam Deck.")
+        assert landing.contains("NATIVE · SIGNED UPDATES · MIT")
+        assert landing.contains("early pre-alpha")
+        assert landing.contains("git clone https://github.com/ygorsimoes/zerodeck.git")
+        assert landing.contains("./scripts/dev")
+        assert landing.contains("id=\"quickstart\"")
+        assert landing.contains("id=\"download\"")
+        assert landing.contains("id=\"why-zerodeck\"")
+        assert landing.contains("zerodeckd")
+        assert landing.contains("1.90 MiB")
+        assert landing.contains("KONSOLE · DESKTOP MODE")
+        assert landing.contains("Build from source <span class=\"zd-title-tag\">pre-release</span>")
+        assert !landing.contains("Build from source (pre-release)")
+        assert landing.contains("Runs Decky plugins on a native Blood core, without copying Decky Loader code.")
+        assert landing.contains("A smaller core,<br>with the guardrails built&nbsp;in.</h2>")
+        assert landing.contains("/zerodeck/docs/")
+        assert landing.contains("data-theme=\"dark\"")
+        assert landing.contains("data-zd-theme-toggle")
+        assert landing.contains("<meta name=\"theme-color\" content=\"#f6f1ea\" media=\"(prefers-color-scheme: light)\">")
+        assert landing.contains("<meta name=\"theme-color\" content=\"#0a0a0a\" media=\"(prefers-color-scheme: dark)\">")
+        assert landing.contains("property=\"og:image\"")
+        assert landing.contains("property=\"og:title\"")
+        assert landing.contains("name=\"twitter:card\"")
+        assert landing.contains("name=\"twitter:image\"")
+        assert landing.contains("rel=\"icon\" type=\"image/svg+xml\"")
+        assert landing.contains("rel=\"apple-touch-icon\"")
+        assert landing.contains("/zerodeck/assets/logo.")
+        assert landing.contains("/zerodeck/assets/favicon-32x32.")
+        assert landing.contains("/zerodeck/assets/apple-touch-icon.")
+        assert landing.contains("/zerodeck/assets/og-image.")
+        assert landing.contains("/zerodeck/assets/barlow-condensed-700-latin.")
+        assert landing.contains("/zerodeck/assets/ibm-plex-mono-400-latin.")
+        assert landing.contains("blood-tap")
+        assert landing.contains("data-pagefind-ignore=\"all\"")
+        assert !landing.contains("data-pagefind-body")
+        assert landing.contains("data-testid=\"search-trigger\"")
+        assert landing.contains("data-zd-search-dialog")
+        assert !landing.contains(" style=")
+        assert check_emitted_asset_links(landing.clone(), out_dir.clone()) >= 6u64
+        assert check_emitted_asset_links(index_html.clone(), out_dir.clone()) >= 4u64
+        assert check_emitted_asset_links(quickstart.clone(), out_dir.clone()) >= 4u64
+
+        // Real search asset is hashed, emitted, and points at the Pagefind subpath bundle.
+        let search_url: str = find_search_script_url(index_html.clone()) ?? "".clone()
+        assert search_url.starts_with("/zerodeck/assets/search.")
+        assert search_url.ends_with(".js")
+        assert dir_has_asset("${out_dir}/assets", "search.".clone(), ".js".clone())
+        let search_rel: str = search_url[10u64..search_url.len()].clone()
+        let search_script: str = std.sys.Fs.read_text("${out_dir}/${search_rel}")?
+        assert search_script.contains("/zerodeck/pagefind/pagefind.js")
+        assert search_script.contains("bundlePath: \"/zerodeck/pagefind/\"")
+        assert search_script.contains("baseUrl: \"/zerodeck/\"")
+        assert search_script.contains("pagefind.options")
+        assert search_script.contains("ArrowDown")
+        assert search_script.contains("data-zd-search-ready")
+        assert search_script.contains("renderedQuery")
+        assert search_script.contains("if (renderedQuery !== input.value.trim()) return false;")
+        assert search_script.contains("requestId += 1;")
+        assert index_html.contains("data-pagefind-body")
+
+        // All six shared docs/assets files are copied with content hashes.
+        assert dir_has_asset("${out_dir}/assets", "logo.".clone(), ".svg".clone())
+        assert dir_has_asset("${out_dir}/assets", "favicon-32x32.".clone(), ".png".clone())
+        assert dir_has_asset("${out_dir}/assets", "apple-touch-icon.".clone(), ".png".clone())
+        assert dir_has_asset("${out_dir}/assets", "og-image.".clone(), ".png".clone())
+        assert dir_has_asset("${out_dir}/assets", "banner-dark.".clone(), ".svg".clone())
+        assert dir_has_asset("${out_dir}/assets", "banner-light.".clone(), ".svg".clone())
+
+        // Emitted CSS carries bundled fonts, both theme token sets and design rules.
+        let css_url: str = find_stylesheet_url(landing.clone()) ?? "".clone()
+        assert css_url.starts_with("/zerodeck/assets/site.")
+        assert css_url.ends_with(".css")
+        let css_rel: str = css_url[10u64..css_url.len()].clone()
+        let css: str = std.sys.Fs.read_text("${out_dir}/${css_rel}")?
+        assert css.contains("@font-face")
+        assert css.contains("Barlow Condensed")
+        assert css.contains("IBM Plex Mono")
+        assert css.contains("/zerodeck/assets/barlow-condensed-700-latin.")
+        assert css.contains("/zerodeck/assets/ibm-plex-mono-400-latin.")
+        assert css.contains("/zerodeck/assets/ibm-plex-mono-700-latin.")
+        assert css.contains("html[data-theme=\"dark\"]")
+        assert css.contains("html[data-theme=\"light\"]")
+        assert css.contains("#0a0a0a")
+        assert css.contains("#f2f2f2")
+        assert css.contains("#e2e2e2")
+        assert css.contains("#8a8a8a")
+        assert css.contains("#b3b3b3")
+        assert css.contains("--zd-muted: #b3b3b3;")
+        assert css.contains(".zd-title-tag")
+        assert css.contains("margin-top: auto;")
+        assert css.contains("#242424")
+        assert css.contains("#6e6e6e")
+        assert css.contains("#ff4258")
+        assert css.contains("#dc1f3a")
+        assert css.contains("#f6f1ea")
+        assert css.contains("#141013")
+        assert css.contains("#5a544f")
+        assert css.contains("#ddd5cb")
+        assert css.contains("#c1121f")
+        assert css.contains("#090909")
+        assert css.contains("body::before")
+        assert css.contains("data:image/svg+xml")
+        assert css.contains("pointer-events: none")
+        assert css.contains(":focus-visible")
+        assert css.contains("outline: 2px solid")
+        assert css.contains("border-radius: 0")
+        assert css.contains("border-left: 3px solid")
+        assert css.contains("@media (prefers-reduced-motion: reduce)")
+        assert css.contains("text-transform: uppercase")
+        assert css.contains("letter-spacing: 0.04em")
+        assert css.contains("--zd-touch: 2.75rem")
+        assert css.contains(".zd-search-dialog")
+        assert css.contains(".zd-search-result--active")
+        assert css.contains("border-radius: 0;")
+        assert !css.contains("__ZD_FONT_")
+
+        let _ = try { std.sys.Fs.remove_tree(out_dir)? }
+    }
+}
+
+
+priv fn approx_eq(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) < 0.0001f64
+}
+
+test "benchmark ratio math is direction-aware with honest losses and zero guards" {
+    let lower: f64 = bench_comparison_factor(10.0f64, 25.0f64, "lower_is_better".clone()) ?? 0.0f64
+    assert approx_eq(lower, 2.5f64)
+    assert bench_zerodeck_better(10.0f64, 25.0f64, "lower_is_better".clone())
+    assert !bench_factor_is_loss(10.0f64, 25.0f64, "lower_is_better".clone())
+    let win_text: str = bench_factor_text(10.0f64, 25.0f64, "lower_is_better".clone()) ?? ""
+    assert win_text == "2.50× faster"
+
+    let loss_factor: f64 = bench_comparison_factor(25.0f64, 10.0f64, "lower_is_better".clone()) ?? 0.0f64
+    assert approx_eq(loss_factor, 2.5f64)
+    assert bench_factor_is_loss(25.0f64, 10.0f64, "lower_is_better".clone())
+    let loss_text: str = bench_factor_text(25.0f64, 10.0f64, "lower_is_better".clone()) ?? ""
+    assert loss_text == "2.50× slower · rival faster"
+
+    let higher: f64 = bench_comparison_factor(2000.0f64, 1000.0f64, "higher_is_better".clone()) ?? 0.0f64
+    assert approx_eq(higher, 2.0f64)
+    let higher_loss: f64 = bench_comparison_factor(1000.0f64, 2000.0f64, "higher_is_better".clone()) ?? 0.0f64
+    assert approx_eq(higher_loss, 2.0f64)
+    assert bench_factor_is_loss(1000.0f64, 2000.0f64, "higher_is_better".clone())
+    assert bench_comparison_factor(0.0f64, 5.0f64, "lower_is_better".clone()) is .None
+    let equal_text: str = bench_factor_text(10.0f64, 10.0f64, "lower_is_better".clone()) ?? ""
+    assert equal_text == "equal"
+
+    assert approx_eq(bench_bar_width(25.0f64, .Some(100.0f64)), 25.0f64)
+    assert approx_eq(bench_bar_width(100.0f64, .Some(25.0f64)), 100.0f64)
+    assert approx_eq(bench_bar_width(12.0f64, .None), 100.0f64)
+    assert bench_format_value("bytes".clone(), 1048576.0f64) == "1.00 MiB"
+    assert bench_format_value("ms".clone(), 10.0f64) == "10.00 ms"
+}
+
+test "benchmark source chain prefers env, then bench/latest.json, then bench/baseline.json" {
+    provide { std.sys.SystemFs } {
+        let root: str = "/var/tmp/zerodeck-website-bench-chain"
+        let _ = try { std.sys.Fs.remove_tree(root.clone())? }
+        let zero_text: str = std.sys.Fs.read_text("apps/website/testdata/benchmarks-zero-only.json")?
+        test_write_file(root.clone(), "bench/baseline.json", zero_text.clone())?
+        match load_benchmark_data(root.clone(), .None)? {
+            .Some(d) => {
+                assert d.source_kind == "baseline"
+                assert !bench_has_rival_data(d.clone())
+            }
+            .None => assert false,
+        }
+        let both_text: str = std.sys.Fs.read_text("apps/website/testdata/benchmarks-latest-both.json")?
+        test_write_file(root.clone(), "bench/latest.json", both_text.clone())?
+        match load_benchmark_data(root.clone(), .None)? {
+            .Some(d) => {
+                assert d.source_kind == "latest"
+                assert bench_has_rival_data(d.clone())
+                assert d.commit == "0123456789abcdef0123456789abcdef01234567"
+            }
+            .None => assert false,
+        }
+        match load_benchmark_data(root.clone(), .Some("bench/baseline.json".clone()))? {
+            .Some(d) => {
+                assert d.source_kind == "env"
+                assert !bench_has_rival_data(d.clone())
+            }
+            .None => assert false,
+        }
+        let _ = try { std.sys.Fs.remove_tree(root)? }
+    }
+}
+
+test "fixture benchmark results render both players, computed ratio, raw JSON, not-measured list and teaser" {
+    provide { std.sys.SystemFs } {
+        let out_dir: str = "/var/tmp/zerodeck-website-bench-fixture"
+        let _ = try { std.sys.Fs.remove_tree(out_dir.clone())? }
+        let rep = build_site_at_with_bench(
+            ".".clone(),
+            out_dir.clone(),
+            "rev-bench".clone(),
+            .Some("apps/website/testdata/benchmarks-latest-both.json".clone()),
+        )?
+        assert rep.pages.len() >= 4u64
+
+        let page: str = std.sys.Fs.read_text("${out_dir}/benchmarks/index.html")?
+        assert page.contains("<title>Benchmarks — ZeroDeck</title>")
+        assert page.contains("Measured on every merge")
+        assert page.contains("ZeroDeck vs <span class=\"zd-nowrap\">Decky Loader v4.0.0</span>")
+        assert page.contains("zd-bench-claim")
+        assert page.contains("data-stat=\"startup\"")
+        assert page.contains("data-stat=\"size\"")
+        assert page.contains("data-stat=\"memory\"")
+        assert page.contains("data-stat=\"throughput\"")
+        assert page.contains("zd-bench-stat-head")
+        assert page.contains("ZeroDeck is <strong>2.00×</strong> faster on raw throughput")
+        assert page.contains("2.00× higher throughput")
+        assert page.contains("data-metric-id=\"binary_bytes\"")
+        assert page.contains("data-player=\"zerodeck\"")
+        assert page.contains("data-player=\"decky\"")
+        assert page.contains("1.00&nbsp;MiB")
+        assert page.contains("16.00&nbsp;MiB")
+        assert page.contains("10.00&nbsp;ms&nbsp;vs&nbsp;25.00&nbsp;ms")
+        assert page.contains("2,000.00&nbsp;req/s")
+        assert page.contains("16.00× smaller")
+        assert page.contains("2.50× faster")
+        assert page.contains("plugin_load_ms_p50")
+        assert page.contains("id=\"plugins\"")
+        assert page.contains("1.25× slower · rival faster")
+        assert page.contains("zd-bench-factor--loss")
+        assert page.contains("zd-bench-metric--loss")
+        assert page.contains("zd-bench-loss-note")
+        assert page.contains("noisier (CV &gt; 20%)")
+        assert page.contains("href=\"/zerodeck/benchmarks/latest.json\"")
+        assert page.contains("full results →")
+        assert page.contains("2027-01-02T03:04:05Z")
+        assert page.contains("0123456789abcdef0123456789abcdef01234567")
+        assert page.contains("github-ubuntu-latest")
+        assert page.contains("v2 / common-v1")
+        assert page.contains("Decky Loader v4.0.0")
+        assert page.contains("GPL-2.0, black-box")
+        assert page.contains("Steam CEF injection")
+        assert page.contains("Game Mode FPS")
+        assert page.contains("physical Steam Deck")
+        assert page.contains("PyInstaller")
+        assert page.contains("system Python")
+        assert page.contains("id=\"not-measured\"")
+        assert page.contains("href=\"#summary\"")
+        assert page.contains("href=\"#startup\"")
+        assert page.contains("href=\"#size\"")
+        assert page.contains("href=\"#memory\"")
+        assert page.contains("href=\"#rpc\"")
+        assert page.contains("href=\"#not-measured\"")
+        assert page.contains("href=\"#method\"")
+        let summary_pos: u64 = find_sub(page.clone(), "id=\"summary\"".clone(), 0u64) ?? 999999u64
+        let startup_pos: u64 = find_sub(page.clone(), "id=\"startup\"".clone(), 0u64) ?? 999999u64
+        let size_pos: u64 = find_sub(page.clone(), "id=\"size\"".clone(), 0u64) ?? 999999u64
+        let memory_pos: u64 = find_sub(page.clone(), "id=\"memory\"".clone(), 0u64) ?? 999999u64
+        let rpc_pos: u64 = find_sub(page.clone(), "id=\"rpc\"".clone(), 0u64) ?? 999999u64
+        let method_pos: u64 = find_sub(page.clone(), "id=\"method\"".clone(), 0u64) ?? 999999u64
+        assert summary_pos < startup_pos
+        assert startup_pos < size_pos
+        assert size_pos < memory_pos
+        assert memory_pos < rpc_pos
+        assert rpc_pos < method_pos
+
+        let raw: str = std.sys.Fs.read_text("${out_dir}/benchmarks/latest.json")?
+        assert raw.contains("\"schema_version\": 2")
+        assert raw.contains("\"id\": \"decky-loader\"")
+
+        let landing: str = std.sys.Fs.read_text("${out_dir}/index.html")?
+        assert landing.contains("zd-bench-teaser")
+        assert landing.contains("16.00× smaller binary</span>")
+        assert landing.contains("2.50× faster startup</span>")
+        assert landing.contains("than <strong class=\"zd-nowrap\">Decky Loader v4.0.0</strong>")
+        assert landing.contains("href=\"/zerodeck/benchmarks/\"")
+        assert landing.contains("full results →")
+
+        let sitemap: str = std.sys.Fs.read_text("${out_dir}/sitemap.xml")?
+        assert sitemap.contains("<loc>https://ygorsimoes.github.io/zerodeck/benchmarks/</loc>")
+        assert !sitemap.contains("benchmarks/latest.json")
+        let llms: str = std.sys.Fs.read_text("${out_dir}/llms.txt")?
+        assert llms.contains("- [Benchmarks](/zerodeck/benchmarks/)")
+
+        let _ = try { std.sys.Fs.remove_tree(out_dir)? }
+    }
+}
+
+test "rivals-empty fixture renders ZeroDeck-only rows and fabricates no Decky comparison" {
+    provide { std.sys.SystemFs } {
+        let out_dir: str = "/var/tmp/zerodeck-website-bench-baseline"
+        let _ = try { std.sys.Fs.remove_tree(out_dir.clone())? }
+        let rep = build_site_at_with_bench(
+            ".".clone(),
+            out_dir.clone(),
+            "rev-baseline".clone(),
+            .Some("apps/website/testdata/benchmarks-zero-only.json".clone()),
+        )?
+        assert rep.pages.len() >= 4u64
+
+        let page: str = std.sys.Fs.read_text("${out_dir}/benchmarks/index.html")?
+        assert page.contains("data-metric-id=\"binary_bytes\"")
+        assert page.contains("data-player=\"zerodeck\"")
+        assert !page.contains("data-player=\"decky\"")
+        assert !page.contains("zd-bench-factor")
+        assert !page.contains("zd-bench-stats")
+        assert !page.contains("zd-bench-claim")
+        assert !page.contains("× faster")
+        assert !page.contains("× slower")
+        assert !page.contains("× smaller")
+        assert page.contains("zd-bench-rival-pending")
+        assert page.contains("Rival comparison published after the first main merge")
+        assert page.contains("Decky Loader v4.0.0")
+        let raw_exists: bool = try { std.sys.Fs.exists("${out_dir}/benchmarks/latest.json")? } catch { std.sys.IoError { .. } => false }
+        assert raw_exists
+
+        let landing: str = std.sys.Fs.read_text("${out_dir}/index.html")?
+        assert landing.contains("ZeroDeck baseline:")
+        assert landing.contains("Rival comparison published after the first main merge.")
+        assert !landing.contains("× faster")
+        assert landing.contains("href=\"/zerodeck/benchmarks/\"")
+        let _ = try { std.sys.Fs.remove_tree(out_dir)? }
+    }
+}
+
+test "default build without env renders the measured comparison from bench/latest.json" {
+    provide { std.sys.SystemFs } {
+        let out_dir: str = "/var/tmp/zerodeck-website-bench-latest"
+        let _ = try { std.sys.Fs.remove_tree(out_dir.clone())? }
+        let rep = build_site_at(".", out_dir.clone(), "rev-latest")?
+        assert rep.pages.len() >= 4u64
+
+        let page: str = std.sys.Fs.read_text("${out_dir}/benchmarks/index.html")?
+        assert page.contains("ZeroDeck vs <span class=\"zd-nowrap\">Decky Loader v4.0.0</span>")
+        assert page.contains("zd-bench-claim")
+        assert page.contains("zd-bench-stats")
+        assert page.contains("data-stat=\"startup\"")
+        assert page.contains("data-stat=\"size\"")
+        assert page.contains("data-stat=\"memory\"")
+        assert page.contains("data-stat=\"throughput\"")
+        assert page.contains("data-player=\"zerodeck\"")
+        assert page.contains("data-player=\"decky\"")
+        assert page.contains("zd-bench-stat-block--loss")
+        assert page.contains("zd-bench-stat-head")
+        assert page.contains("zd-bench-stat-tag")
+        assert page.contains("DECKY FASTER")
+        assert !page.contains(">rival wins</")
+        assert page.contains("Decky Loader is <strong>2.13×</strong> faster on raw throughput")
+        assert page.contains("17.72&nbsp;ms&nbsp;vs&nbsp;941.51&nbsp;ms")
+        assert page.contains("25.20&nbsp;MiB&nbsp;vs&nbsp;103.03&nbsp;MiB")
+        assert page.contains("2,778.39&nbsp;req/s")
+        assert page.contains("5,906.65&nbsp;req/s")
+        assert page.contains("× smaller")
+        assert page.contains("× faster")
+        assert page.contains("committed <code>bench/latest.json</code>")
+        assert page.contains(">local-docker")
+        assert page.contains("href=\"/zerodeck/benchmarks/latest.json\"")
+        let raw: str = std.sys.Fs.read_text("${out_dir}/benchmarks/latest.json")?
+        assert raw.contains("\"schema_version\": 2")
+        assert raw.contains("\"id\": \"decky-loader\"")
+        let raw_page: str = std.sys.Fs.read_text("${out_dir}/benchmarks/index.html")?
+        assert raw_page.contains("ZeroDeck vs <span class=\"zd-nowrap\">Decky Loader v4.0.0</span>")
+
+        let landing: str = std.sys.Fs.read_text("${out_dir}/index.html")?
+        assert landing.contains("zd-bench-teaser")
+        assert landing.contains("× smaller binary</span>")
+        assert landing.contains("× faster startup</span>")
+        assert landing.contains("Decky Loader v4.0.0")
+        assert landing.contains("href=\"/zerodeck/benchmarks/\"")
+        assert landing.contains("full results →")
+        let _ = try { std.sys.Fs.remove_tree(out_dir)? }
+    }
+}

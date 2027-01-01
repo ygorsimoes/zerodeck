@@ -45,9 +45,13 @@ if (new URLSearchParams(window.location.search).get('native') === '1') {
   };
   scope.webpackChunksteamui = chunks;
 
+  // Match a Steam QAM column that still fits narrow viewports used by the responsive e2e specs.
+  document.documentElement.style.margin = '0';
+  document.body.style.margin = '0';
   const root = document.createElement('div');
   root.id = 'native-qam-root';
-  root.style.cssText = 'width:360px;height:720px;background:#1b2838';
+  root.style.cssText =
+    'box-sizing:border-box;width:min(360px,100vw);max-width:100vw;height:720px;background:#1b2838';
   document.body.append(root);
   let mounted = false;
   const tab = () => {

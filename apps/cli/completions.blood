@@ -2,7 +2,8 @@
 ///
 /// Bash, Zsh and Fish scripts are generated directly from `zerodeck_spec` via
 /// `std.cli` (`cli.complete`). Elvish and PowerShell remain static scripts in
-/// `completions/` because `cli.Shell` covers Bash, Zsh and Fish only.
+/// `completions/` because `cli.Shell` covers Bash, Zsh and Fish only; those files are
+/// static data that must be updated with `zerodeck_spec` (`parity_tests.blood` checks it).
 namespace zerodeck_cli
 
 /// Returns the completion script for `shell`.

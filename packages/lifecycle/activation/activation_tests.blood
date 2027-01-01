@@ -2,9 +2,6 @@
 ///
 /// Each checkpoint test asserts the pre-recovery snapshot, the exact decision, the state after
 /// applying it, and a second recovery pass that must be a no-op (idempotent double recovery).
-///
-/// TODO(verify): `pkg/verify` is not cached in the pinned offline dev image, so the planned
-/// model-checked invariants for this machine are deferred.
 namespace activation
 
 const GEN_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"

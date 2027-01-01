@@ -1,20 +1,27 @@
 /**
  * React application shell for the QAM panel.
  *
- * Owns panel visibility, focus restoration, plugin action RPCs, periodic diagnostics/update polling
- * and the single `SystemController`. State comes from the plugin loader and validated protocol
- * replies; this module renders through `QamView` and never grants privileged actions itself.
+ * Owns panel visibility, focus restoration, action dispatch, the single `SystemController`, the
+ * diagnostics `Inspector` store and the per-plugin `ActionTracker`. Domain state comes from those
+ * stores and the plugin loader; this module renders through `QamView` and never grants privileged
+ * actions itself.
  */
 
-import { createElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createElement, Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { PluginLoader, PluginSnapshot } from '../decky/plugin-loader.ts';
 import { setQuickAccessVisible } from '../decky/visibility.ts';
-import {
-  parseCefStatusReply,
-  parsePluginHealthEntries,
-  parseUpdateStatusReply,
-} from '../protocol/validation.ts';
+import { parseCefStatusReply } from '../protocol/validation.ts';
+import { type Store, useStore } from '../state/store.ts';
 import type { ConnectionMonitor, WSRouter } from '../wsrouter.ts';
+import {
+  ActionTracker,
+  type ActionTrackerState,
+  selectPluginBusy,
+  selectPluginError,
+} from './actions.ts';
+import { createBackStack } from './back-stack.ts';
+import { ConfirmDialog } from './confirm-dialog.tsx';
 import type { QamContext } from './context.ts';
 import {
   bindPickerRequestOwner,
@@ -25,22 +32,15 @@ import {
   runWithPickerOwner,
 } from './file-picker.ts';
 import { focusFirst, handleGamepadKey, restoreFocus } from './focus.ts';
+import { type CefSnapshot, type InspectorState, Inspector } from './inspector.ts';
 import type { QamVisibilityStore } from './native/visibility-store.ts';
 import type { QamSurface } from './native.ts';
 import { installLocalPlugin, uninstallPlugin } from './plugins/install.ts';
 import { SystemApi } from './system/api.ts';
 import { SystemController } from './system/controller.ts';
 import { projectSystemView } from './system/state.ts';
-import type { ReleaseTarget } from './system/types.ts';
-import {
-  type QamHealthEntry,
-  type QamInstalledInfo,
-  type QamPluginEntry,
-  type QamSteamEnvironment,
-  type QamTab,
-  type QamUpdateStatus,
-  QamView,
-} from './view.ts';
+import type { ReleaseTarget, SystemControllerState } from './system/types.ts';
+import { type QamPluginEntry, type QamTab, QamView } from './view.ts';
 
 export { extractAuthorizationCommand } from './system/state.ts';
 
@@ -70,12 +70,6 @@ export interface QamAppProps {
   nativeVisibility?: QamVisibilityStore;
   /** Real daemon connection monitor (router open/close state). Absent defaults to connected. */
   connection?: ConnectionMonitor;
-}
-
-interface CefSnapshot {
-  ok: boolean;
-  state: string;
-  environment: QamSteamEnvironment | null;
 }
 
 const CEF_FETCH_TIMEOUT_MS = 5000;
@@ -126,10 +120,6 @@ export async function fetchCefState(
   }
 }
 
-function describeActionError(err: unknown): string {
-  return err instanceof Error ? `${err.name}: ${err.message}` : String(err);
-}
-
 function readPluginSnapshot(loader: PluginLoader): PluginSnapshot {
   if (typeof loader.snapshot === 'function') return loader.snapshot();
   return {
@@ -139,9 +129,38 @@ function readPluginSnapshot(loader: PluginLoader): PluginSnapshot {
   };
 }
 
+const selectSelf = {
+  pluginSnapshot: (state: PluginSnapshot): PluginSnapshot => state,
+  controllerState: (state: SystemControllerState): SystemControllerState => state,
+  inspectorState: (state: InspectorState): InspectorState => state,
+  actionState: (state: ActionTrackerState): ActionTrackerState => state,
+};
+
+/** Read-only adapter presenting a pull-based authority as a store for `useStore`. */
+function readOnlyStore<T>(read: () => T, subscribe: (notify: () => void) => () => void): Store<T> {
+  return {
+    get: read,
+    set: () => {},
+    subscribe: (listener) => subscribe(() => listener(read())),
+  };
+}
+
+interface PendingConfirm {
+  name: string;
+  message: string;
+}
+
+interface PendingConfirmEntry extends PendingConfirm {
+  backHandled: boolean;
+  resolve: (approved: boolean) => void;
+}
+
+const INSTALL_PLUGIN = 'install';
+
 /**
- * Root QAM component: subscribes to loader, visibility and connection state, drives the system
- * controller on reconnect, and polls diagnostics only while the system tab is open.
+ * Root QAM component: subscribes to loader, inspector, action tracker and system controller state,
+ * drives the system controller on reconnect, and polls diagnostics only while the system tab is
+ * open.
  */
 export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   const variant = props.surface === 'native' ? 'native' : 'overlay';
@@ -151,44 +170,54 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   const [open, setOpen] = useState(variant === 'native');
   const [selected, setSelected] = useState<string | undefined>();
   const [tab, setTab] = useState<QamTab>('plugins');
-  const [cefState, setCefState] = useState('unknown');
-  const [steamEnvironment, setSteamEnvironment] = useState<QamSteamEnvironment | null>(null);
-  const [health, setHealth] = useState<Record<string, QamHealthEntry>>({});
-  const [update, setUpdate] = useState<QamUpdateStatus | null>(null);
-  const [installed, setInstalled] = useState<QamInstalledInfo | null>(null);
-  const [busy, setBusy] = useState<string | undefined>();
-  const [actionError, setActionError] = useState<{ name: string; message: string } | null>(null);
-  const [pluginSnapshot, setPluginSnapshot] = useState<PluginSnapshot>(() =>
-    readPluginSnapshot(props.loader),
-  );
-  const systemController = useMemo(
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
+  const mounted = useRef(true);
+  const [systemController] = useState(
     () =>
       new SystemController({
         api: new SystemApi(props.router),
         initialConnected: props.connection?.isConnected() ?? true,
       }),
-    [props.router, props.connection],
   );
-  const [systemState, setSystemState] = useState(() => systemController.getState());
+  const [inspector] = useState(
+    () =>
+      new Inspector({
+        origin: props.origin,
+        getToken: props.getToken,
+        router: props.router,
+        fetchCefState,
+        refreshSystem: () => systemController.refresh(),
+        canPoll: () => systemController.getState().connected,
+      }),
+  );
+  const [tracker] = useState(() => new ActionTracker({ isMounted: () => mounted.current }));
+  const [backStack] = useState(() => createBackStack());
+  const loaderStore = useMemo(
+    () =>
+      readOnlyStore(
+        () => readPluginSnapshot(props.loader),
+        (notify) => props.loader.subscribe(notify),
+      ),
+    [props.loader],
+  );
+  const controllerStore = useMemo(
+    () =>
+      readOnlyStore(
+        () => systemController.getState(),
+        (notify) => systemController.subscribe(() => notify()),
+      ),
+    [systemController],
+  );
+  const pluginSnapshot = useStore(loaderStore, selectSelf.pluginSnapshot);
+  const systemState = useStore(controllerStore, selectSelf.controllerState);
+  const inspectorState = useStore(inspector.store, selectSelf.inspectorState);
+  const trackerState = useStore(tracker.store, selectSelf.actionState);
   const opener = useRef<HTMLElement | null>(null);
   const pickerOwner = useRef({}).current;
   const wasOpen = useRef(false);
-
-  useEffect(() => {
-    const unsubscribe = systemController.subscribe(setSystemState);
-    setSystemState(systemController.getState());
-    return () => {
-      unsubscribe();
-      systemController.dispose();
-    };
-  }, [systemController]);
-
-  useEffect(() => {
-    setPluginSnapshot(readPluginSnapshot(props.loader));
-    return props.loader.subscribe(() => {
-      setPluginSnapshot(readPluginSnapshot(props.loader));
-    });
-  }, [props.loader]);
+  const pendingConfirmRef = useRef<PendingConfirmEntry | null>(null);
+  const confirmingUninstall = useRef<string | null>(null);
+  const hadPendingConfirm = useRef(false);
 
   useEffect(() => {
     props.onReady?.();
@@ -196,14 +225,21 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
 
   const onUnmounted = useRef(props.onUnmounted);
   onUnmounted.current = props.onUnmounted;
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      const pending = pendingConfirmRef.current;
+      pendingConfirmRef.current = null;
+      pending?.resolve(false);
+      inspector.stop();
+      tracker.reset();
+      systemController.dispose();
       cancelActivePickers(pickerOwner);
       setQuickAccessVisible(false);
       onUnmounted.current?.();
-    },
-    [pickerOwner],
-  );
+    };
+  }, [inspector, pickerOwner, systemController, tracker]);
 
   useEffect(() => {
     const visibility = props.nativeVisibility;
@@ -224,12 +260,29 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     setOpen(true);
   }, [captureOpener]);
 
+  const finishConfirm = useCallback(
+    (approved: boolean) => {
+      const entry = pendingConfirmRef.current;
+      if (!entry) return;
+      pendingConfirmRef.current = null;
+      if (!entry.backHandled) backStack.pop();
+      setPendingConfirm(null);
+      entry.resolve(approved);
+    },
+    [backStack],
+  );
+
   const closePanel = useCallback(() => {
-    setOpen(false);
+    if (pendingConfirmRef.current) finishConfirm(false);
+    inspector.stop();
     // Do not show the previous session's result while the first poll is in flight.
-    setUpdate(null);
-    setInstalled(null);
-  }, []);
+    inspector.store.set((previous) =>
+      previous.update === null && previous.installed === null
+        ? previous
+        : { ...previous, update: null, installed: null },
+    );
+    setOpen(false);
+  }, [finishConfirm, inspector]);
 
   const togglePanel = useCallback(() => {
     if (open) {
@@ -239,10 +292,15 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     }
   }, [open, openPanel, closePanel]);
 
+  const handleBack = useCallback(() => {
+    if (!open) return;
+    if (!backStack.back()) closePanel();
+  }, [open, backStack, closePanel]);
+
   useEffect(() => {
     const onToggle = () => togglePanel();
     const onBack = () => {
-      if (open) closePanel();
+      handleBack();
     };
     const panelHasFocus = () => {
       if (!context) return true;
@@ -252,9 +310,20 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (context && handleGamepadKey(event, context, open)) return;
+      // A modal confirmation owns Escape/Back even when focus is outside the panel (for example
+      // in a portal or before focus is restored), without closing the panel.
+      if (event.key === 'Escape' && open && pendingConfirmRef.current !== null) {
+        event.preventDefault();
+        if (event.repeat === true) return;
+        handleBack();
+        return;
+      }
       // Never consume Steam's Back key while focus is outside our panel (for example inside a
       // plugin modal or a sibling document region).
-      if (event.key === 'Escape' && open && panelHasFocus()) closePanel();
+      if (event.key === 'Escape' && open && panelHasFocus()) {
+        if (event.repeat === true) return;
+        handleBack();
+      }
     };
     viewWindow.addEventListener('zerodeck:qam-toggle', onToggle);
     viewWindow.addEventListener('zerodeck:qam-back', onBack);
@@ -264,7 +333,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       viewWindow.removeEventListener('zerodeck:qam-back', onBack);
       viewWindow.removeEventListener('keydown', onKeyDown);
     };
-  }, [open, togglePanel, closePanel, context, viewWindow, viewDocument]);
+  }, [open, togglePanel, handleBack, context, viewWindow, viewDocument]);
 
   useEffect(() => {
     if (open) {
@@ -275,10 +344,11 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     }
     if (!wasOpen.current) return;
     wasOpen.current = false;
-    // Restore whatever had focus before opening. When that was the panel's own toggle, React has
-    // already unmounted it, so fall back to the freshly mounted toggle.
+    // Restore whatever had focus before opening. When the native layer is hidden, its landing
+    // button is not visible either, so leave Steam's focus alone.
     const previous = opener.current;
     opener.current = null;
+    if (variant === 'native' && props.nativeVisibility?.get() === false) return;
     if (context) {
       restoreFocus(previous, context);
       return;
@@ -288,7 +358,24 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       return;
     }
     viewDocument.querySelector<HTMLElement>('[data-testid="zerodeck-qam-toggle"]')?.focus();
-  }, [open, context, viewDocument]);
+  }, [open, context, viewDocument, variant, props.nativeVisibility]);
+
+  useEffect(() => {
+    if (pendingConfirm) {
+      hadPendingConfirm.current = true;
+      return;
+    }
+    if (!hadPendingConfirm.current) return;
+    hadPendingConfirm.current = false;
+    if (!open) return;
+    const panel = viewDocument.getElementById('zerodeck-qam-panel');
+    if (!panel) return;
+    const active = viewDocument.activeElement;
+    // Dialog restores a usable opener itself; only supply a fallback when focus was lost to the
+    // document body or a detached control.
+    if (active && active !== viewDocument.body && active.isConnected) return;
+    focusFirst(panel);
+  }, [pendingConfirm, open, viewDocument]);
 
   useEffect(() => {
     // The loader in `index.ts` owns the inventory read; the panel renders whatever it publishes.
@@ -312,64 +399,15 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   }, [props.connection, systemController]);
 
   useEffect(() => {
-    if (!open || tab !== 'system') return;
-    let cancelled = false;
-    let inFlight = false;
-    let activeAbort: AbortController | null = null;
-    const poll = async () => {
-      // A slow call (the RPC deadline is 60 s) must not stack a new poll every five seconds.
-      if (inFlight || cancelled || !systemController.getState().connected) return;
-      inFlight = true;
-      const abort = new AbortController();
-      activeAbort = abort;
-      try {
-        const cefPromise = fetchCefState(props.origin, props.getToken(), abort.signal);
-        const healthPromise = props.router
-          .call<[], unknown>('zerodeck/health')
-          .then(parsePluginHealthEntries)
-          .then(
-            (value) => ({ ok: true as const, value }),
-            () => ({ ok: false as const }),
-          );
-        const updatePromise = props.router
-          .call<[], unknown>('zerodeck/update_status')
-          .then(parseUpdateStatusReply)
-          .then(
-            (value) => ({ ok: true as const, value }),
-            () => ({ ok: false as const }),
-          );
-        const systemPromise = systemController.refresh();
-        const [cef, healthResult, updateResult] = await Promise.all([
-          cefPromise,
-          healthPromise,
-          updatePromise,
-          systemPromise,
-        ]);
-        if (cancelled) return;
-        setCefState(cef.state);
-        if (cef.ok && cef.environment) setSteamEnvironment(cef.environment);
-        if (healthResult.ok) {
-          setHealth(Object.fromEntries(healthResult.value.map((entry) => [entry.name, entry])));
-        }
-        if (updateResult.ok) {
-          setUpdate(updateResult.value.update ?? null);
-          setInstalled(updateResult.value.installed ?? null);
-        }
-      } finally {
-        if (activeAbort === abort) activeAbort = null;
-        inFlight = false;
-      }
-    };
-    void poll();
-    const timer = setInterval(() => {
-      void poll();
-    }, 5000);
+    if (!open || tab !== 'system') {
+      inspector.stop();
+      return;
+    }
+    inspector.start();
     return () => {
-      cancelled = true;
-      clearInterval(timer);
-      activeAbort?.abort();
+      inspector.stop();
     };
-  }, [open, tab, props.origin, props.getToken, props.router, systemController]);
+  }, [open, tab, inspector]);
 
   const summaries = pluginSnapshot.summaries;
   // A plugin can disappear after an uninstall or a reconnect: fall back to the list instead of
@@ -399,74 +437,84 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     });
   }, [summaries, loaded, errors]);
 
-  const togglePlugin = async (plugin: QamPluginEntry) => {
-    setBusy(plugin.name);
-    setActionError(null);
-    systemController.clearError();
-    try {
-      await props.router.call(
-        plugin.disabled ? 'loader/enable_plugin' : 'loader/disable_plugin',
-        plugin.name,
-      );
-    } catch (err: unknown) {
-      console.error(`[ZeroDeck] failed to toggle ${plugin.name}`, err);
-      setActionError({ name: plugin.name, message: describeActionError(err) });
-    } finally {
-      setBusy(undefined);
-      // The outcome may be indeterminate after a disconnect; the loader re-reads once.
-      props.loader.markInventoryStale();
-    }
+  const togglePlugin = (plugin: QamPluginEntry) => {
+    void tracker.run({
+      key: `toggle:${plugin.name}`,
+      pluginName: plugin.name,
+      kind: 'toggle',
+      task: async () => {
+        try {
+          await props.router.call(
+            plugin.disabled ? 'loader/enable_plugin' : 'loader/disable_plugin',
+            plugin.name,
+          );
+        } catch (err: unknown) {
+          console.error(`[ZeroDeck] failed to toggle ${plugin.name}`, err);
+          throw err;
+        } finally {
+          // The outcome may be indeterminate after a disconnect; the loader re-reads once.
+          if (mounted.current) props.loader.markInventoryStale();
+        }
+      },
+    });
   };
 
-  const reload = async (name: string) => {
-    setBusy(name);
-    setActionError(null);
-    systemController.clearError();
-    try {
-      await props.router.call('loader/reload_plugin', name);
-    } catch (err: unknown) {
-      const passive =
-        props.loader.pluginSummaries().find((plugin) => plugin.name === name)?.passive === true ||
-        (err instanceof Error && err.name.includes('PassivePluginError'));
-      if (!passive) {
-        // Do not hide an RPC failure behind a local reload: the backend worker may still be the
-        // broken part, and re-reading the snapshot shows the real state.
-        console.error(`[ZeroDeck] reload failed for ${name}`, err);
-        setActionError({ name, message: describeActionError(err) });
-        props.loader.markInventoryStale();
-        return;
-      }
-      // Frontend-only plugins have no backend worker to reload; refresh the bundle locally.
-      await props.loader.reload(name);
-    } finally {
-      setBusy(undefined);
-    }
+  const reload = (name: string) => {
+    void tracker.run({
+      key: `reload:${name}`,
+      pluginName: name,
+      kind: 'reload',
+      task: async () => {
+        try {
+          await props.router.call('loader/reload_plugin', name);
+        } catch (err: unknown) {
+          const passive =
+            props.loader.pluginSummaries().find((plugin) => plugin.name === name)?.passive ===
+              true ||
+            (err instanceof Error && err.name.includes('PassivePluginError'));
+          if (!passive) {
+            // Do not hide an RPC failure behind a local reload: the backend worker may still be
+            // the broken part, and re-reading the snapshot shows the real state.
+            console.error(`[ZeroDeck] reload failed for ${name}`, err);
+            throw err;
+          }
+          if (!mounted.current) return;
+          // Frontend-only plugins have no backend worker to reload; refresh the bundle locally.
+          await props.loader.reload(name);
+        } finally {
+          if (mounted.current) props.loader.markInventoryStale();
+        }
+      },
+    });
   };
 
   /** Persists a new `pluginOrder` with the plugin swapped one position. */
-  const move = async (name: string, direction: -1 | 1) => {
-    const names = props.loader.pluginSummaries().map((plugin) => plugin.name);
-    const index = names.indexOf(name);
-    const target = index + direction;
-    if (index < 0 || target < 0 || target >= names.length) return;
-    const reordered = [...names];
-    const moved = reordered[index];
-    const replaced = reordered[target];
-    if (moved === undefined || replaced === undefined) return;
-    reordered[index] = replaced;
-    reordered[target] = moved;
-    setBusy(name);
-    setActionError(null);
-    systemController.clearError();
-    try {
-      await props.router.call('loader/set_plugin_order', reordered);
-    } catch (err: unknown) {
-      console.error(`[ZeroDeck] failed to move ${name}`, err);
-      setActionError({ name, message: describeActionError(err) });
-    } finally {
-      setBusy(undefined);
-      props.loader.markInventoryStale();
-    }
+  const move = (name: string, direction: -1 | 1) => {
+    void tracker.run({
+      key: `move:${name}`,
+      pluginName: name,
+      kind: 'move',
+      task: async () => {
+        const names = props.loader.pluginSummaries().map((plugin) => plugin.name);
+        const index = names.indexOf(name);
+        const target = index + direction;
+        if (index < 0 || target < 0 || target >= names.length) return;
+        const reordered = [...names];
+        const moved = reordered[index];
+        const replaced = reordered[target];
+        if (moved === undefined || replaced === undefined) return;
+        reordered[index] = replaced;
+        reordered[target] = moved;
+        try {
+          await props.router.call('loader/set_plugin_order', reordered);
+        } catch (err: unknown) {
+          console.error(`[ZeroDeck] failed to move ${name}`, err);
+          throw err;
+        } finally {
+          if (mounted.current) props.loader.markInventoryStale();
+        }
+      },
+    });
   };
 
   const systemCheck = async () => {
@@ -497,75 +545,131 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     await systemController.plan({ kind: 'uninstall' });
   };
 
-  const installLocal = async () => {
+  const installLocal = () => {
     const openPicker = props.openPicker;
     if (!openPicker) return;
-    setBusy('__install__');
-    setActionError(null);
-    systemController.clearError();
-    try {
-      const request: FilePickerRequest = {
-        select: FILE_SELECTION,
-        startPath: props.home ?? '/home/deck',
-        includeFiles: true,
-        includeFolders: false,
-        extensions: ['.zip'],
-      };
-      bindPickerRequestOwner(request, pickerOwner);
-      const picked = await runWithPickerOwner(pickerOwner, () => openPicker(request));
-      await installLocalPlugin({ path: picked.realpath, router: props.router });
-    } catch (err: unknown) {
-      console.error('[ZeroDeck] failed to install a local plugin', err);
-      setActionError({ name: 'install', message: describeActionError(err) });
-    } finally {
-      setBusy(undefined);
-      props.loader.markInventoryStale();
-    }
+    // The tracker key makes duplicate clicks (including while the picker is open) single-flight.
+    void tracker.run({
+      key: 'install:local',
+      pluginName: INSTALL_PLUGIN,
+      kind: 'install',
+      task: async () => {
+        try {
+          const request: FilePickerRequest = {
+            select: FILE_SELECTION,
+            startPath: props.home ?? '/home/deck',
+            includeFiles: true,
+            includeFolders: false,
+            extensions: ['.zip'],
+          };
+          bindPickerRequestOwner(request, pickerOwner);
+          const picked = await runWithPickerOwner(pickerOwner, () => openPicker(request));
+          if (!mounted.current) return;
+          await installLocalPlugin({ path: picked.realpath, router: props.router });
+        } catch (err: unknown) {
+          console.error('[ZeroDeck] failed to install a local plugin', err);
+          throw err;
+        } finally {
+          if (mounted.current) props.loader.markInventoryStale();
+        }
+      },
+    });
   };
 
-  const uninstall = async (name: string) => {
-    const message = `Remove plugin ${name}?`;
-    const confirm = props.confirm ?? ((text: string) => globalThis.confirm(text));
-    let approved = false;
-    try {
-      approved = await confirm(message);
-    } catch {
-      approved = false;
+  const requestConfirm = (name: string, message: string): Promise<boolean> => {
+    if (pendingConfirmRef.current) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      const entry: PendingConfirmEntry = { name, message, backHandled: false, resolve };
+      pendingConfirmRef.current = entry;
+      backStack.push(() => {
+        entry.backHandled = true;
+        finishConfirm(false);
+      });
+      setPendingConfirm({ name, message });
+    });
+  };
+
+  const uninstall = (name: string) => {
+    if (
+      confirmingUninstall.current !== null ||
+      pendingConfirmRef.current !== null ||
+      tracker.isBusy(name)
+    ) {
+      return;
     }
-    if (!approved) return;
-    setBusy(name);
-    setActionError(null);
-    systemController.clearError();
-    try {
-      await uninstallPlugin(name, { router: props.router, confirmed: true });
-    } catch (err: unknown) {
-      console.error(`[ZeroDeck] failed to uninstall ${name}`, err);
-      setActionError({ name, message: describeActionError(err) });
-    } finally {
-      setBusy(undefined);
-      props.loader.markInventoryStale();
-    }
+    confirmingUninstall.current = name;
+    void (async () => {
+      try {
+        const message = `Remove plugin ${name}?`;
+        let approved = false;
+        if (props.confirm) {
+          try {
+            approved = await props.confirm(message);
+          } catch {
+            approved = false;
+          }
+        } else {
+          approved = await requestConfirm(name, message);
+        }
+        if (!approved || !mounted.current) return;
+        await tracker.run({
+          key: `uninstall:${name}`,
+          pluginName: name,
+          kind: 'uninstall',
+          task: async () => {
+            try {
+              await uninstallPlugin(name, { router: props.router, confirmed: true });
+            } catch (err: unknown) {
+              console.error(`[ZeroDeck] failed to uninstall ${name}`, err);
+              throw err;
+            } finally {
+              if (mounted.current) props.loader.markInventoryStale();
+            }
+          },
+        });
+      } finally {
+        if (confirmingUninstall.current === name) confirmingUninstall.current = null;
+      }
+    })();
   };
 
   const systemView = projectSystemView(systemState);
-  const effectiveError = systemState.error ?? actionError;
-
-  return createElement(QamView, {
+  const selectedBusy = selected ? selectPluginBusy(trackerState, selected) : false;
+  const pluginError = selected ? selectPluginError(trackerState, selected) : null;
+  const actionError =
+    tab === 'system'
+      ? systemState.error
+      : selected && pluginError
+        ? { name: selected, message: pluginError }
+        : null;
+  const confirmDialog = pendingConfirm
+    ? createPortal(
+        createElement(ConfirmDialog, {
+          open: true,
+          title: pendingConfirm.message,
+          message: `This removes ${pendingConfirm.name} from ZeroDeck.`,
+          onConfirm: () => finishConfirm(true),
+          onCancel: () => finishConfirm(false),
+        }),
+        viewDocument.getElementById('zerodeck-qam-panel') ?? viewDocument.body,
+      )
+    : null;
+  const view = createElement(QamView, {
     open,
     variant,
     plugins,
     selected,
     errors,
-    cefState,
-    steamEnvironment,
+    cefState: inspectorState.cefState,
+    steamEnvironment: inspectorState.environment,
     steamStrategy: (globalThis as { __zerodeckSteamStrategy?: string }).__zerodeckSteamStrategy,
     surface: props.surface,
     tab,
-    busy,
-    actionError: effectiveError,
-    health,
-    update,
-    installed,
+    busy: selectedBusy && selected ? selected : undefined,
+    actionError,
+    health: inspectorState.health,
+    update: inspectorState.update,
+    installed: inspectorState.installed,
     systemStatus: systemView.status,
     systemOperation: systemView.operation,
     systemPlan: systemView.plan,
@@ -595,34 +699,29 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     },
     onToggleOpen: togglePanel,
     onOpenTab: (next) => {
-      setActionError(null);
-      systemController.clearError();
       setTab(next);
     },
     onSelect: (name) => {
-      setActionError(null);
-      systemController.clearError();
       setSelected(name);
     },
     onBack: () => {
-      setActionError(null);
-      systemController.clearError();
       setSelected(undefined);
     },
     onTogglePlugin: (plugin) => {
-      void togglePlugin(plugin);
+      togglePlugin(plugin);
     },
     onReload: (name) => {
-      void reload(name);
+      reload(name);
     },
     onInstallLocal: () => {
-      void installLocal();
+      installLocal();
     },
     onUninstall: (name) => {
-      void uninstall(name);
+      uninstall(name);
     },
     onMove: (name, direction) => {
-      void move(name, direction);
+      move(name, direction);
     },
   });
+  return confirmDialog ? createElement(Fragment, null, view, confirmDialog) : view;
 }

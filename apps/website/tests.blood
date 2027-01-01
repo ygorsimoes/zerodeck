@@ -888,6 +888,40 @@ test "benchmark ratio math is direction-aware with honest losses and zero guards
     assert bench_format_value("ms".clone(), 10.0f64) == "10.00 ms"
 }
 
+test "benchmark source chain prefers env, then bench/latest.json, then bench/baseline.json" {
+    provide { std.sys.SystemFs } {
+        let root: str = "/var/tmp/zerodeck-website-bench-chain"
+        let _ = try { std.sys.Fs.remove_tree(root.clone())? }
+        let zero_text: str = std.sys.Fs.read_text("apps/website/testdata/benchmarks-zero-only.json")?
+        test_write_file(root.clone(), "bench/baseline.json", zero_text.clone())?
+        match load_benchmark_data(root.clone(), .None)? {
+            .Some(d) => {
+                assert d.source_kind == "baseline"
+                assert !bench_has_rival_data(d.clone())
+            }
+            .None => assert false,
+        }
+        let both_text: str = std.sys.Fs.read_text("apps/website/testdata/benchmarks-latest-both.json")?
+        test_write_file(root.clone(), "bench/latest.json", both_text.clone())?
+        match load_benchmark_data(root.clone(), .None)? {
+            .Some(d) => {
+                assert d.source_kind == "latest"
+                assert bench_has_rival_data(d.clone())
+                assert d.commit == "0123456789abcdef0123456789abcdef01234567"
+            }
+            .None => assert false,
+        }
+        match load_benchmark_data(root.clone(), .Some("bench/baseline.json".clone()))? {
+            .Some(d) => {
+                assert d.source_kind == "env"
+                assert !bench_has_rival_data(d.clone())
+            }
+            .None => assert false,
+        }
+        let _ = try { std.sys.Fs.remove_tree(root)? }
+    }
+}
+
 test "fixture benchmark results render both players, computed ratio, raw JSON, not-measured list and teaser" {
     provide { std.sys.SystemFs } {
         let out_dir: str = "/var/tmp/zerodeck-website-bench-fixture"
@@ -903,6 +937,13 @@ test "fixture benchmark results render both players, computed ratio, raw JSON, n
         let page: str = std.sys.Fs.read_text("${out_dir}/benchmarks/index.html")?
         assert page.contains("<title>Benchmarks — ZeroDeck</title>")
         assert page.contains("Measured on every merge")
+        assert page.contains("ZeroDeck vs Decky Loader v4.0.0")
+        assert page.contains("zd-bench-claim")
+        assert page.contains("data-stat=\"startup\"")
+        assert page.contains("data-stat=\"size\"")
+        assert page.contains("data-stat=\"memory\"")
+        assert page.contains("data-stat=\"throughput\"")
+        assert page.contains("2.00× higher throughput")
         assert page.contains("data-metric-id=\"binary_bytes\"")
         assert page.contains("data-player=\"zerodeck\"")
         assert page.contains("data-player=\"decky\"")
@@ -914,6 +955,8 @@ test "fixture benchmark results render both players, computed ratio, raw JSON, n
         assert page.contains("id=\"plugins\"")
         assert page.contains("1.25× slower · rival faster")
         assert page.contains("zd-bench-factor--loss")
+        assert page.contains("zd-bench-metric--loss")
+        assert page.contains("zd-bench-loss-note")
         assert page.contains("noisier (CV &gt; 20%)")
         assert page.contains("href=\"/zerodeck/benchmarks/latest.json\"")
         assert page.contains("full results →")
@@ -929,11 +972,24 @@ test "fixture benchmark results render both players, computed ratio, raw JSON, n
         assert page.contains("PyInstaller")
         assert page.contains("system Python")
         assert page.contains("id=\"not-measured\"")
-        assert page.contains("href=\"#size\"")
+        assert page.contains("href=\"#summary\"")
         assert page.contains("href=\"#startup\"")
-        assert page.contains("href=\"#rpc\"")
+        assert page.contains("href=\"#size\"")
         assert page.contains("href=\"#memory\"")
+        assert page.contains("href=\"#rpc\"")
         assert page.contains("href=\"#not-measured\"")
+        assert page.contains("href=\"#method\"")
+        let summary_pos: u64 = find_sub(page.clone(), "id=\"summary\"".clone(), 0u64) ?? 999999u64
+        let startup_pos: u64 = find_sub(page.clone(), "id=\"startup\"".clone(), 0u64) ?? 999999u64
+        let size_pos: u64 = find_sub(page.clone(), "id=\"size\"".clone(), 0u64) ?? 999999u64
+        let memory_pos: u64 = find_sub(page.clone(), "id=\"memory\"".clone(), 0u64) ?? 999999u64
+        let rpc_pos: u64 = find_sub(page.clone(), "id=\"rpc\"".clone(), 0u64) ?? 999999u64
+        let method_pos: u64 = find_sub(page.clone(), "id=\"method\"".clone(), 0u64) ?? 999999u64
+        assert summary_pos < startup_pos
+        assert startup_pos < size_pos
+        assert size_pos < memory_pos
+        assert memory_pos < rpc_pos
+        assert rpc_pos < method_pos
 
         let raw: str = std.sys.Fs.read_text("${out_dir}/benchmarks/latest.json")?
         assert raw.contains("\"schema_version\": 2")
@@ -956,11 +1012,16 @@ test "fixture benchmark results render both players, computed ratio, raw JSON, n
     }
 }
 
-test "committed baseline renders ZeroDeck-only rows and fabricates no Decky comparison" {
+test "rivals-empty fixture renders ZeroDeck-only rows and fabricates no Decky comparison" {
     provide { std.sys.SystemFs } {
         let out_dir: str = "/var/tmp/zerodeck-website-bench-baseline"
         let _ = try { std.sys.Fs.remove_tree(out_dir.clone())? }
-        let rep = build_site_at(".", out_dir.clone(), "rev-baseline")?
+        let rep = build_site_at_with_bench(
+            ".".clone(),
+            out_dir.clone(),
+            "rev-baseline".clone(),
+            .Some("apps/website/testdata/benchmarks-zero-only.json".clone()),
+        )?
         assert rep.pages.len() >= 4u64
 
         let page: str = std.sys.Fs.read_text("${out_dir}/benchmarks/index.html")?
@@ -968,8 +1029,10 @@ test "committed baseline renders ZeroDeck-only rows and fabricates no Decky comp
         assert page.contains("data-player=\"zerodeck\"")
         assert !page.contains("data-player=\"decky\"")
         assert !page.contains("zd-bench-factor")
+        assert !page.contains("zd-bench-stats")
         assert !page.contains("× faster")
         assert !page.contains("× slower")
+        assert !page.contains("× smaller")
         assert page.contains("zd-bench-rival-pending")
         assert page.contains("Rival comparison published after the first main merge")
         assert page.contains("Decky Loader v4.0.0")
@@ -981,6 +1044,47 @@ test "committed baseline renders ZeroDeck-only rows and fabricates no Decky comp
         assert landing.contains("Rival comparison published after the first main merge.")
         assert !landing.contains("× faster")
         assert landing.contains("href=\"/zerodeck/benchmarks/\"")
+        let _ = try { std.sys.Fs.remove_tree(out_dir)? }
+    }
+}
+
+test "default build without env renders the measured comparison from bench/latest.json" {
+    provide { std.sys.SystemFs } {
+        let out_dir: str = "/var/tmp/zerodeck-website-bench-latest"
+        let _ = try { std.sys.Fs.remove_tree(out_dir.clone())? }
+        let rep = build_site_at(".", out_dir.clone(), "rev-latest")?
+        assert rep.pages.len() >= 4u64
+
+        let page: str = std.sys.Fs.read_text("${out_dir}/benchmarks/index.html")?
+        assert page.contains("ZeroDeck vs Decky Loader v4.0.0")
+        assert page.contains("zd-bench-claim")
+        assert page.contains("zd-bench-stats")
+        assert page.contains("data-stat=\"startup\"")
+        assert page.contains("data-stat=\"size\"")
+        assert page.contains("data-stat=\"memory\"")
+        assert page.contains("data-stat=\"throughput\"")
+        assert page.contains("data-player=\"zerodeck\"")
+        assert page.contains("data-player=\"decky\"")
+        assert page.contains("zd-bench-stat-block--loss")
+        assert page.contains("rival wins")
+        assert page.contains("× smaller")
+        assert page.contains("× faster")
+        assert page.contains("committed <code>bench/latest.json</code>")
+        assert page.contains(">local-docker")
+        assert page.contains("href=\"/zerodeck/benchmarks/latest.json\"")
+        let raw: str = std.sys.Fs.read_text("${out_dir}/benchmarks/latest.json")?
+        assert raw.contains("\"schema_version\": 2")
+        assert raw.contains("\"id\": \"decky-loader\"")
+        let raw_page: str = std.sys.Fs.read_text("${out_dir}/benchmarks/index.html")?
+        assert raw_page.contains("ZeroDeck vs Decky Loader v4.0.0")
+
+        let landing: str = std.sys.Fs.read_text("${out_dir}/index.html")?
+        assert landing.contains("zd-bench-teaser")
+        assert landing.contains("× smaller")
+        assert landing.contains("× faster")
+        assert landing.contains("Decky Loader v4.0.0")
+        assert landing.contains("href=\"/zerodeck/benchmarks/\"")
+        assert landing.contains("full results →")
         let _ = try { std.sys.Fs.remove_tree(out_dir)? }
     }
 }

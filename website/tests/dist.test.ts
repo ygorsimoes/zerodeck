@@ -94,6 +94,28 @@ test('exported docs sidebar groups pages in order', () => {
   );
 });
 
+test('landing teaser and benchmarks page render the measured comparison snapshot', () => {
+  const landing = readFileSync(path.join(distDir, 'index.html'), 'utf8');
+  const teaser = landing.match(/<section id="benchmarks"[\s\S]*?<\/section>/)?.[0] ?? '';
+  assert.ok(teaser.includes('zd-bench-teaser-line'));
+  assert.match(teaser, /× smaller/);
+  assert.match(teaser, /× faster/);
+  assert.ok(teaser.includes('Decky Loader v4.0.0'));
+  assert.ok(teaser.includes('href="/zerodeck/benchmarks/"'));
+
+  const benchmarks = readFileSync(path.join(distDir, 'benchmarks/index.html'), 'utf8');
+  assert.ok(benchmarks.includes('ZeroDeck vs Decky Loader v4.0.0'));
+  assert.ok(benchmarks.includes('data-stat="startup"'));
+  assert.ok(benchmarks.includes('data-stat="size"'));
+  assert.ok(benchmarks.includes('data-stat="memory"'));
+  assert.ok(benchmarks.includes('data-stat="throughput"'));
+  assert.ok(benchmarks.includes('data-player="zerodeck"'));
+  assert.ok(benchmarks.includes('data-player="decky"'));
+  assert.ok(benchmarks.includes('zd-bench-stat-block--loss'));
+  assert.ok(benchmarks.includes('zd-bench-cred'));
+  assert.ok(existsSync(path.join(distDir, 'benchmarks/latest.json')));
+});
+
 test('docs overview title does not repeat the ZeroDeck brand', () => {
   const html = readFileSync(path.join(distDir, 'docs/index.html'), 'utf8');
   assert.match(html, /<title>ZeroDeck documentation<\/title>/);

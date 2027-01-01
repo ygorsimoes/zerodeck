@@ -72,7 +72,7 @@ function contrastRatio(a: string, b: string): number {
 }
 
 test.describe('skip link and landmarks', () => {
-  const routes = ['/', '/docs/', '/docs/architecture/wire-protocol/', '/404.html'];
+  const routes = ['/', '/benchmarks/', '/docs/', '/docs/architecture/wire-protocol/', '/404.html'];
 
   for (const route of routes) {
     test(`${route} exposes a skip link, one main landmark and top-level navigation`, async ({
@@ -312,7 +312,7 @@ test('prefers-reduced-motion disables smooth scrolling and hover transforms', as
 });
 
 test.describe('320px and 360px overflow', () => {
-  const routes = ['/', '/docs/', '/docs/architecture/wire-protocol/', '/404.html'];
+  const routes = ['/', '/benchmarks/', '/docs/', '/docs/architecture/wire-protocol/', '/404.html'];
 
   for (const width of [320, 360]) {
     test(`no horizontal overflow at ${width}px`, async ({ page }) => {
@@ -566,7 +566,13 @@ test('landing clarifies Blood, qualifies Decky compatibility and links claims to
 
 test('all routes keep visible interactive targets at least 24px', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
-  for (const route of ['/', '/docs/', '/docs/architecture/wire-protocol/', '/404.html']) {
+  for (const route of [
+    '/',
+    '/benchmarks/',
+    '/docs/',
+    '/docs/architecture/wire-protocol/',
+    '/404.html',
+  ]) {
     await page.goto(`${BASE}${route}`);
     const small = await page.evaluate(() => {
       const issues: string[] = [];

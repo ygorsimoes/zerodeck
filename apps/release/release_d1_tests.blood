@@ -411,17 +411,18 @@ priv fn d1_seed_package_root(root: str) -> str needs { std.sys.Fs, std.test.Asse
     d1_write_text("${root}/deploy/update/ARCHIVE-README.md.in", "# Archive readme\n")
     d1_write_text("${root}/deploy/update/ARCHIVE-DOCS-README.md.in", "# Archive docs\n")
     d1_write_text("${root}/deploy/update/RELEASE.md", "# Release runbook\n\n[Steam Deck guide](../../docs/guides/steamdeck.md) and [Contributor quickstart](../../docs/guides/quickstart.md).\n")
-    d1_write_text("${root}/docs/guides/steamdeck.md", "# Steam Deck guide\n\n[Quickstart](quickstart.md) and [Runbook](../../deploy/update/RELEASE.md).\n")
-    d1_write_text("${root}/docs/guides/quickstart.md", "# Contributor quickstart\n\n[Development](development.md) and [Troubleshooting](troubleshooting.md).\n")
-    d1_write_text("${root}/docs/guides/troubleshooting.md", "# Troubleshooting\n\n[Quickstart](quickstart.md) and [Dockerfile](../../tools/blood/Dockerfile).\n")
-    d1_write_text("${root}/docs/guides/development.md", "# Development\n\n[Blood](../../tools/blood/README.md) and [Protocol](../../frontend/src/protocol/README.md).\n")
+    d1_write_text("${root}/docs/guides/steamdeck.md", "# Steam Deck guide\n\n[Quickstart](quickstart.md), [Runbook](../../deploy/update/RELEASE.md) and [Performance budgets](../architecture/performance-budget.md).\n")
+    d1_write_text("${root}/docs/guides/quickstart.md", "# Contributor quickstart\n\n[Development](development.md), [Troubleshooting](troubleshooting.md) and [Performance budgets](../architecture/performance-budget.md).\n")
+    d1_write_text("${root}/docs/guides/troubleshooting.md", "# Troubleshooting\n\n[Quickstart](quickstart.md), [Dockerfile](../../tools/blood/Dockerfile) and [Performance budgets](../architecture/performance-budget.md).\n")
+    d1_write_text("${root}/docs/guides/development.md", "# Development\n\n[Blood](../../tools/blood/README.md), [Protocol](../../frontend/src/protocol/README.md) and [Performance budgets](../architecture/performance-budget.md). See [CONTRIBUTING § CI](../../CONTRIBUTING.md#ci) and [justfile](../../justfile).\n")
     d1_write_text("${root}/docs/architecture/compatibility-matrix.md", "# Compatibility matrix\n")
     d1_write_text("${root}/docs/architecture/threat-model.md", "# Threat model\n\n[Security](../../SECURITY.md), [Wire](wire-protocol.md), [ADR](adr/0022-qam-admin-authorization.md).\n")
-    d1_write_text("${root}/docs/architecture/wire-protocol.md", "# Wire protocol\n\n[Map](../README.md).\n")
+    d1_write_text("${root}/docs/architecture/wire-protocol.md", "# Wire protocol\n\n[Map](../README.md).\n\n- If the daemon has no recorded outcome, a replay executes only when its route is in the side-effect-free allowlist: `utilities/ping`, `utilities/filepicker`, `loader/get_plugins`, `loader/get_settings`, `zerodeck/health`, `zerodeck/update_status`, `zerodeck/system/status`, and `zerodeck/system/operation`. Every other route is mutating.\n")
     d1_write_text("${root}/docs/architecture/adr/0022-qam-admin-authorization.md", "# ADR\n")
     d1_write_text("${root}/docs/architecture/qam-probe.md", "# QAM probe\n")
     d1_write_text("${root}/docs/architecture/qam-qa.md", "# QAM QA\n")
     d1_write_text("${root}/docs/architecture/performance-budget.md", "# Performance\n")
+    d1_write_text("${root}/packages/contracts/routes.blood", "pub const REPLAY_SAFE_ROUTES: [str; 8] = [\n    \"utilities/ping\"\n    \"utilities/filepicker\"\n    \"loader/get_plugins\"\n    \"loader/get_settings\"\n    \"zerodeck/health\"\n    \"zerodeck/update_status\"\n    \"zerodeck/system/status\"\n    \"zerodeck/system/operation\"\n]\n")
     d1_write_text("${root}/SECURITY.md", "# Security\n\n[Threat model](docs/architecture/threat-model.md) and [Docs](docs/README.md).\n")
     d1_write_text("${root}/tools/blood/README.md", "# Blood tools\n")
     d1_write_text("${root}/tools/blood/Dockerfile", "FROM scratch\n")
@@ -521,10 +522,34 @@ test "D1 package extracts a local tar fixture with docker and emits valid archiv
             }
             .Err(err) => std.test.fail_msg("archive docs-links: ${err}"),
         }
+        match check_wire_protocol_allowlist(wrapper_dir.clone()) {
+            .Ok(report) => {
+                if report.failures.len() > 0u64 {
+                    std.test.fail_msg("archive wire-protocol allowlist failed: ${report.failures[0]}")
+                }
+            }
+            .Err(err) => std.test.fail_msg("archive wire-protocol allowlist: ${err}"),
+        }
         let archive_release: str = d1_read(path_join(wrapper_dir.clone(), "docs/RELEASE.md"))
         assert archive_release.contains("](guides/steamdeck.md)")
         assert archive_release.contains("](guides/quickstart.md)")
         assert !archive_release.contains("](../../docs/guides/")
+        let expected_guides: [str; 4] = [
+            "docs/guides/steamdeck.md",
+            "docs/guides/quickstart.md",
+            "docs/guides/troubleshooting.md",
+            "docs/guides/development.md",
+        ]
+        for guide in expected_guides {
+            let archive_guide: str = d1_read(path_join(wrapper_dir.clone(), guide.clone()))
+            assert archive_guide.contains("](../PERFORMANCE.md)")
+            assert !archive_guide.contains("](../architecture/performance-budget.md)")
+        }
+        let archive_dev_guide: str = d1_read(path_join(wrapper_dir.clone(), "docs/guides/development.md"))
+        assert archive_dev_guide.contains("](https://github.com/ygorsimoes/zerodeck/blob/main/CONTRIBUTING.md#ci)")
+        assert archive_dev_guide.contains("](https://github.com/ygorsimoes/zerodeck/blob/main/justfile)")
+        assert !archive_dev_guide.contains("](../../CONTRIBUTING.md")
+        assert !archive_dev_guide.contains("](../../justfile)")
         let repo_release: str = d1_read(path_join(wrapper_dir, "deploy/update/RELEASE.md"))
         assert repo_release.contains("](../../docs/guides/steamdeck.md)")
         let sums_st: Option<std.sys.Stat> = try {

@@ -1,4 +1,4 @@
-# 0027 — Blood Web replaces Astro and Fumadocs for the website
+# 0028 — Blood Web replaces Astro and Fumadocs for the website
 
 - **Status:** Accepted
 - **Date:** 2027-01-01

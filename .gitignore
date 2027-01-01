@@ -34,8 +34,13 @@ dist/
 
 # Website build output and test artifacts
 website/dist-blood/
+website/dist/
+website/.astro/
+website/.generated/
+website/public/
 website/test-results/
 website/playwright-report/
+website/results/
 
 # Blood build cache
 .blood/

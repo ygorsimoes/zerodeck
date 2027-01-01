@@ -1702,12 +1702,6 @@ priv fn pin_collect_allowlist(root: str) -> Vec<str> needs { std.sys.Fs } {
     pin_walk_suffix_files(root.clone(), "docs", [".md"], mut out)
     pin_walk_suffix_files(
         root.clone(),
-        "website/src",
-        [".astro", ".ts", ".tsx"],
-        mut out,
-    )
-    pin_walk_suffix_files(
-        root.clone(),
         ".github",
         [".yml", ".yaml", ".md"],
         mut out,

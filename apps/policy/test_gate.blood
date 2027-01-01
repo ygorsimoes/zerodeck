@@ -74,6 +74,7 @@ priv fn default_allowed_skip_reasons() -> Vec<str> {
     reasons.push("requires non-root privileges")
     reasons.push("requires ZERODECK_LIFECYCLE_MANUAL and ZERODECK_LIFECYCLE_MANAGED")
     reasons.push("requires Linux kernel boot_id at /proc/sys/kernel/random/boot_id")
+    reasons.push("missing optional pinned Decky Loader v4.0.0 binary")
     reasons
 }
 

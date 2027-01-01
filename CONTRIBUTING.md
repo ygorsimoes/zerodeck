@@ -9,7 +9,7 @@ gate a merge, the commit conventions and the clean-room rules.
 git clone https://github.com/ygorsimoes/zerodeck.git
 cd zerodeck
 just setup      # once: build the pinned dev and Blood images and install workspace dependencies
-just check      # local checks: Blood, policy, Python, frontend, website and release scripts
+just check      # local checks: Blood, policy, Python, frontend, website, docs links and release scripts
 just dev        # build and run zerodeckd via ./scripts/dev run (apps/dev) on 127.0.0.1:1337
 ```
 
@@ -52,6 +52,20 @@ guides. The [documentation map](docs/README.md) lists the canonical page for eve
 - Keep existing good comments: this standard applies to new and edited code and to the sweep, not
   to churning correct comments.
 
+### Package manifests and the dependency graph
+
+Every workspace `package.blood` must start with a non-empty `///` header on its first line. The
+header is the package's responsibility and invariant contract: `zerodeck-policy graph` fails when it
+is missing and exports its first line as the node `doc` field of `zerodeck-policy graph --json`.
+Package ownership is not encoded in the manifest; [`.github/CODEOWNERS`](.github/CODEOWNERS) is the
+fallback owner map for review assignment.
+
+`zerodeck-policy graph --json` (wrapped by `just graph`, which forwards extra arguments) is the
+machine-readable package map: `nodes` carry `dir`, `name`, `caps`, `test_caps`, `deps` and `doc`,
+and `edges` carry the production dependencies. Use it (or the manifests it reads) instead of copying
+member lists or counts; [`docs/architecture/overview.md`](docs/architecture/overview.md) is the
+human entry point and [`workspace.blood`](workspace.blood) remains the membership declaration.
+
 ## Development environment
 
 Docker is the default way to develop ZeroDeck. The `dev` stage of the root
@@ -81,19 +95,19 @@ and local plugin testing. For direct `blood` commands in the Blood-only image wi
 
 ```bash
 just setup   # once (and after toolchain changes): build both images and install workspace deps
-just check   # local checks: Blood, policy, Python, frontend, website and release scripts
+just check   # local checks: Blood, policy, Python, frontend, website, docs links and release scripts
 just dev     # build and run zerodeckd via ./scripts/dev on 127.0.0.1:1337
 just --list  # complete, current recipe inventory; `just <recipe>` runs in the pinned container
 ```
 
 `just check` runs `_check` inside the `dev` container: Blood lint, native + VM tests, DTO parity,
 the seven shipped app builds and release security check, Python lint/tests, frontend
-lint/build/tests, website lint/build/tests and release-script checks. It does **not** run
-`docs-links`, `lint-infra`, `py-matrix`, `dev-smoke`, `clean-host-smoke`, `bench-smoke`, Docker
+lint/build/tests, website lint/build/tests, release-script checks and `docs-links`. It does
+**not** run `lint-infra`, `py-matrix`, `dev-smoke`, `clean-host-smoke`, `bench-smoke`, Docker
 packaging (`check-runtime`), `test-lifecycle`, `test-recovery`, `test-qualification` or
 `test-privileged`; run those recipes explicitly when your change needs them. `just ci` runs
-`check py-matrix lint-infra smoke test-privileged` and likewise omits lifecycle/recovery/
-qualification, Docker `check-runtime`, `clean-host-smoke`, `bench-smoke` and `docs-links`.
+`check py-matrix lint-infra smoke test-privileged _docs-links` and likewise omits lifecycle/recovery/
+qualification, Docker `check-runtime`, `clean-host-smoke` and `bench-smoke`.
 Blood 0.0.29 has no line-coverage tool equivalent to LLVM coverage; coverage is tracked through
 the per-package test inventory and `pkg/verify` property/model tests instead.
 
@@ -136,8 +150,8 @@ stable for branch protection, with the `blood` job running the Blood verificatio
 
 | Job | Recipe | Required on `main` |
 |---|---|:---:|
-| `blood` | `just check-blood` — `_blood-lint` (`_policy-check` + `blood check`), `_blood-test` (native + VM lanes), `_dto-check`, `_blood-build` (7 shipped app binaries; `apps/policy` is built in `_policy-check`) and `_release-security-check`; then `just bench-smoke` | ✅ |
-| `infra` | `just lint-infra` — toolchain pins, sysroot sync, compose config, actionlint, zizmor and hadolint | ✅ |
+| `blood` | `just check-blood` — `_blood-lint` (`_policy-check` + `blood check`), `_blood-test` (native + VM lanes), `_dto-check`, `_blood-build` (7 shipped app binaries; `apps/policy` is built in `_policy-check`) and `_release-security-check`; then `just docs-links`, `just bench-smoke` and `just bench-gate` (binary-size and PSS hard gates) | ✅ |
+| `infra` | `just lint-infra` — toolchain pins, sysroot sync, compose config, actionlint, zizmor, hadolint, shellcheck and repo rules (`tools/check-repo-rules.py`); the job also runs the gitleaks secret scan | ✅ |
 | `python-tests` | `just py-test-on <version>` on the `3.10–3.13` matrix | |
 | `python` (after `python-tests`) | `just check-python` + `just check-release-scripts` + `just dev-smoke` (requires the full `python-tests` matrix) | ✅ |
 | `clean-host` | `just clean-host-smoke` (bare non-root bootstrap diagnostics without Blood or Docker) | |
@@ -146,6 +160,18 @@ stable for branch protection, with the `blood` job running the Blood verificatio
 | `docker` | runtime image build, no frontend source maps, `just build-browser-harness`, `just check-runtime <tag>`, exports the `ci-package` artifact | ✅ |
 | `lifecycle` (after `docker`) | `just test-lifecycle` (native suites: `apps/installer`, `apps/recover`, all `packages/lifecycle/*`), `just test-recovery`, and `just test-qualification` on the `ci-package` artifact (extra preview requirement, not a required `main` check) | |
 | `privileged` | `just test-privileged` | |
+
+### Automated checks
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) is authoritative for what fails a PR, and the
+[`justfile`](justfile) owns each recipe behind those jobs. The gates cover Blood policy, version,
+tests, builds and DTO parity; `just docs-links` (inside `just check` and the `blood` CI job;
+`just test-release-package <archive>` repeats it on the manual archive); Python, frontend and website
+checks; `just lint-infra` (pins, sysroot sync, compose, workflows, Dockerfile, shellcheck and
+`tools/check-repo-rules.py`, which also rejects stale `just <recipe>` references in docs); the
+gitleaks secret scan in the `infra` job; the binary-size and PSS budget gate (`just bench-gate`);
+release-script checks; and Docker runtime verification. `just doctor` prints grouped local
+environment diagnostics and exits non-zero on failures, with `fix:` lines for each problem.
 
 ### Other workflows
 
@@ -245,11 +271,12 @@ Run `blood pkg fetch` once to populate `$HOME/.cache/blood`. Recipes that are Do
 - User-facing procedures belong in the [Steam Deck guide](docs/guides/steamdeck.md); architecture,
   wire contracts and security details belong under [`docs/architecture/`](docs/architecture) and
   [`SECURITY.md`](SECURITY.md). Do not duplicate a procedure across the README, guide and runbook.
-- `just docs-links` (which runs `zerodeck-release docs-links check`) checks relative Markdown links,
-  bare `#anchor` fragments against local Markdown headings, and required pages. It skips fenced and
-  inline code, HTML comments, absolute URLs and ignored directories. Run it after moving, renaming
-  or adding a referenced page or heading. `just test-release-package <archive>` runs the same link
-  check against the documentation packaged inside a manual archive.
+- `just docs-links` (also run by `just check` and the `blood` CI job, and backed by
+  `zerodeck-release docs-links check`) checks relative Markdown links, bare `#anchor` fragments
+  against local Markdown headings, and required pages. It skips fenced and inline code, HTML
+  comments, absolute URLs and ignored directories. Run it after moving, renaming or adding a
+  referenced page or heading. `just test-release-package <archive>` runs the same link check against
+  the documentation packaged inside a manual archive.
 - Architecture decisions are recorded as ADRs in [`docs/architecture/adr/`](docs/architecture/adr).
   Do not rewrite an accepted ADR; add a new one and list it in the ADR index. Committed
   multi-session plans live under [`docs/plans/`](docs/plans/README.md); they are working memory,
@@ -291,7 +318,7 @@ Every PR title follows `<type>(<optional scope>): <short imperative summary>` an
    the `justfile`, `.github/`, lifecycle/recovery code or documentation, also run the relevant
    recipes from [CI](#ci) (`.github/workflows/ci.yml` is authoritative; `just ci` adds
    `py-matrix`, `lint-infra`, `smoke` and `test-privileged`, but not lifecycle/recovery,
-   `check-runtime`, `clean-host-smoke`, `bench-smoke` or `docs-links`).
+   `check-runtime`, `clean-host-smoke` or `bench-smoke`).
 3. Fill in the [pull request template](.github/pull_request_template.md), including the exact
    commands you ran and any optional on-device evidence.
 4. Keep the PR focused and small enough to review clearly.

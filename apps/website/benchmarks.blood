@@ -436,6 +436,12 @@ pub fn bench_metric_factor_text(metric: BenchMetric, rival: BenchStats) -> Optio
         } else {
             .Some("${rendered}× larger · rival smaller")
         }
+    } else if metric.unit == "req/s" {
+        if z_better {
+            .Some("${rendered}× higher throughput")
+        } else {
+            .Some("${rendered}× lower throughput · rival faster")
+        }
     } else if z_better {
         .Some("${rendered}× faster")
     } else {
@@ -529,6 +535,62 @@ pub fn bench_find_metric(data: BenchData, id: str) -> Option<BenchMetric> {
     .None
 }
 
+/// One metric's ZeroDeck-vs-rival comparison with a computed winner-advantage factor (>= 1).
+pub struct BenchComparison {
+    pub id: str,
+    pub factor: f64,
+    pub better: bool,
+    pub unit: str,
+    pub direction: str,
+    pub zerodeck_median: f64,
+    pub rival_median: f64,
+}
+
+/// Computes the direction-aware comparison for a metric id, or `None` when the metric or its rival
+/// stats are absent or non-positive.
+pub fn bench_compare_metric(data: BenchData, id: str) -> Option<BenchComparison> {
+    let metric: BenchMetric = match bench_find_metric(data, id.clone()) {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    let rival: BenchStats = match metric.decky.clone() {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let factor: f64 = match bench_comparison_factor(
+        metric.zerodeck.median,
+        rival.median,
+        metric.direction.clone(),
+    ) {
+        .Some(f) => f,
+        .None => return .None,
+    }
+    .Some(BenchComparison {
+        id: id.clone(),
+        factor,
+        better: bench_zerodeck_better(
+            metric.zerodeck.median,
+            rival.median,
+            metric.direction.clone(),
+        ),
+        unit: metric.unit.clone(),
+        direction: metric.direction.clone(),
+        zerodeck_median: metric.zerodeck.median,
+        rival_median: rival.median,
+    })
+}
+
+/// Short display name for the pinned rival without the version suffix (e.g. `Decky Loader`).
+pub fn bench_rival_name(data: BenchData) -> str {
+    if data.rivals.len() > 0u64 {
+        let rival: BenchRival = data.rivals[0u64].clone()
+        if rival.display_name.len() > 0u64 {
+            return rival.display_name
+        }
+    }
+    "Decky Loader".clone()
+}
+
 /// Display label for the pinned rival (e.g. `Decky Loader v4.0.0`).
 pub fn bench_rival_label(data: BenchData) -> str {
     if data.rivals.len() > 0u64 {
@@ -613,18 +675,18 @@ priv fn render_bench_player(
     out.push_str("<div class=\"zd-bench-player zd-bench-player--")
     out.push_str(bar_class)
     out.push_str("\" data-player=\"")
-    out.push_str(player_key)
+    bench_push_escaped(mut out, player_key)
     out.push_str("\">\n<span class=\"zd-bench-player-name\">")
     bench_push_escaped(mut out, display_name)
-    out.push_str("</span>\n<span class=\"zd-bench-value\">")
-    bench_push_escaped(mut out, value_text.clone())
     out.push_str("</span>\n<div class=\"zd-bench-track\" role=\"img\" aria-label=\"")
     bench_push_escaped(mut out, "${display_name} ${value_text}")
     out.push_str("\"><span class=\"zd-bench-bar zd-bench-bar--")
-    out.push_str(bar_class)
+    bench_push_escaped(mut out, bar_class)
     out.push_str("\" style=\"width: ")
     out.push_str(std.text.fmt_f64_fixed(width, 2u64))
-    out.push_str("%\"></span></div>\n<span class=\"zd-bench-stat\">")
+    out.push_str("%\"></span></div>\n<span class=\"zd-bench-value\">")
+    bench_push_escaped(mut out, value_text.clone())
+    out.push_str("</span>\n<span class=\"zd-bench-stat\">")
     bench_push_escaped(mut out, bench_stats_note(stats))
     out.push_str("</span>\n</div>\n")
 }
@@ -635,7 +697,22 @@ priv fn render_bench_metric_row(
     metric: BenchMetric,
     rival_label: str,
 ) {
-    out.push_str("<article class=\"zd-bench-metric\" data-metric-id=\"")
+    let row_loss: bool = false
+    match metric.decky.clone() {
+        .Some(rival) => {
+            row_loss = bench_factor_is_loss(
+                metric.zerodeck.median,
+                rival.median,
+                metric.direction.clone(),
+            )
+        }
+        .None => {}
+    }
+    out.push_str("<article class=\"zd-bench-metric")
+    if row_loss {
+        out.push_str(" zd-bench-metric--loss")
+    }
+    out.push_str("\" data-metric-id=\"")
     bench_push_escaped(mut out, metric.id.clone())
     out.push_str("\">\n<div class=\"zd-bench-metric-head\">\n<h3 class=\"zd-bench-metric-label\">")
     bench_push_escaped(mut out, metric.label.clone())
@@ -645,7 +722,7 @@ priv fn render_bench_metric_row(
             match bench_metric_factor_text(metric.clone(), rival.clone()) {
                 .Some(factor_text) => {
                     out.push_str("<span class=\"zd-bench-factor")
-                    if bench_factor_is_loss(metric.zerodeck.median, rival.median, metric.direction.clone()) {
+                    if row_loss {
                         out.push_str(" zd-bench-factor--loss")
                     }
                     out.push_str("\">")
@@ -688,6 +765,9 @@ priv fn render_bench_metric_row(
         .None => {}
     }
     out.push_str("</div>\n")
+    if row_loss {
+        out.push_str("<p class=\"zd-bench-loss-note\">Rival is better on this metric — shown unedited alongside the ZeroDeck value.</p>\n")
+    }
     if metric.fairness_note.len() > 0u64 {
         out.push_str("<p class=\"zd-bench-note\">")
         bench_push_escaped(mut out, metric.fairness_note.clone())
@@ -700,6 +780,7 @@ priv fn render_bench_group(
     mut out: std.bytes.Bytes,
     data: BenchData,
     group_key: str,
+    index: str,
     anchor: str,
     title: str,
     blurb: str,
@@ -715,7 +796,11 @@ priv fn render_bench_group(
     out.push_str(anchor)
     out.push_str("\" class=\"zd-bench-group\" aria-labelledby=\"")
     out.push_str(anchor)
-    out.push_str("-title\">\n<div class=\"zd-container\">\n<h2 id=\"")
+    out.push_str("-title\">\n<div class=\"zd-container\">\n<p class=\"zd-eyebrow\">// ")
+    out.push_str(index)
+    out.push_str(" · ")
+    out.push_str(anchor)
+    out.push_str("</p>\n<h2 id=\"")
     out.push_str(anchor)
     out.push_str("-title\">")
     bench_push_escaped(mut out, title.clone())
@@ -741,8 +826,125 @@ priv fn bench_has_group(data: BenchData, group_key: str) -> bool {
     false
 }
 
+struct BenchHeroStat {
+    key: str,
+    label: str,
+    value: str,
+    detail: str,
+    claim_win: str,
+    claim_loss: str,
+    loss: bool,
+    present: bool,
+}
+
+priv fn bench_hero_stat(
+    data: BenchData,
+    metric_id: str,
+    key: str,
+    label: str,
+    win_claim: str,
+    loss_claim: str,
+    win_verb: str,
+    loss_verb: str,
+    rival_short: str,
+) -> BenchHeroStat {
+    let present: bool = false
+    let value: str = "".clone()
+    let detail: str = "".clone()
+    let loss: bool = false
+    match bench_compare_metric(data.clone(), metric_id) {
+        .Some(cmp) => {
+            present = true
+            value = "${std.text.fmt_f64_fixed(cmp.factor, 2u64)}×"
+            loss = !cmp.better
+            let z_text: str = bench_format_value(cmp.unit.clone(), cmp.zerodeck_median)
+            let r_text: str = bench_format_value(cmp.unit.clone(), cmp.rival_median)
+            if cmp.better {
+                detail = "${win_verb} · ${z_text} vs ${r_text}"
+            } else {
+                detail = "${rival_short} ${loss_verb} · ${z_text} vs ${r_text}"
+            }
+        }
+        .None => {}
+    }
+    BenchHeroStat { key: key.clone(), label: label.clone(), value: value, detail: detail, claim_win: win_claim.clone(), claim_loss: loss_claim.clone(), loss: loss, present: present }
+}
+
+priv fn bench_hero_stats(data: BenchData, rival_short: str) -> Vec<BenchHeroStat> {
+    let stats: Vec<BenchHeroStat> = []
+    stats.push(bench_hero_stat(
+        data.clone(),
+        "startup_ms_p50".clone(),
+        "startup".clone(),
+        "startup".clone(),
+        "faster startup".clone(),
+        "faster startup".clone(),
+        "faster".clone(),
+        "faster".clone(),
+        rival_short.clone(),
+    ))
+    stats.push(bench_hero_stat(
+        data.clone(),
+        "binary_bytes".clone(),
+        "size".clone(),
+        "daemon binary".clone(),
+        "smaller binary".clone(),
+        "smaller binary".clone(),
+        "smaller".clone(),
+        "smaller".clone(),
+        rival_short.clone(),
+    ))
+    stats.push(bench_hero_stat(
+        data.clone(),
+        "pss_kib_p50".clone(),
+        "memory".clone(),
+        "idle memory".clone(),
+        "less idle memory".clone(),
+        "less idle memory".clone(),
+        "less memory".clone(),
+        "uses less memory".clone(),
+        rival_short.clone(),
+    ))
+    stats.push(bench_hero_stat(
+        data.clone(),
+        "throughput_rps".clone(),
+        "throughput".clone(),
+        "throughput".clone(),
+        "higher throughput".clone(),
+        "faster throughput".clone(),
+        "higher throughput".clone(),
+        "faster".clone(),
+        rival_short.clone(),
+    ))
+    stats
+}
+
+priv fn render_bench_stat_block(mut out: std.bytes.Bytes, stat: BenchHeroStat) {
+    if !stat.present {
+        return
+    }
+    out.push_str("<div class=\"zd-bench-stat-block")
+    if stat.loss {
+        out.push_str(" zd-bench-stat-block--loss")
+    }
+    out.push_str("\" data-stat=\"")
+    bench_push_escaped(mut out, stat.key.clone())
+    out.push_str("\">\n<p class=\"zd-bench-stat-label\">")
+    bench_push_escaped(mut out, stat.label.clone())
+    out.push_str("</p>\n<p class=\"zd-bench-stat-value\">")
+    bench_push_escaped(mut out, stat.value.clone())
+    out.push_str("</p>\n")
+    if stat.loss {
+        out.push_str("<p class=\"zd-bench-stat-tag\">rival wins</p>\n")
+    }
+    out.push_str("<p class=\"zd-bench-stat-detail\">")
+    bench_push_escaped(mut out, stat.detail.clone())
+    out.push_str("</p>\n</div>\n")
+}
+
 priv fn render_bench_credibility(
     mut out: std.bytes.Bytes,
+    base: str,
     data: BenchData,
     rival_label: str,
 ) {
@@ -777,11 +979,75 @@ priv fn render_bench_credibility(
     bench_push_escaped(mut out, bench_samples_summary(data.clone()))
     out.push_str("</dd></div>\n<div class=\"zd-bench-cred-item\"><dt>rival</dt><dd>")
     bench_push_escaped(mut out, rival_detail)
-    out.push_str("</dd></div>\n</dl>\n")
+    out.push_str("</dd></div>\n<div class=\"zd-bench-cred-item\"><dt>raw</dt><dd><a href=\"")
+    bench_push_escaped(mut out, "${base}/benchmarks/latest.json")
+    out.push_str("\">latest.json ↓</a></dd></div>\n</dl>\n")
+}
+
+priv fn render_bench_hero(
+    mut out: std.bytes.Bytes,
+    base: str,
+    data: BenchData,
+) {
+    let has_rival: bool = bench_has_rival_data(data.clone())
+    let rival_label: str = bench_rival_label(data.clone())
+    let rival_short: str = bench_rival_name(data.clone())
+    out.push_str("<section id=\"summary\" class=\"zd-bench-hero\" aria-labelledby=\"bench-title\">\n<div class=\"zd-container\">\n<p class=\"zd-eyebrow\">// benchmarks · protocol v")
+    out.push_str("${data.protocol_version}")
+    out.push_str("</p>\n<h1 id=\"bench-title\" class=\"zd-bench-title\">")
+    if has_rival {
+        out.push_str("ZeroDeck vs ")
+        bench_push_escaped(mut out, rival_label.clone())
+    } else {
+        out.push_str("Measured on every merge")
+    }
+    out.push_str("</h1>\n")
+    if has_rival {
+        out.push_str("<p class=\"zd-bench-lead\">Measured on every merge: a real <code>quick</code> protocol v")
+        out.push_str("${data.protocol_version}")
+        out.push_str(" <code>")
+        if data.probe.len() > 0u64 {
+            bench_push_escaped(mut out, data.probe.clone())
+        } else {
+            out.push_str("common")
+        }
+        out.push_str("</code> run against the SHA-256-pinned competitor in the same container. ZeroDeck is crimson, the rival is grey hatch, and every metric where the rival wins is labelled honestly.</p>\n")
+        let stats: Vec<BenchHeroStat> = bench_hero_stats(data.clone(), rival_short.clone())
+        let claim_parts: Vec<str> = []
+        for stat in stats.clone() {
+            if stat.present {
+                if stat.loss {
+                    claim_parts.push("${escape_html(rival_short.clone())} <strong>${stat.value}</strong> ${escape_html(stat.claim_loss.clone())}")
+                } else {
+                    claim_parts.push("<strong>${stat.value}</strong> ${escape_html(stat.claim_win.clone())}")
+                }
+            }
+        }
+        if claim_parts.len() > 0u64 {
+            out.push_str("<p class=\"zd-bench-claim\">")
+            out.push_str(std.text.join(claim_parts, " · "))
+            out.push_str("</p>\n")
+        }
+        out.push_str("<div class=\"zd-bench-stats\">\n")
+        for stat in stats {
+            render_bench_stat_block(mut out, stat)
+        }
+        out.push_str("</div>\n")
+    } else {
+        out.push_str("<p class=\"zd-bench-lead\">Measured on every merge: ZeroDeck runs the protocol v2 benchmark suite on every merge to <code>main</code>. This snapshot is a ZeroDeck-only baseline; rival ratios are published with the comparison snapshot and never fabricated here.</p>\n")
+    }
+    out.push_str("<div class=\"zd-bench-hero-actions\"><a class=\"zd-button zd-button--primary\" href=\"")
+    bench_push_escaped(mut out, "${base}/benchmarks/latest.json")
+    out.push_str("\">full results →</a><a class=\"zd-button\" href=\"#method\">method &amp; footnotes</a></div>\n")
+    render_bench_credibility(mut out, base, data.clone(), rival_label.clone())
+    if !has_rival {
+        out.push_str("<p class=\"zd-bench-rival-pending\">Rival comparison published after the first main merge — this snapshot is ZeroDeck-only and no Decky numbers or ratios are fabricated.</p>\n")
+    }
+    out.push_str("</div>\n</section>\n")
 }
 
 priv fn render_bench_not_measured(mut out: std.bytes.Bytes, list: Vec<str>) {
-    out.push_str("<section id=\"not-measured\" class=\"zd-bench-section\" aria-labelledby=\"not-measured-title\">\n<div class=\"zd-container\">\n<p class=\"zd-eyebrow\">// not measured in ci</p>\n<h2 id=\"not-measured-title\">What CI cannot measure</h2>\n")
+    out.push_str("<section id=\"not-measured\" class=\"zd-bench-section\" aria-labelledby=\"not-measured-title\">\n<div class=\"zd-container\">\n<p class=\"zd-eyebrow\">// 08 · not measured in ci</p>\n<h2 id=\"not-measured-title\">What CI cannot measure</h2>\n")
     out.push_str("<p class=\"zd-bench-section-lead\">These checks require a physical Steam Deck running SteamOS, Gamescope and Steam CEF. CI never fakes them.</p>\n<ul class=\"zd-bench-not-list\">\n")
     for item in list {
         out.push_str("<li>")
@@ -796,7 +1062,7 @@ priv fn render_bench_method(
     base: str,
     data: Option<BenchData>,
 ) {
-    out.push_str("<section id=\"method\" class=\"zd-bench-section\" aria-labelledby=\"method-title\">\n<div class=\"zd-container\">\n<p class=\"zd-eyebrow\">// method</p>\n<h2 id=\"method-title\">How these numbers are produced</h2>\n<ul class=\"zd-bench-method-list\">\n")
+    out.push_str("<section id=\"method\" class=\"zd-bench-section\" aria-labelledby=\"method-title\">\n<div class=\"zd-container\">\n<p class=\"zd-eyebrow\">// 09 · method</p>\n<h2 id=\"method-title\">How these numbers are produced</h2>\n<ul class=\"zd-bench-method-list\">\n")
     match data {
         .Some(d) => {
             out.push_str("<li>Measurement tier <code>")
@@ -818,10 +1084,12 @@ priv fn render_bench_method(
             out.push_str("</code>, ")
             bench_push_escaped(mut out, d.blood_version.clone())
             out.push_str(".</li>\n<li>")
-            if d.from_published {
-                out.push_str("Source: results published to the <code>benchmarks</code> branch on merge to <code>main</code>.")
+            if d.source_kind == "env" {
+                out.push_str("Source: results file supplied through <code>ZERODECK_BENCH_RESULTS</code>.")
+            } else if d.source_kind == "latest" {
+                out.push_str("Source: committed <code>bench/latest.json</code> measured snapshot (site default).")
             } else {
-                out.push_str("Source: committed <code>bench/baseline.json</code> snapshot (rival comparison published after the first main merge).")
+                out.push_str("Source: committed <code>bench/baseline.json</code> ZeroDeck baseline (no rival rows; <code>bench/latest.json</code> adds the measured comparison when present).")
             }
             out.push_str("</li>\n<li>Packaging: ")
             bench_push_escaped(mut out, bench_packaging_note(d.clone()))
@@ -830,7 +1098,7 @@ priv fn render_bench_method(
             out.push_str("\">benchmarks/latest.json</a> (also published on the <code>benchmarks</code> branch).</li>\n")
         }
         .None => {
-            out.push_str("<li>No benchmark summary was available for this build; the site falls back to <code>bench/baseline.json</code> when the published <code>benchmarks/latest.json</code> is absent.</li>\n<li>Packaging: ")
+            out.push_str("<li>No benchmark summary was available for this build; the site reads <code>ZERODECK_BENCH_RESULTS</code>, then <code>bench/latest.json</code>, then <code>bench/baseline.json</code>.</li>\n<li>Packaging: ")
             bench_push_escaped(mut out, BENCH_DEFAULT_PACKAGING_NOTE.clone())
             out.push_str("</li>\n")
         }
@@ -845,44 +1113,37 @@ pub fn render_benchmarks_page(
     data: Option<BenchData>,
     search_js_url: str,
 ) -> str {
-    let out = std.bytes.Bytes.with_capacity(20000u64)
+    let out = std.bytes.Bytes.with_capacity(24000u64)
     out.push_str("<a class=\"zd-skip-link\" href=\"#zd-main\">Skip to content</a>\n")
     out.push_str(render_header(base.clone(), "benchmarks", search_js_url))
     out.push_str("<main id=\"zd-main\" class=\"zd-benchmarks\" data-pagefind-ignore=\"all\">\n")
-    out.push_str("<section class=\"zd-bench-hero\" aria-labelledby=\"bench-title\">\n<div class=\"zd-container\">\n<p class=\"zd-eyebrow\">// benchmarks</p>\n<h1 id=\"bench-title\" class=\"zd-bench-title\">Measured on every merge</h1>\n")
-    out.push_str("<p class=\"zd-bench-lead\">ZeroDeck runs the same protocol v2 benchmark suite on every merge to <code>main</code>; post-merge results publish <code>latest.json</code> to the <code>benchmarks</code> branch and this page renders it statically. ZeroDeck rows are crimson, the pinned rival is grey hatch; when the rival wins a metric it is labelled honestly.</p>\n")
     match data.clone() {
         .Some(d) => {
             let rival_label: str = bench_rival_label(d.clone())
-            out.push_str("<div class=\"zd-bench-hero-actions\"><a class=\"zd-button zd-button--primary\" href=\"")
-            bench_push_escaped(mut out, "${base}/benchmarks/latest.json")
-            out.push_str("\">full results →</a><a class=\"zd-button\" href=\"#method\">method &amp; footnotes</a></div>\n")
-            render_bench_credibility(mut out, d.clone(), rival_label.clone())
-            if !bench_has_rival_data(d.clone()) {
-                out.push_str("<p class=\"zd-bench-rival-pending\">Rival comparison published after the first main merge — this snapshot is ZeroDeck-only and no Decky numbers or ratios are fabricated.</p>\n")
-            }
-            out.push_str("</div>\n</section>\n")
+            render_bench_hero(mut out, base.clone(), d.clone())
             out.push_str("<nav class=\"zd-bench-tabs\" aria-label=\"Benchmark sections\">\n<div class=\"zd-container zd-bench-tabs-inner\">")
-            out.push_str("<a href=\"#size\">size</a><a href=\"#startup\">startup</a><a href=\"#rpc\">rpc</a><a href=\"#memory\">memory</a><a href=\"#plugins\">plugin load</a><a href=\"#errors\">errors</a>")
+            out.push_str("<a href=\"#summary\">summary</a><a href=\"#startup\">startup</a><a href=\"#size\">size</a><a href=\"#memory\">memory</a><a href=\"#rpc\">rpc</a><a href=\"#plugins\">plugin load</a><a href=\"#errors\">errors</a>")
             if bench_has_group(d.clone(), "other".clone()) {
                 out.push_str("<a href=\"#other\">other</a>")
             }
             out.push_str("<a href=\"#not-measured\">not measured</a><a href=\"#method\">method</a></div>\n</nav>\n")
-            render_bench_group(mut out, d.clone(), "size".clone(), "size".clone(), "size".clone(), "Shipped binary footprint with the packaging caveat called out below.".clone(), rival_label.clone())
-            render_bench_group(mut out, d.clone(), "startup".clone(), "startup".clone(), "startup".clone(), "Cold start to ready using the common `/auth/token` → WebSocket → `utilities/ping` → `loader/get_plugins` probe.".clone(), rival_label.clone())
-            render_bench_group(mut out, d.clone(), "rpc".clone(), "rpc".clone(), "rpc latency & throughput".clone(), "Loopback HTTP/WebSocket latency and pipelined throughput; noisy shared-runner rows are marked.".clone(), rival_label.clone())
-            render_bench_group(mut out, d.clone(), "memory".clone(), "memory".clone(), "memory".clone(), "Idle PSS across the validated target process tree (`/proc/<pid>/smaps_rollup`).".clone(), rival_label.clone())
-            render_bench_group(mut out, d.clone(), "plugins".clone(), "plugins".clone(), "plugin load".clone(), "End-to-end plugin discovery and first successful call with the shared `bench-echo-01` fixture.".clone(), rival_label.clone())
-            render_bench_group(mut out, d.clone(), "errors".clone(), "errors".clone(), "errors".clone(), "Scenario and pipeline error counts; any non-zero count is a real failure.".clone(), rival_label.clone())
+            render_bench_group(mut out, d.clone(), "startup".clone(), "01".clone(), "startup".clone(), "startup".clone(), "Cold start to ready using the common `/auth/token` → WebSocket → `utilities/ping` → `loader/get_plugins` probe.".clone(), rival_label.clone())
+            render_bench_group(mut out, d.clone(), "size".clone(), "02".clone(), "size".clone(), "size".clone(), "Shipped binary footprint with the packaging caveat called out below.".clone(), rival_label.clone())
+            render_bench_group(mut out, d.clone(), "memory".clone(), "03".clone(), "memory".clone(), "memory".clone(), "Idle PSS across the validated target process tree (`/proc/<pid>/smaps_rollup`).".clone(), rival_label.clone())
+            render_bench_group(mut out, d.clone(), "rpc".clone(), "04".clone(), "rpc".clone(), "rpc latency & throughput".clone(), "Loopback HTTP/WebSocket latency and pipelined throughput; noisy shared-runner rows are marked.".clone(), rival_label.clone())
+            render_bench_group(mut out, d.clone(), "plugins".clone(), "05".clone(), "plugins".clone(), "plugin load".clone(), "End-to-end plugin discovery and first successful call with the shared `bench-echo-01` fixture.".clone(), rival_label.clone())
+            render_bench_group(mut out, d.clone(), "errors".clone(), "06".clone(), "errors".clone(), "errors".clone(), "Scenario and pipeline error counts; any non-zero count is a real failure.".clone(), rival_label.clone())
             if bench_has_group(d.clone(), "other".clone()) {
-                render_bench_group(mut out, d.clone(), "other".clone(), "other".clone(), "other metrics".clone(), "Additional metrics reported by the benchmark summary.".clone(), rival_label.clone())
+                render_bench_group(mut out, d.clone(), "other".clone(), "07".clone(), "other".clone(), "other metrics".clone(), "Additional metrics reported by the benchmark summary.".clone(), rival_label.clone())
             }
             render_bench_not_measured(mut out, d.not_measured_in_ci.clone())
             render_bench_method(mut out, base.clone(), .Some(d))
         }
         .None => {
+            out.push_str("<section id=\"summary\" class=\"zd-bench-hero\" aria-labelledby=\"bench-title\">\n<div class=\"zd-container\">\n<p class=\"zd-eyebrow\">// benchmarks</p>\n<h1 id=\"bench-title\" class=\"zd-bench-title\">Measured on every merge</h1>\n")
+            out.push_str("<p class=\"zd-bench-lead\">ZeroDeck runs the protocol v2 benchmark suite on every merge to <code>main</code>. No benchmark summary is present in this build.</p>\n")
             out.push_str("<div class=\"zd-bench-hero-actions\"><a class=\"zd-button\" href=\"#method\">method &amp; footnotes</a></div>\n</div>\n</section>\n")
-            out.push_str("<section id=\"unavailable\" class=\"zd-bench-section\"><div class=\"zd-container\"><p class=\"zd-eyebrow\">// unavailable</p><h2>No benchmark summary in this build</h2><p class=\"zd-bench-section-lead\">Run the site build with <code>ZERODECK_BENCH_RESULTS</code> or with the committed <code>bench/baseline.json</code> present. Published results are also available on the <code>benchmarks</code> branch.</p></div></section>\n")
+            out.push_str("<section id=\"unavailable\" class=\"zd-bench-section\"><div class=\"zd-container\"><p class=\"zd-eyebrow\">// unavailable</p><h2>No benchmark summary in this build</h2><p class=\"zd-bench-section-lead\">Run the site build with <code>ZERODECK_BENCH_RESULTS</code> or with the committed <code>bench/latest.json</code> or <code>bench/baseline.json</code> present. Published results are also available on the <code>benchmarks</code> branch.</p></div></section>\n")
             render_bench_not_measured(mut out, bench_default_not_measured())
             render_bench_method(mut out, base.clone(), .None)
         }

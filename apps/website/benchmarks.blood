@@ -56,7 +56,7 @@ pub struct BenchData {
     pub metrics: Vec<BenchMetric>,
     pub not_measured_in_ci: Vec<str>,
     pub raw_json: str,
-    pub from_published: bool,
+    pub source_kind: str,
 }
 
 const BENCH_DEFAULT_PACKAGING_NOTE: str = "Decky Loader bundles CPython via PyInstaller; ZeroDeck uses system Python for plugin workers."
@@ -257,22 +257,39 @@ priv fn bench_load_pinned_rivals(repo_root: str) -> Vec<BenchRival> needs { std.
     out
 }
 
-/// Loads a schema v2 benchmark summary from an explicit path (or the committed
-/// `bench/baseline.json` when `explicit_path` is `None`). Missing default baseline yields `None`.
+/// Loads a schema v2 benchmark summary using the documented site fallback chain:
+/// `ZERODECK_BENCH_RESULTS` (`explicit_path`) -> committed `bench/latest.json` -> committed
+/// `bench/baseline.json`. Missing fallback files yield `None`.
 pub fn load_benchmark_data(
     repo_root: str,
     explicit_path: Option<str>,
 ) -> Option<BenchData> needs { std.sys.Fs } fails { WebsiteError } {
     let is_explicit: bool = explicit_path is .Some(_)
-    let path: str = match explicit_path.clone() {
+    let path: str = ""
+    let source_kind: str = "baseline".clone()
+    match explicit_path.clone() {
         .Some(p) => {
-            if p.starts_with("/") {
+            path = if p.starts_with("/") {
                 p.clone()
             } else {
                 join_path(repo_root.clone(), p.clone())
             }
+            source_kind = "env".clone()
         }
-        .None => join_path(repo_root.clone(), "bench/baseline.json".clone()),
+        .None => {
+            let latest_path: str = join_path(repo_root.clone(), "bench/latest.json".clone())
+            let latest_exists: bool = try {
+                std.sys.Fs.exists(latest_path.clone())?
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if latest_exists {
+                path = latest_path
+                source_kind = "latest".clone()
+            } else {
+                path = join_path(repo_root.clone(), "bench/baseline.json".clone())
+            }
+        }
     }
     let text_opt: Option<str> = try {
         .Some(std.sys.Fs.read_text(path.clone())?)
@@ -343,7 +360,7 @@ pub fn load_benchmark_data(
         metrics,
         not_measured_in_ci: not_measured,
         raw_json,
-        from_published: is_explicit,
+        source_kind,
     })
 }
 

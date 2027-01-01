@@ -18,6 +18,8 @@ priv fn build_revision() -> str needs { std.sys.Env } {
 }
 
 /// Resolves the optional benchmark results JSON path from `ZERODECK_BENCH_RESULTS`.
+/// When unset, the builder falls back to committed `bench/latest.json` and then
+/// `bench/baseline.json`.
 priv fn bench_results_path() -> Option<str> needs { std.sys.Env } {
     match std.sys.Env.var("ZERODECK_BENCH_RESULTS") {
         .Some(value) => {

@@ -242,7 +242,7 @@ priv fn bg_clean_summary() -> ParsedSummary {
 }
 
 priv fn bg_test_budget_text() -> str {
-    "{\"schema_version\":1,\"measured_with\":{\"blood_version\":\"0.0.29\",\"commit\":\"abc\"},\"binaries\":{\"zerodeckd\":{\"baseline_bytes\":100000,\"limit_bytes\":165536},\"zerocli\":{\"baseline_bytes\":80000,\"limit_bytes\":145536}},\"total\":{\"baseline_bytes\":180000,\"limit_bytes\":245536}}"
+    "{\"schema_version\":1,\"measured_with\":{\"blood_version\":\"0.0.29\",\"commit\":\"abc\"},\"policy\":{\"headroom_percent\":5,\"headroom_floor_bytes\":65536},\"binaries\":{\"zerodeckd\":{\"baseline_bytes\":100000,\"limit_bytes\":165536},\"zerocli\":{\"baseline_bytes\":80000,\"limit_bytes\":145536}},\"total\":{\"baseline_bytes\":180000,\"limit_bytes\":245536}}"
 }
 
 priv fn bg_pss_noise_summary(
@@ -624,6 +624,42 @@ test "binary size budget derives limits from baseline and rejects inflated limit
         .Ok(_) => assert false,
         .Err(err) => assert err.message.contains("does not match policy"),
     }
+    let tampered_binary: str = std.text.replace(
+        bg_test_budget_text(),
+        "\"baseline_bytes\":100000,\"limit_bytes\":165536".clone(),
+        "\"baseline_bytes\":110000,\"limit_bytes\":175536".clone(),
+    )
+    match parse_binary_budget_json(tampered_binary, "tampered binary baseline") {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message.contains("does not equal sum of binaries baselines"),
+    }
+    let tampered_percent: str = std.text.replace(
+        bg_test_budget_text(),
+        "\"headroom_percent\":5".clone(),
+        "\"headroom_percent\":10".clone(),
+    )
+    match parse_binary_budget_json(tampered_percent, "tampered headroom percent") {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message.contains("headroom_percent"),
+    }
+    let tampered_floor: str = std.text.replace(
+        bg_test_budget_text(),
+        "\"headroom_floor_bytes\":65536".clone(),
+        "\"headroom_floor_bytes\":32768".clone(),
+    )
+    match parse_binary_budget_json(tampered_floor, "tampered headroom floor") {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message.contains("headroom_floor_bytes"),
+    }
+    let missing_policy: str = std.text.replace(
+        bg_test_budget_text(),
+        "\"policy\":{\"headroom_percent\":5,\"headroom_floor_bytes\":65536},".clone(),
+        "".clone(),
+    )
+    match parse_binary_budget_json(missing_policy, "missing policy") {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message.contains("missing 'policy'"),
+    }
 }
 
 test "committed binary size budget matches the headroom formula" {
@@ -638,6 +674,13 @@ test "committed binary size budget matches the headroom formula" {
             i = i + 1u64
         }
         assert budget.total_limit_bytes == binary_budget_limit(budget.total_baseline_bytes)
+        let sum_baselines: u64 = 0u64
+        let j: u64 = 0u64
+        while j < budget.entries.len() {
+            sum_baselines = sum_baselines + budget.entries[j].baseline_bytes
+            j = j + 1u64
+        }
+        assert budget.total_baseline_bytes == sum_baselines
     }
 }
 

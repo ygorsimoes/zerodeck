@@ -1559,7 +1559,31 @@ pub fn parse_binary_budget_json(text: str, label: str) -> Result<BinaryBudget, B
         .Some(m) => m,
         .None => std.json.Value.Null,
     }
+    let .Some(policy_obj) = bg_json_obj_field(doc.clone(), "policy".clone()) else {
+        return .Err(BenchError.new(.Lifecycle, "${label}: missing 'policy' object"))
+    }
+    let headroom_percent: u64 = match bg_json_opt_u64(policy_obj.clone(), "headroom_percent".clone()) {
+        .Some(v) => v,
+        .None => return .Err(BenchError.new(.Lifecycle, "${label}: policy missing headroom_percent")),
+    }
+    if headroom_percent != GATE_BINARY_HEADROOM_PERCENT {
+        return .Err(BenchError.new(
+            .Lifecycle,
+            "${label}: policy headroom_percent ${headroom_percent} does not match policy ${GATE_BINARY_HEADROOM_PERCENT}",
+        ))
+    }
+    let headroom_floor: u64 = match bg_json_opt_u64(policy_obj, "headroom_floor_bytes".clone()) {
+        .Some(v) => v,
+        .None => return .Err(BenchError.new(.Lifecycle, "${label}: policy missing headroom_floor_bytes")),
+    }
+    if headroom_floor != GATE_BINARY_HEADROOM_FLOOR_BYTES {
+        return .Err(BenchError.new(
+            .Lifecycle,
+            "${label}: policy headroom_floor_bytes ${headroom_floor} does not match policy ${GATE_BINARY_HEADROOM_FLOOR_BYTES}",
+        ))
+    }
     let entries: Vec<BinaryBudgetEntry> = []
+    let sum_baseline_bytes: u64 = 0u64
     let .Some(bin_obj) = bg_json_field(doc.clone(), "binaries".clone()) else {
         return .Err(BenchError.new(.Lifecycle, "${label}: missing 'binaries' object"))
     }
@@ -1584,6 +1608,7 @@ pub fn parse_binary_budget_json(text: str, label: str) -> Result<BinaryBudget, B
                         "${label}: binaries.${name} limit_bytes ${limit_bytes} does not match policy ${expected_limit} for baseline ${base_bytes}",
                     ))
                 }
+                sum_baseline_bytes = sum_baseline_bytes + base_bytes
                 entries.push(BinaryBudgetEntry { name, baseline_bytes: base_bytes, limit_bytes })
                 i = i + 1u64
             }
@@ -1599,6 +1624,12 @@ pub fn parse_binary_budget_json(text: str, label: str) -> Result<BinaryBudget, B
     let total_baseline: u64 = match bg_json_opt_u64(total_obj.clone(), "baseline_bytes".clone()) {
         .Some(v) => v,
         .None => return .Err(BenchError.new(.Lifecycle, "${label}: total missing baseline_bytes")),
+    }
+    if total_baseline != sum_baseline_bytes {
+        return .Err(BenchError.new(
+            .Lifecycle,
+            "${label}: total baseline_bytes ${total_baseline} does not equal sum of binaries baselines ${sum_baseline_bytes}",
+        ))
     }
     let total_limit: u64 = match bg_json_opt_u64(total_obj, "limit_bytes".clone()) {
         .Some(v) => v,

@@ -127,7 +127,7 @@ test "build_startup_metrics reports ok quantiles or error when empty" {
 
 test "build_idle_metrics keeps unavailable PSS and CPU as unsupported N/A never zero" {
     let incomplete_points: Vec<PssPoint> = [
-        PssPoint { timestamp_ns: 1u64, total_kib: 5000u64, processes: 1u64, complete: false, missing_pids: [99u64] },
+        PssPoint { timestamp_ns: 1u64, total_kib: 5000u64, pss_anon_kib: 1000u64, pss_file_kib: 4000u64, anon_huge_kib: 0u64, processes: 1u64, complete: false, missing_pids: [99u64] },
     ]
     let na_metrics = build_idle_metrics(incomplete_points, .None, .None, .None, 3000u64, [], 0u64)
     match find_metric(na_metrics.clone(), "pss_kib_p50") {
@@ -151,9 +151,9 @@ test "build_idle_metrics keeps unavailable PSS and CPU as unsupported N/A never 
     }
 
     let good_points: Vec<PssPoint> = [
-        PssPoint { timestamp_ns: 1u64, total_kib: 1000u64, processes: 2u64, complete: true, missing_pids: [] },
-        PssPoint { timestamp_ns: 2u64, total_kib: 2000u64, processes: 2u64, complete: true, missing_pids: [] },
-        PssPoint { timestamp_ns: 3u64, total_kib: 3000u64, processes: 2u64, complete: true, missing_pids: [] },
+        PssPoint { timestamp_ns: 1u64, total_kib: 1000u64, pss_anon_kib: 600u64, pss_file_kib: 400u64, anon_huge_kib: 0u64, processes: 2u64, complete: true, missing_pids: [] },
+        PssPoint { timestamp_ns: 2u64, total_kib: 2000u64, pss_anon_kib: 1200u64, pss_file_kib: 800u64, anon_huge_kib: 0u64, processes: 2u64, complete: true, missing_pids: [] },
+        PssPoint { timestamp_ns: 3u64, total_kib: 3000u64, pss_anon_kib: 1800u64, pss_file_kib: 1200u64, anon_huge_kib: 0u64, processes: 2u64, complete: true, missing_pids: [] },
     ]
     let cpu_win = CpuWindow {
         usage_before_usec: 100u64,

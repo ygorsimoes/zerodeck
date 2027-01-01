@@ -31,6 +31,9 @@ pub struct ErrorCount {
 pub struct PssPoint {
     pub timestamp_ns: u64
     pub total_kib: u64
+    pub pss_anon_kib: u64
+    pub pss_file_kib: u64
+    pub anon_huge_kib: u64
     pub processes: u64
     pub complete: bool
     pub missing_pids: Vec<u64>
@@ -931,6 +934,9 @@ priv fn run_idle_scenario(
                         raw.pss_samples.push(PssPoint {
                             timestamp_ns: now_ns,
                             total_kib: pss.total_kib,
+                            pss_anon_kib: pss.pss_anon_kib,
+                            pss_file_kib: pss.pss_file_kib,
+                            anon_huge_kib: pss.anon_huge_kib,
                             processes: pss.processes,
                             complete: pss.complete,
                             missing_pids: pss.missing,

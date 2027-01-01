@@ -56,7 +56,7 @@ zerodeck-bench run [--profile <smoke|quick>] [--targets <list>] \
 zerodeck-bench summarize --input <RAW> [--out <PATH>]
 zerodeck-bench gate [--input <PATH>] [--fresh] [--run-dir <DIR>] \
     [--baseline <PATH>] [--budget <PATH>] [--bin-dir <DIR>] \
-    [--strict-timing] [--output <DIR>]
+    [--strict-timing] [--output <DIR>] [--runner-class <CLASS>]
 zerodeck-bench fetch-rival <decky|decky-loader>
 zerodeck-bench runtime-smoke <base-url> <build-id> [ok|fail]
 zerodeck-bench browser-smoke <base-url> [chrome-path]
@@ -101,12 +101,14 @@ zerodeck-bench --list-targets
   `bench/results/latest.json` (never committed). When the raw run contains `decky` results, the
   summary records the pinned rival in `rivals[]`, per-metric `decky` stats and `ratio`, keeping
   the existing flat ZeroDeck fields and `zerodeck` object backwards compatible.
-- `gate [--input <PATH>] [--fresh] [--run-dir <DIR>]`: compares a summary JSON (default
-  `bench/results/latest.json`) or a raw run directory against `bench/baseline.json` and
-  `bench/binary-size-budget.json`; `--fresh` first runs a fresh `quick`/`zerodeck`/`all`
-  `protocol v2` `common`-probe run. Prints the Markdown table plus a one-line verdict to stdout.
-  `--strict-timing` promotes `+15%` timing regressions to hard failures; without it they are
-  advisory warnings unless the retry-confirmed backstop is hit.
+- `gate [--input <PATH>] [--fresh] [--run-dir <DIR>] [--runner-class <CLASS>]`: compares a
+  summary JSON (default `bench/results/latest.json`) or a raw run directory against
+  `bench/baseline.json` and `bench/binary-size-budget.json`; `--fresh` first runs a fresh
+  `quick`/`zerodeck`/`all` `protocol v2` `common`-probe run. Prints `runner_class: <CLASS>`, the
+  Markdown table plus a one-line verdict to stdout. `--runner-class` selects a runner-class
+  baseline from `bench/baseline.json` (otherwise `ZERODECK_BENCH_RUNNER_CLASS`, otherwise the
+  baseline's `runner.class`). `--strict-timing` promotes `+15%` timing regressions to hard
+  failures; without it they are advisory warnings unless the retry-confirmed backstop is hit.
 - Exit codes: `0` valid execution (including `N/A` metrics) or gate pass/advisory; `1` scenario or
   infrastructure errors (partial results are still written when execution produced them) or gate
   hard failure; `2` CLI usage or preflight refusal.
@@ -218,6 +220,7 @@ Decky qualification and launch rules:
 | `ZERODECK_BENCH_ROOT` | Explicit repository root containing `bench/fixtures/echo`; otherwise resolved from cwd ancestors then executable ancestors |
 | `ZERODECK_BENCH_IDLE_PLUGINS` | Echo fixture workers installed for the idle scenario (`0..=20`, default `1`; `0` measures the empty daemon-only tree) |
 | `ZERODECK_BENCH_COMMIT` | Optional commit override recorded in `environment.json` `build.commit` (useful when `.git` is not mounted inside the container); otherwise env `GITHUB_SHA` or the repository `.git` HEAD is read |
+| `ZERODECK_BENCH_RUNNER_CLASS` | Runner class recorded by `summarize` and selected by `gate` (an explicit `gate --runner-class` wins; in GitHub Actions when the variable is visible, `GITHUB_ACTIONS=true` selects `github-ubuntu-latest`); defaults to the baseline's `runner.class` (`local-docker`) |
 | `ZERODECK_BENCH_CGROUP` | Absolute path to a delegated dedicated cgroup v2 directory under `/sys/fs/cgroup` for CPU measurement (validated and membership-verified; unset/invalid yields `cpu_percent = N/A` with the reason) |
 | `ZERODECK_BENCH_BIN` | Binary override used by `bench/run.sh` (default `.blood/bin/zerodeck-bench`) |
 | `ZERODECK_BENCH_RIVALS_DIR` | Explicit external cache directory for pinned rival binaries (default `${XDG_CACHE_HOME:-$HOME/.cache}/zerodeck-bench/rivals`) |
@@ -283,7 +286,7 @@ in `bench/bench_gate.blood`; the exact policy:
 |---|---|---:|---:|---|
 | Deterministic | Shipped binary sizes (7 binaries, including `zerodeckd`, plus total) | +5% or +64 KiB headroom (whichever larger) in `bench/binary-size-budget.json` | 64 KiB | HARD GATE |
 | Deterministic | Error counts (`errors_total`, `pipeline_errors`) | `> 0` | 0 | HARD GATE |
-| Memory | Idle PSS (`pss_kib_p50`, `pss_kib_max`) | +15% | 1 MiB (1,024 KiB) | HARD GATE |
+| Memory | Idle PSS (`pss_kib_p50`, `pss_kib_max`) | +15% | 1 MiB (1,024 KiB) | HARD GATE; compared against the selected runner-class baseline |
 | Timing (startup) | `startup_ms_p50` | +15% (CV ≤ 20% guard) | 600 ms delta floor | ADVISORY; hard only with `--strict-timing` or > +40% backstop after retry (floors always apply) |
 | Timing (RPC) | `ping_ms_p50`, `echo_ms_p50`, `pipeline_echo_ms_p50` | +15% (CV ≤ 20% guard) | 0.5 ms delta floor | ADVISORY; hard only with `--strict-timing` or > +40% backstop after retry (floors always apply) |
 | Throughput | `throughput_rps` | -15% (CV ≤ 20% guard) | 100 req/s | ADVISORY; hard only with `--strict-timing` or < -35% backstop after retry (floors always apply) |
@@ -307,6 +310,39 @@ in `bench/bench_gate.blood`; the exact policy:
   gates** only when a pinned self-hosted runner is attached (label e.g. `zerodeck-bench`, dedicated
   bare-metal/pinned VM, isolated CPU cores, no concurrent jobs, `perf_event_paranoid <= 1` for
   hardware counters).
+
+**Idle PSS definition and environment-sensitive runner classes:**
+
+- `pss_kib_p50` and `pss_kib_max` keep their original definition: the raw `Pss:` value summed
+  from `/proc/<pid>/smaps_rollup` across the validated target process tree (daemon plus idle
+  echo workers), in KiB. Raw `pss_samples` add `pss_anon_kib`, `pss_file_kib` and `anon_huge_kib`
+  (from `Pss_Anon`, `Pss_File` and `AnonHugePages`) as diagnostics only; they never alter the
+  gated value.
+- **No `AnonHugePages` subtraction / no THP disable.** On a kernel with transparent huge pages
+  `enabled=always` (for example GitHub-hosted `ubuntu-latest`), anonymous RSS can be charged in
+  full 2 MiB chunks: the CI run at `0e9a67d` measured `pss_kib_p50 = pss_kib_max = 29634 KiB`
+  with every idle sample identical, versus ~25 MiB in the local dev container
+  (`transparent_hugepage/enabled = madvise`, `AnonHugePages = 0`). Subtracting `AnonHugePages`
+  is not a safe normalisation: it also erases real touched anonymous memory (in a 16 MiB THP
+  probe it removed all 16 MiB of real anon pages), and `Pss_Anon`/`RssAnon` include the same
+  2 MiB padding, while per-child THP disable is not portable without privileged changes. A
+  normalised number could therefore hide a real anon leak, so the gate keeps raw PSS.
+- **Runner-class baselines:** `bench/baseline.json` carries `runner.class` (the default,
+  `local-docker`) and `runner_classes` entries with memory-only overrides (`pss_kib_p50` and
+  `pss_kib_max`, both required; no timing or binary override is accepted). Selection order is
+  `gate --runner-class <CLASS>`, then `ZERODECK_BENCH_RUNNER_CLASS` (GitHub Actions selects
+  `github-ubuntu-latest` when `GITHUB_ACTIONS=true` is visible), then the baseline
+  `runner.class`. Unknown or missing classes fail closed with a clear error.
+- **Calibration margin:** a runner-class memory baseline may be at most **+25%** worse than the
+  default baseline for each overridden metric (`GATE_RUNNER_CLASS_CALIBRATION_MARGIN_PERCENT` in
+  `bench/bench_gate.blood`); larger values are rejected on load. The committed
+  `github-ubuntu-latest` entry (`29634 KiB`) is +16.7% over the local `25380 KiB` median and was
+  calibrated from the measured CI run above, not from a guessed passing number.
+- **CI contract:** CI must pass `ZERODECK_BENCH_RUNNER_CLASS=github-ubuntu-latest` (flag:
+  `gate --runner-class github-ubuntu-latest`). The current `justfile` `_bench-gate` wrapper does
+  not forward that variable into the pinned container, so wiring it belongs to the workflow /
+  recipe owner; without it the gate defaults to `local-docker` and fails closed on a runner
+  whose measured PSS differs beyond the hard threshold.
 
 **Gate semantics implemented here:**
 
@@ -356,10 +392,12 @@ Committed on `main` are two small reviewable files:
   --opt z` binaries, with `measured_with` (toolchain/build flags/commit/image/OS), `policy`, baseline
   bytes and `limit_bytes = baseline_bytes + max(ceil(baseline_bytes * 5 / 100), 65536)`.
 - `bench/baseline.json`: schema_version 2 summary seeded from a real `quick` protocol v2
-  `common`-probe run of `zerodeck` on the pinned 0.0.29 image (`n = 9`, CV, date, commit, runner
-  class `shared-2vcpu`, default `idle_plugin_count = 1`). Any metric with CV > 20% keeps its honest
-  median but is marked `"stability": "noisy"` so the gate skips its tight `+15%` comparison (the
-  catastrophe backstop still applies).
+  `common`-probe run of `zerodeck` on the pinned 0.0.30 image (`n = 9` startup, 16 idle PSS
+  samples, CV, date, commit `c629152`, runner class `local-docker`, default
+  `idle_plugin_count = 1`). Default PSS baseline is `pss_kib_p50 = 25380 KiB`, `pss_kib_max =
+  25620 KiB`; `runner_classes.github-ubuntu-latest` records the measured `29634 KiB` CI value.
+  Any metric with CV > 20% keeps its honest median but is marked `"stability": "noisy"` so the
+  gate skips its tight `+15%` comparison (the catastrophe backstop still applies).
 
 Deliberate update procedure (never auto-commit generated `latest.json` to `main`):
 
@@ -369,10 +407,12 @@ Deliberate update procedure (never auto-commit generated `latest.json` to `main`
    non-root container user, same host/runner class):
    `./bench/run.sh run --profile quick --targets zerodeck --scenario all --protocol v2 --probe
    common --output bench/results`
-3. Summarize the run into a candidate file (`./bench/run.sh summarize --input
-   bench/results/<run-id> --out /var/tmp/baseline.json` — output path outside the repo while
-   reviewing), verify `commit`, `date`, `runner.class`, protocol/probe, `n` and CV/stability, then
-   deliberately replace `bench/baseline.json` in a reviewed PR with the reason.
+3. Summarize the run into a candidate file (`ZERODECK_BENCH_RUNNER_CLASS=local-docker
+   ./bench/run.sh summarize --input bench/results/<run-id> --out /var/tmp/baseline.json` —
+   output path outside the repo while reviewing), verify `commit`, `date`, `runner.class`,
+   protocol/probe, `n` and CV/stability, keep the `runner_classes` entries in sync with the
+   measured default, then deliberately replace `bench/baseline.json` in a reviewed PR with the
+   reason.
 4. To update a binary ceiling, record the new measured `baseline_bytes` and recomputed
    `limit_bytes` in `bench/binary-size-budget.json`, update `measured_with`, and explain the
    intentional change in the PR. A budget bump is a reviewed decision, not a CI artifact.
@@ -468,7 +508,8 @@ bench/results/<run-id>/
   (`ok|error|unsupported|not_comparable`), `error_class`, `error_detail`, `metrics`
   (`name`, `unit`, `value|null`, `status`, `reason|null`, `n|null`) and `raw` (startup ns
   samples, per-repetition `startup_phases` client/daemon breakdowns, `idle_plugin_count`, PSS
-  points in KiB with process count/completeness/missing PIDs, CPU windows, ping/echo/pipeline ns
+  points in KiB with `pss_anon_kib`/`pss_file_kib`/`anon_huge_kib` diagnostics, process count/
+  completeness/missing PIDs, CPU windows, ping/echo/pipeline ns
   samples, pipeline window and success/error counts, warm-up calls, session id, readiness
   version/build id, error counts by class). Additive metrics include `startup_phase_*_ms_p50/p95`
   and `startup_daemon_*_ms_p50/p95`, `pss_processes_max`, and `idle_plugin_count`. Raw data is
@@ -612,7 +653,7 @@ targets are refused at preflight.
 | `bench/report.blood` | Environment capture, JSON/Markdown renderers, comparison helpers, atomic writes |
 | `bench/bench_gate.blood` | Schema v2 `summarize` builder/renderer (including `rivals[]` and per-metric `decky` stats) and `gate` evaluation/CLI (size, PSS, errors, CV-guarded timing) |
 | `bench/binary-size-budget.json` | Committed per-binary and total `--release --opt z` ceilings with `measured_with` |
-| `bench/baseline.json` | Committed schema v2 baseline summary (`quick` v2 common probe, `shared-2vcpu`) |
+| `bench/baseline.json` | Committed schema v2 baseline summary (`quick` v2 common probe, `local-docker`) plus memory-only `runner_classes` baselines (`local-docker`, `github-ubuntu-latest`) |
 | `bench/run.sh` | Thin bootstrap locating `.blood/bin/zerodeck-bench` or `$ZERODECK_BENCH_BIN` |
 | `bench/fixtures/echo/` | Cross-loader echo plugin fixture template |
 | `bench/*_tests.blood` | Native tests for CLI, defaults, registry, lifecycle, RPC, metrics, scenarios and reports |

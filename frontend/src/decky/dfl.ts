@@ -562,10 +562,69 @@ interface SteamReactDom {
 }
 
 interface ModalHostRecord {
+  readonly owner: object | undefined;
   close: () => void;
 }
 
 const openModalHosts = new Set<ModalHostRecord>();
+
+/**
+ * Plugin attempts whose rendered content may open modals, in render order. The topmost mounted
+ * or scoped owner captures `showModal` calls so attempt teardown only closes its own hosts.
+ */
+const mountedModalOwners: object[] = [];
+const scopedModalOwners: object[] = [];
+
+function rememberMountedModalOwner(owner: object): void {
+  const index = mountedModalOwners.indexOf(owner);
+  if (index >= 0) mountedModalOwners.splice(index, 1);
+  mountedModalOwners.push(owner);
+}
+
+function forgetMountedModalOwner(owner: object): void {
+  const index = mountedModalOwners.lastIndexOf(owner);
+  if (index >= 0) mountedModalOwners.splice(index, 1);
+}
+
+/** Owner of the plugin UI currently rendering or handling a modal action, when known. */
+export function currentDflModalOwner(): object | undefined {
+  return (
+    scopedModalOwners[scopedModalOwners.length - 1] ??
+    mountedModalOwners[mountedModalOwners.length - 1]
+  );
+}
+
+/** Runs a synchronous plugin callback with an explicit modal host owner. */
+export function runWithDflModalOwner<T>(owner: object | undefined, run: () => T): T {
+  if (!owner) return run();
+  scopedModalOwners.push(owner);
+  try {
+    return run();
+  } finally {
+    scopedModalOwners.pop();
+  }
+}
+
+/** Associates plugin content with the attempt that owns modals opened from its UI. */
+function PluginModalOwnerScope(props: { owner: object; children?: ReactNode }): ReactNode {
+  const { owner, children } = props;
+  rememberMountedModalOwner(owner);
+  useEffect(() => {
+    rememberMountedModalOwner(owner);
+    return () => forgetMountedModalOwner(owner);
+  }, [owner]);
+  return children ?? null;
+}
+
+function isReactElementNode(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && '$$typeof' in value;
+}
+
+/** Wraps a rendered plugin content node with its attempt's modal ownership scope. */
+export function bindPluginModalOwner(owner: object, content: unknown): unknown {
+  if (!isReactElementNode(content)) return content;
+  return createElement(PluginModalOwnerScope, { owner }, content as ReactNode);
+}
 
 /** Host wrapper that moves focus into a modal root and restores the opener when it unmounts. */
 function ModalHost(props: Props): ReactNode {
@@ -606,7 +665,7 @@ export function showModal(element: ReactNode): ModalRef {
   document.body.appendChild(container);
   const root = reactDom.createRoot(container);
   let closed = false;
-  const record: ModalHostRecord = { close: () => {} };
+  const record: ModalHostRecord = { owner: currentDflModalOwner(), close: () => {} };
   const close = () => {
     if (closed) return;
     closed = true;
@@ -621,12 +680,21 @@ export function showModal(element: ReactNode): ModalRef {
 }
 
 /**
- * Internal cleanup hook used by plugin-attempt teardown: unmounts every modal host opened through
- * `showModal` so a reload or unload cannot leave stale plugin roots on the visible surface.
+ * Closes modal hosts opened through `showModal`. With an owner, only that plugin attempt's hosts
+ * are unmounted; without an owner, every host is closed (backward-compatible whole-surface path).
  */
-export function closeDflModalHosts(): void {
-  for (const record of [...openModalHosts]) record.close();
-  openModalHosts.clear();
+export function closeDflModalHosts(owner?: object): void {
+  for (const record of [...openModalHosts]) {
+    if (owner === undefined || record.owner === owner) record.close();
+  }
+  if (owner === undefined) openModalHosts.clear();
+}
+
+/**
+ * Closes every modal host when the panel surface unmounts, regardless of plugin ownership.
+ */
+export function closeAllDflModalHosts(): void {
+  closeDflModalHosts();
 }
 
 /** The component type plugin bundles receive for `react` externalized to `SP_REACT`. */

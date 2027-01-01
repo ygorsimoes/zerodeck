@@ -537,30 +537,71 @@ test('unload cancels its unpublished picker without touching another owner', asy
   }
 });
 
-test('releasing a plugin attempt closes its dangling DFL modal host', async () => {
+test('releasing a plugin attempt closes only its own DFL modal host', async () => {
   const scope = globalThis as Record<string, unknown>;
   const previousReactDom = scope.SP_REACTDOM;
   const previousActEnvironment = scope.IS_REACT_ACT_ENVIRONMENT;
   scope.SP_REACTDOM = { createRoot };
   scope.IS_REACT_ACT_ENVIRONMENT = true;
   try {
+    let failB = false;
     const loader = new PluginLoader({
       origin: 'http://127.0.0.1:1337',
       router: new FakeRouter(),
       getToken: () => 'tok',
-      importModule: async () => ({ default: () => ({ content: 'ok' }) }),
+      importModule: async (url) => {
+        if (url.includes('/plugins/A/')) {
+          return { default: () => ({ content: createElement('span', null, 'Plugin A panel') }) };
+        }
+        if (url.includes('/plugins/B/')) {
+          if (failB) throw new Error('plugin B failed to load');
+          return { default: () => ({ content: createElement('span', null, 'Plugin B panel') }) };
+        }
+        throw new Error(`unexpected plugin module ${url}`);
+      },
     });
-    await loader.sync([summary({ name: 'ModalOwner' })]);
-    const ModalRoot = DFL.ModalRoot as ComponentType<Record<string, unknown>>;
-    await act(async () => {
-      showModal(createElement(ModalRoot, null, createElement('button', null, 'Plugin action')));
-    });
-    assert.ok(document.querySelector('.zerodeck-modal-host'));
+    await loader.sync([summary({ name: 'A' }), summary({ name: 'B' })]);
+    const pluginA = loader.plugins().find((plugin) => plugin.name === 'A');
+    assert.ok(pluginA, 'plugin A loaded');
+    const contentHost = document.createElement('div');
+    document.body.append(contentHost);
+    const contentRoot = createRoot(contentHost);
+    try {
+      await act(async () => {
+        contentRoot.render(pluginA.definition.content as ReturnType<typeof createElement>);
+      });
+      const ModalRoot = DFL.ModalRoot as ComponentType<Record<string, unknown>>;
+      await act(async () => {
+        showModal(createElement(ModalRoot, null, createElement('button', null, 'Plugin A action')));
+      });
+      assert.ok(document.querySelector('.zerodeck-modal-host'));
 
-    await act(async () => {
-      loader.unload('ModalOwner');
-    });
-    assert.equal(document.querySelector('.zerodeck-modal-host'), null);
+      await act(async () => {
+        loader.unload('B');
+      });
+      assert.ok(
+        document.querySelector('.zerodeck-modal-host'),
+        'unloading plugin B keeps plugin A modal open',
+      );
+
+      failB = true;
+      await loader.sync([summary({ name: 'A' }), summary({ name: 'B', version: '2.0.0' })]);
+      assert.ok(loader.loadErrors().some((error) => error.name === 'B'));
+      assert.ok(
+        document.querySelector('.zerodeck-modal-host'),
+        'failed plugin B load keeps plugin A modal open',
+      );
+
+      await act(async () => {
+        loader.unload('A');
+      });
+      assert.equal(document.querySelector('.zerodeck-modal-host'), null);
+    } finally {
+      await act(async () => {
+        contentRoot.unmount();
+      });
+      contentHost.remove();
+    }
   } finally {
     if (previousReactDom === undefined) delete scope.SP_REACTDOM;
     else scope.SP_REACTDOM = previousReactDom;

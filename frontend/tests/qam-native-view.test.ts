@@ -1,12 +1,9 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from 'vite-plus/test';
 
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
-import { registerTsxLoader } from './ui/tsx-loader.ts';
-
-registerTsxLoader();
 const { QamView } = await import('../src/qam/view.ts');
 
 const baseProps = {

@@ -1,5 +1,7 @@
+// @vitest-environment jsdom
+
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { afterEach, test, vi } from 'vite-plus/test';
 
 import { JSDOM } from 'jsdom';
 
@@ -10,6 +12,10 @@ import {
   type PluginSummary,
 } from '../src/decky/plugin-loader.ts';
 import { cancelActivePickers, openFilePicker } from '../src/qam/file-picker.ts';
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 class FakeRouter implements RouterLike {
   private readonly listeners = new Map<string, Set<(...args: unknown[]) => unknown>>();
@@ -134,8 +140,8 @@ test('disable during pending native ESM import still observes top-level evaluati
   }
 });
 
-test('importTimeoutMs emits a structured diagnostic warning without cancelling pending import', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+test('importTimeoutMs emits a structured diagnostic warning without cancelling pending import', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   const diagnostics: PluginImportTimeoutDiagnostic[] = [];
   let releaseImport: ((value: { default: () => { content: string } }) => void) | undefined;
   const loader = new PluginLoader({
@@ -152,10 +158,10 @@ test('importTimeoutMs emits a structured diagnostic warning without cancelling p
 
   const pending = loader.sync([summary({ name: 'Slow' })]);
   await Promise.resolve();
-  t.mock.timers.tick(4999);
+  vi.advanceTimersByTime(4999);
   assert.equal(diagnostics.length, 0);
 
-  t.mock.timers.tick(1);
+  vi.advanceTimersByTime(1);
   assert.equal(diagnostics.length, 1);
   assert.equal(diagnostics[0]?.name, 'Slow');
   assert.equal(typeof diagnostics[0]?.attempt, 'number');
@@ -172,8 +178,8 @@ test('importTimeoutMs emits a structured diagnostic warning without cancelling p
   assert.deepEqual(loader.loadErrors(), []);
 });
 
-test('importTimeoutMs falls back to console.warn with structured diagnostic metadata', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+test('importTimeoutMs falls back to console.warn with structured diagnostic metadata', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   const savedWarn = console.warn;
   const calls: unknown[][] = [];
   console.warn = (...args: unknown[]) => {
@@ -194,7 +200,7 @@ test('importTimeoutMs falls back to console.warn with structured diagnostic meta
 
     const pending = loader.sync([summary({ name: 'Warned' })]);
     await Promise.resolve();
-    t.mock.timers.tick(250);
+    vi.advanceTimersByTime(250);
 
     assert.equal(calls.length, 1);
     assert.match(String(calls[0]?.[0]), /ESM import/);
@@ -212,8 +218,8 @@ test('importTimeoutMs falls back to console.warn with structured diagnostic meta
   }
 });
 
-test('importTimeoutMs does not warn when import settles or is disabled before timeout', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+test('importTimeoutMs does not warn when import settles or is disabled before timeout', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   const diagnostics: PluginImportTimeoutDiagnostic[] = [];
   let releasePending: ((value: { default: () => { content: string } }) => void) | undefined;
   let calls = 0;
@@ -236,13 +242,13 @@ test('importTimeoutMs does not warn when import settles or is disabled before ti
   });
 
   await loader.sync([summary({ name: 'Fast' })]);
-  t.mock.timers.tick(5000);
+  vi.advanceTimersByTime(5000);
   assert.equal(diagnostics.length, 0, 'fast import must clear its diagnostic timer');
 
   const pending = loader.sync([summary({ name: 'Fast' }), summary({ name: 'Cancelled' })]);
   await Promise.resolve();
   await loader.sync([summary({ name: 'Fast' }), summary({ name: 'Cancelled', disabled: true })]);
-  t.mock.timers.tick(5000);
+  vi.advanceTimersByTime(5000);
   assert.equal(diagnostics.length, 0, 'disabling before timeout must clear the diagnostic timer');
 
   releasePending?.({
@@ -255,8 +261,8 @@ test('importTimeoutMs does not warn when import settles or is disabled before ti
   assert.equal(staleFactories, 0);
 });
 
-test('disable during pending import cleans up listeners, pickers, and import timer', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+test('disable during pending import cleans up listeners, pickers, and import timer', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   const dom = new JSDOM('<!doctype html><html><body></body></html>', {
     url: 'http://127.0.0.1/',
   });
@@ -334,7 +340,7 @@ test('disable during pending import cleans up listeners, pickers, and import tim
     assert.equal((pickerError as Error | undefined)?.name, 'AbortError');
     assert.equal(otherSettled, false, 'unrelated picker owner must remain open');
 
-    t.mock.timers.tick(5000);
+    vi.advanceTimersByTime(5000);
     assert.equal(diagnostics.length, 0, 'cancelled attempt must clear its import timer');
 
     releaseImport?.({ default: () => ({ content: 'stale' }) });

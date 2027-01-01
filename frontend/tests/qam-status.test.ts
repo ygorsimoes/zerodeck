@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from 'vite-plus/test';
 
 import { defaultQamStatus, qamStatusKey } from '../src/qam/status.ts';
 

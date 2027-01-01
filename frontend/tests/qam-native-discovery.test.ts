@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from 'vite-plus/test';
 
 import { discoverNativeQamRenderer } from '../src/qam/native/discovery.ts';
 import type { ModuleRegistry } from '../src/steam/registry.ts';

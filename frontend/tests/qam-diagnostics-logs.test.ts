@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from 'vite-plus/test';
 
 import { boundedLogLines } from '../src/qam/diagnostics/logs.ts';
 

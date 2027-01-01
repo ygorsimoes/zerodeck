@@ -1,11 +1,10 @@
+// @vitest-environment jsdom
+
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test, vi } from 'vite-plus/test';
 
 import { JSDOM } from 'jsdom';
 import { act, createElement } from 'react';
-import { registerTsxLoader } from './ui/tsx-loader.ts';
-
-registerTsxLoader();
 
 function baseStatus() {
   return {
@@ -34,8 +33,8 @@ async function flush(): Promise<void> {
   await new Promise((resolve) => setImmediate(resolve));
 }
 
-test('QAM polling only runs while open on the system tab and stops when closed', async (t) => {
-  t.mock.timers.enable({ apis: ['setInterval'] });
+test('QAM polling only runs while open on the system tab and stops when closed', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
     url: 'http://127.0.0.1/',
   });
@@ -154,7 +153,7 @@ test('QAM polling only runs while open on the system tab and stops when closed',
     const callsAfterClose = calls.length;
     const fetchCallsAfterClose = fetchCalls;
     await act(async () => {
-      t.mock.timers.tick(6000);
+      vi.advanceTimersByTime(6000);
       await flush();
     });
     assert.equal(calls.length, callsAfterClose, 'closing QAM must clear the polling interval');
@@ -164,7 +163,7 @@ test('QAM polling only runs while open on the system tab and stops when closed',
       root.unmount();
     });
     globalThis.fetch = originalFetch;
-    t.mock.timers.reset();
+    vi.useRealTimers();
   }
 });
 

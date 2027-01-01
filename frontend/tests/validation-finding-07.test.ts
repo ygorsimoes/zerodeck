@@ -1,5 +1,7 @@
+// @vitest-environment jsdom
+
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from 'vite-plus/test';
 
 import { JSDOM } from 'jsdom';
 import { act, createElement } from 'react';
@@ -7,9 +9,6 @@ import { act, createElement } from 'react';
 import type { RouterLike } from '../src/decky/api.ts';
 import { PluginLoader, type PluginSummary } from '../src/decky/plugin-loader.ts';
 import { cancelActivePickers, openFilePicker } from '../src/qam/file-picker.ts';
-import { registerTsxLoader } from './ui/tsx-loader.ts';
-
-registerTsxLoader();
 
 class FakeRouter implements RouterLike {
   async call<Args extends unknown[] = [], Return = unknown>(

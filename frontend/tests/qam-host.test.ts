@@ -1,13 +1,11 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from 'vite-plus/test';
 
 import type { QamContext } from '../src/qam/context.ts';
 import type { QamHost as QamHostInstance } from '../src/qam/host.ts';
 import type { QamStatus } from '../src/qam/status.ts';
 import type { ComponentCandidate } from '../src/steam/patch.ts';
-import { registerTsxLoader } from './ui/tsx-loader.ts';
 
-registerTsxLoader();
 const { QamHost } = await import('../src/qam/host.ts');
 
 interface FakeElement {

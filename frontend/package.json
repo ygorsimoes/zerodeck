@@ -15,7 +15,7 @@
     "format": "vp fmt --write",
     "format:check": "vp fmt --check",
     "check": "vp check",
-    "test": "node --test tests/",
+    "test": "vp test",
     "test:e2e": "playwright test"
   },
   "devDependencies": {

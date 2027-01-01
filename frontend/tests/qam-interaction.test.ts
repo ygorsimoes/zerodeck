@@ -1,11 +1,10 @@
+// @vitest-environment jsdom
+
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from 'vite-plus/test';
 
 import { JSDOM } from 'jsdom';
 import { act, createElement } from 'react';
-import { registerTsxLoader } from './ui/tsx-loader.ts';
-
-registerTsxLoader();
 
 test('clicking the ordering control invokes the callback with the selected plugin', async () => {
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {

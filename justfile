@@ -28,6 +28,9 @@ native := if env("ZERODECK_NATIVE", "") =~ '^(1|true|yes)$' { "true" } else if e
 # Prefix that runs a command in the dev container (`-T` without a terminal, as in CI).
 dev := if native == "true" { "" } else { "docker compose run --rm $( [ -t 0 ] && [ -t 1 ] || echo -T ) dev" }
 
+# Website recipes also pass the optional benchmark results JSON path into the dev container.
+dev_web := if native == "true" { "" } else { "docker compose run --rm $( [ -t 0 ] && [ -t 1 ] || echo -T ) -e ZERODECK_BENCH_RESULTS dev" }
+
 # Prefix that runs a command in the root `privileged-test` container (`-T` without a terminal, as
 # in CI). Root-only suites always use Docker outside a container, even with ZERODECK_NATIVE=1.
 prv := if env("ZERODECK_IN_CONTAINER", "") != "" { "" } else { "docker compose run --rm $( [ -t 0 ] && [ -t 1 ] || echo -T ) privileged-test" }
@@ -214,7 +217,7 @@ check-frontend:
 # Website: biome, Blood static build, Pagefind index, dist checks, unit and Playwright tests
 [group('ci')]
 check-website:
-    {{ dev }} just _website-deps _website-lint _website-check _website-test
+    {{ dev_web }} just _website-deps _website-lint _website-check _website-test
 
 # Build and serve the Blood static website at http://127.0.0.1:4322/zerodeck/
 [group('website')]
@@ -228,7 +231,7 @@ website: website-blood-build website-blood-serve
 # Pagefind 1.6.0 has no --base-url flag; search.js passes baseUrl /zerodeck/ at runtime.
 [group('website')]
 website-build:
-    {{ dev }} just _website-blood-build _website-blood-search _website-blood-check-dist
+    {{ dev_web }} just _website-blood-build _website-blood-search _website-blood-check-dist
 
 # Preview the built Blood website at http://127.0.0.1:4322/zerodeck/
 [group('website')]
@@ -238,12 +241,12 @@ website-preview:
 # Run website unit and Playwright tests against the Blood static build
 [group('website')]
 test-website:
-    {{ dev }} just _website-deps _website-check _website-test
+    {{ dev_web }} just _website-deps _website-check _website-test
 
 # Build the Blood static website and its Pagefind search index into website/dist-blood
 [group('website')]
 website-blood-build:
-    {{ dev }} just _website-blood-build _website-blood-search
+    {{ dev_web }} just _website-blood-build _website-blood-search
 
 # Serve the Blood static build locally at http://127.0.0.1:4322/zerodeck/
 [group('website')]
@@ -253,7 +256,7 @@ website-blood-serve:
 # Build the Blood site + Pagefind index, then run the dist check and offline HTTP probe
 [group('website')]
 website-blood-check:
-    {{ dev }} just _website-blood-build _website-blood-search _website-blood-check-dist _website-blood-probe
+    {{ dev_web }} just _website-blood-build _website-blood-search _website-blood-check-dist _website-blood-probe
 
 [private]
 _website-blood-build:

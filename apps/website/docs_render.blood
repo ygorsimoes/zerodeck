@@ -729,7 +729,7 @@ priv fn render_batch(
                 emit_code_block(info_s, code_s, mut st)
             }
             .Raw { text } => {
-                // Raw HTML blocks are dropped like the Astro/MDX docs pipeline; doc markdown stays safe.
+                // Raw HTML blocks are dropped; doc markdown stays safe.
                 flush_pending_quotes(mut st)
                 let _ = text
             }

@@ -1105,7 +1105,7 @@ pub const GATE_BINARY_HEADROOM_PERCENT: u64 = 5u64
 pub const GATE_BINARY_HEADROOM_FLOOR_BYTES: u64 = 65536u64
 
 /// Required gated metrics; absence in the baseline or current summary is a hard failure.
-pub const REQUIRED_GATE_METRICS: [str; 9] = [
+pub const REQUIRED_GATE_METRICS: [str; 10] = [
     "startup_ms_p50",
     "pss_kib_p50",
     "pss_kib_max",
@@ -1115,7 +1115,23 @@ pub const REQUIRED_GATE_METRICS: [str; 9] = [
     "throughput_rps",
     "pipeline_errors",
     "errors_total",
+    "binary_bytes",
 ]
+
+/// Computes the binary-size budget ceiling `baseline + max(ceil(5%), 64 KiB)`.
+pub fn binary_budget_limit(baseline_bytes: u64) -> u64 {
+    let whole: u64 = baseline_bytes / 100u64
+    let rem: u64 = baseline_bytes % 100u64
+    let percent_headroom: u64 =
+        whole * GATE_BINARY_HEADROOM_PERCENT +
+        (rem * GATE_BINARY_HEADROOM_PERCENT + 99u64) / 100u64
+    let headroom: u64 = if percent_headroom > GATE_BINARY_HEADROOM_FLOOR_BYTES {
+        percent_headroom
+    } else {
+        GATE_BINARY_HEADROOM_FLOOR_BYTES
+    }
+    baseline_bytes + headroom
+}
 
 // ---------------------------------------------------------------------------
 // Parsed summary and budget models
@@ -1328,6 +1344,13 @@ pub fn parse_binary_budget_json(text: str, label: str) -> Result<BinaryBudget, B
                     .Some(v) => v,
                     .None => return .Err(BenchError.new(.Lifecycle, "${label}: binaries.${name} missing limit_bytes")),
                 }
+                let expected_limit: u64 = binary_budget_limit(base_bytes)
+                if limit_bytes != expected_limit {
+                    return .Err(BenchError.new(
+                        .Lifecycle,
+                        "${label}: binaries.${name} limit_bytes ${limit_bytes} does not match policy ${expected_limit} for baseline ${base_bytes}",
+                    ))
+                }
                 entries.push(BinaryBudgetEntry { name, baseline_bytes: base_bytes, limit_bytes })
                 i = i + 1u64
             }
@@ -1347,6 +1370,13 @@ pub fn parse_binary_budget_json(text: str, label: str) -> Result<BinaryBudget, B
     let total_limit: u64 = match bg_json_opt_u64(total_obj, "limit_bytes".clone()) {
         .Some(v) => v,
         .None => return .Err(BenchError.new(.Lifecycle, "${label}: total missing limit_bytes")),
+    }
+    let expected_total_limit: u64 = binary_budget_limit(total_baseline)
+    if total_limit != expected_total_limit {
+        return .Err(BenchError.new(
+            .Lifecycle,
+            "${label}: total limit_bytes ${total_limit} does not match policy ${expected_total_limit} for baseline ${total_baseline}",
+        ))
     }
     .Ok(BinaryBudget {
         measured_blood: bg_json_opt_str(measured_with.clone(), "blood_version".clone()),
@@ -1650,6 +1680,45 @@ pub fn evaluate_gate(
         let delta_value: f64 = delta ?? 0.0
         let abs_delta: f64 = now.median - base.median
         let is_noisy: bool = metric_is_noisy(base.clone()) || metric_is_noisy(now.clone())
+
+        if id == "binary_bytes" {
+            match find_named_size(sizes.clone(), "zerodeckd".clone()) {
+                .None => {
+                    rows.push(make_row(
+                        label,
+                        base_text,
+                        now_text,
+                        delta_text,
+                        "FAIL (zerodeckd binary missing)".clone(),
+                        true,
+                        false,
+                        false,
+                        false,
+                    ))
+                }
+                .Some(measured_bytes) => {
+                    let matches: bool = now.median == measured_bytes.to_f64()
+                    let verdict: str = if matches {
+                        "PASS (matches zerodeckd)".clone()
+                    } else {
+                        "FAIL (summary ${now_text} B != zerodeckd ${measured_bytes} B)".clone()
+                    }
+                    rows.push(make_row(
+                        label,
+                        base_text,
+                        now_text,
+                        delta_text,
+                        verdict,
+                        !matches,
+                        false,
+                        false,
+                        false,
+                    ))
+                }
+            }
+            ri = ri + 1u64
+            continue
+        }
 
         if id == "pss_kib_p50" || id == "pss_kib_max" {
             if is_noisy {

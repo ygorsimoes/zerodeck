@@ -281,13 +281,13 @@ in `bench/bench_gate.blood`; the exact policy:
 
 | Metric class | Metric | Gate threshold | Absolute floor | Shared-runner behavior |
 |---|---|---:|---:|---|
-| Deterministic | Shipped binary sizes (`zerodeckd` + all 7 binaries + total) | +5% or +64 KiB headroom (whichever larger) in `bench/binary-size-budget.json` | 64 KiB | HARD GATE |
+| Deterministic | Shipped binary sizes (7 binaries, including `zerodeckd`, plus total) | +5% or +64 KiB headroom (whichever larger) in `bench/binary-size-budget.json` | 64 KiB | HARD GATE |
 | Deterministic | Error counts (`errors_total`, `pipeline_errors`) | `> 0` | 0 | HARD GATE |
 | Memory | Idle PSS (`pss_kib_p50`, `pss_kib_max`) | +15% | 1 MiB (1,024 KiB) | HARD GATE |
 | Timing (startup) | `startup_ms_p50` | +15% (CV ≤ 20% guard) | 600 ms delta floor | ADVISORY; hard only with `--strict-timing` or > +40% backstop after retry (floors always apply) |
 | Timing (RPC) | `ping_ms_p50`, `echo_ms_p50`, `pipeline_echo_ms_p50` | +15% (CV ≤ 20% guard) | 0.5 ms delta floor | ADVISORY; hard only with `--strict-timing` or > +40% backstop after retry (floors always apply) |
 | Throughput | `throughput_rps` | -15% (CV ≤ 20% guard) | 100 req/s | ADVISORY; hard only with `--strict-timing` or < -35% backstop after retry (floors always apply) |
-| Required metrics | All gated metrics above + `binary_bytes` | present on baseline and current | N/A | HARD GATE (missing = fail) |
+| Required metrics | All gated metrics above + `binary_bytes` | present on baseline and current; `binary_bytes` matches measured `zerodeckd` | N/A | HARD GATE (missing or mismatched = fail) |
 
 **Rationale (verbatim from R3 §3):**
 
@@ -311,8 +311,12 @@ in `bench/bench_gate.blood`; the exact policy:
 **Gate semantics implemented here:**
 
 - Hard failures (exit `1`): binary size over budget (per binary or total), idle PSS regression over
-  +15% with more than 1 MiB absolute increase, any `errors_total`/`pipeline_errors > 0`, or a
-  required metric missing from baseline or current summary.
+  +15% with more than 1 MiB absolute increase, any `errors_total`/`pipeline_errors > 0`, a required
+  metric missing from baseline or current summary, or a `binary_bytes` value that does not match
+  the measured `zerodeckd` file size.
+- `bench/binary-size-budget.json` is validated on load: every per-binary and total `limit_bytes`
+  must equal `baseline_bytes + max(ceil(baseline_bytes * 5 / 100), 65536)`; an inflated or stale
+  limit is rejected with a hard error instead of being trusted verbatim.
 - Timing comparisons are skipped (`SKIPPED (noisy CV > 20%)`) when either side has
   `stability: "noisy"` or `cv > 0.20`, but only for the tight `+15%`/`-15%` comparison; the
   catastrophe backstop is evaluated before the noisy skip.

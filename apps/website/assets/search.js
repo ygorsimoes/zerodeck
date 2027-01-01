@@ -20,6 +20,7 @@ function initSearch(dialog) {
   let requestId = 0;
   let results = [];
   let activeIndex = -1;
+  let renderedQuery = "";
 
   function setStatus(text, state) {
     status.textContent = text;
@@ -42,6 +43,7 @@ function initSearch(dialog) {
   function clearResults() {
     results = [];
     activeIndex = -1;
+    renderedQuery = "";
     list.replaceChildren();
     input.setAttribute("aria-expanded", "false");
     input.removeAttribute("aria-activedescendant");
@@ -90,6 +92,7 @@ function initSearch(dialog) {
 
   function renderResults(items, query) {
     results = items;
+    renderedQuery = query;
     const fragment = document.createDocumentFragment();
     items.forEach((item, index) => {
       const row = document.createElement("li");
@@ -164,12 +167,21 @@ function initSearch(dialog) {
 
   function scheduleSearch() {
     window.clearTimeout(debounceTimer);
+    requestId += 1;
+    clearResults();
+    const trimmed = input.value.trim();
+    if (trimmed) {
+      setStatus(`Searching for “${trimmed}”…`, "loading");
+    } else {
+      setStatus("Type to search the documentation.", "idle");
+    }
     debounceTimer = window.setTimeout(() => {
       void runSearch(input.value);
     }, SEARCH_DEBOUNCE_MS);
   }
 
   function openResult() {
+    if (renderedQuery !== input.value.trim()) return false;
     if (activeIndex >= 0 && results[activeIndex]) {
       window.location.href = results[activeIndex].url;
       return true;
@@ -191,7 +203,7 @@ function initSearch(dialog) {
       setActive(activeIndex - 1);
     } else if (event.key === "Enter" && results.length) {
       event.preventDefault();
-      openResult();
+      if (!openResult()) void runSearch(input.value);
     }
   });
   if (dialog.open) {

@@ -426,6 +426,7 @@ test "search dialog markup and hashed lazy script asset are emitted" {
         assert docs_index.contains("<script>(function(){var loaded=false;")
         assert docs_index.contains("addEventListener('cancel'")
         assert docs_index.contains("e.shiftKey")
+        assert docs_index.contains("if(e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;")
         assert docs_index.contains("s.onerror=function(){fail(d)}")
 
         let script_url: str = find_search_script_url(docs_index.clone()) ?? "".clone()
@@ -676,6 +677,9 @@ test "real docs render every meta.json page, rewritten links, sitemap, llms and 
         assert search_script.contains("pagefind.options")
         assert search_script.contains("ArrowDown")
         assert search_script.contains("data-zd-search-ready")
+        assert search_script.contains("renderedQuery")
+        assert search_script.contains("if (renderedQuery !== input.value.trim()) return false;")
+        assert search_script.contains("requestId += 1;")
         assert index_html.contains("data-pagefind-body")
 
         // All six shared docs/assets files are copied with content hashes.

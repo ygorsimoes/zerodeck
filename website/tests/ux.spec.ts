@@ -661,6 +661,90 @@ test('search dialog traps focus while open and restores focus to its trigger on 
   await expect(trigger).toBeFocused();
 });
 
+test('search ignores stale results from a previous query during the debounce window', async ({
+  page,
+}) => {
+  const searchModule = `
+    export async function options() {}
+    export async function search(query) {
+      window.__zdSearchQueries = window.__zdSearchQueries || [];
+      window.__zdSearchQueries.push(query);
+      if (query === 'wire') {
+        await new Promise((resolve) => {
+          window.__zdReleaseWire = resolve;
+        });
+        return {
+          results: [
+            {
+              data: async () => {
+                window.__zdWireDataServed = true;
+                return {
+                  url: '/zerodeck/docs/architecture/wire-protocol/',
+                  meta: { title: 'Wire protocol' },
+                  excerpt: 'wire',
+                };
+              },
+            },
+          ],
+        };
+      }
+      return { results: [] };
+    }
+  `;
+  await page.route('**/zerodeck/pagefind/pagefind.js', (route) =>
+    route.fulfill({ contentType: 'text/javascript', body: searchModule }),
+  );
+  await page.goto(`${BASE}/docs/`);
+  await page.locator('[data-testid="search-trigger"]').click();
+  const dialog = page.locator('#zd-search-dialog[open]');
+  const input = page.locator('[data-zd-search-input]');
+  await expect(dialog).toHaveAttribute('data-zd-search-ready', '');
+
+  await input.fill('wire');
+  await page.waitForFunction(
+    () =>
+      typeof (window as unknown as { __zdReleaseWire?: unknown }).__zdReleaseWire === 'function',
+  );
+  // Change the query before the in-flight search for "wire" resolves.
+  await input.fill('xyz');
+  await page.evaluate(() => {
+    (window as unknown as { __zdReleaseWire?: () => void }).__zdReleaseWire?.();
+  });
+  await page.waitForFunction(
+    () => (window as unknown as { __zdWireDataServed?: boolean }).__zdWireDataServed === true,
+  );
+  await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
+
+  await expect(page.locator('[data-zd-search-result-link]')).toHaveCount(0);
+  await expect(dialog).not.toHaveAttribute('data-zd-search-state', 'results');
+  await input.press('Enter');
+  await expect(page).toHaveURL(`${BASE}/docs/`);
+  await expect(dialog).toHaveAttribute('data-zd-search-state', 'empty');
+});
+
+test('search trigger keeps plain clicks for the dialog and lets modified or middle clicks follow the docs link', async ({
+  context,
+  page,
+}) => {
+  await page.goto(`${BASE}/`);
+  const trigger = page.getByTestId('search-trigger');
+
+  await page.keyboard.press('Control+k');
+  await expect(page.locator('#zd-search-dialog[open]')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#zd-search-dialog[open]')).toHaveCount(0);
+
+  for (const options of [{ modifiers: ['Control'] }, { button: 'middle' as const }]) {
+    const popupPromise = context.waitForEvent('page');
+    await trigger.click(options);
+    const popup = await popupPromise;
+    await popup.waitForURL(`**${BASE}/docs/`);
+    expect(new URL(popup.url()).pathname).toBe(`${BASE}/docs/`);
+    await popup.close();
+    await expect(page.locator('#zd-search-dialog[open]')).toHaveCount(0);
+  }
+});
+
 test('search dialog reports loading and results states', async ({ page }) => {
   await page.route('**/zerodeck/pagefind/pagefind.js', async (route) => {
     await new Promise((resolve) => setTimeout(resolve, 500));

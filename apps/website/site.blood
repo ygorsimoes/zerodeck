@@ -26,35 +26,6 @@ priv fn build_from_main_one_liner() -> str {
     "git clone ${repo_url()} && cd zerodeck && ./scripts/dev"
 }
 
-/// Draws the minimal ZeroDeck landing page body (full design lands in BW3).
-priv fn draw_index(mut v: web.View<()>) {
-    v.main(web.Attrs { class: "zd-landing" }) { v =>
-        v.h1(web.Attrs { class: "zd-landing-title" }) { v => v.text("ZeroDeck") }
-        v.p { v =>
-            v.text("Clean-room Blood replacement for decky-loader on Steam Deck.")
-        }
-        v.nav(web.Attrs { class: "zd-landing-nav" }) { v =>
-            v.link("/zerodeck/docs/") { v => v.text("Documentation") }
-            v.text(" · ")
-            v.link("https://github.com/ygorsimoes/zerodeck") { v =>
-                v.text("ZeroDeck on GitHub")
-            }
-        }
-    }
-}
-
-priv fn draw_not_found(mut v: web.View<()>) {
-    v.main(web.Attrs { class: "zd-not-found" }) { v =>
-        v.h1 { v => v.text("Page not found") }
-        v.p { v => v.text("The requested page was not found.") }
-        v.nav(web.Attrs { class: "zd-not-found-nav" }) { v =>
-            v.link("/zerodeck/") { v => v.text("Home") }
-            v.text(" · ")
-            v.link("/zerodeck/docs/") { v => v.text("Documentation") }
-        }
-    }
-}
-
 // ─── Sidebar navigation ──────────────────────────────────────────────────────────────────────
 
 fn vec_has(items: [str], target: str) -> bool {
@@ -322,6 +293,48 @@ pub fn render_toc(toc: [TocEntry]) -> str {
 
 // ─── Document shells and LLM text endpoints ─────────────────────────────────────────────────
 
+priv fn render_pagination(
+    pages: [DocPage],
+    order: [u64],
+    active_slug: str,
+    base: str,
+) -> str {
+    let pos: u64 = order.len()
+    let i: u64 = 0u64
+    while i < order.len() {
+        if pages[order[i]].slug == active_slug {
+            pos = i
+            break
+        }
+        i += 1u64
+    }
+    if pos >= order.len() || order.len() <= 1u64 {
+        return "".clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("<nav class=\"zd-pagination\" aria-label=\"Documentation pagination\">\n")
+    if pos > 0u64 {
+        let prev_page: DocPage = pages[order[pos - 1u64]]
+        out.push_str("<a class=\"zd-pagination-link zd-pagination-prev\" href=\"")
+        push_html_escaped(mut out, docs_route(prev_page.slug.clone(), base.clone()))
+        out.push_str("\"><span class=\"zd-pagination-label\">prev</span><span class=\"zd-pagination-title\">")
+        push_html_escaped(mut out, prev_page.title.clone())
+        out.push_str("</span></a>\n")
+    } else {
+        out.push_str("<span class=\"zd-pagination-spacer\" aria-hidden=\"true\"></span>\n")
+    }
+    if pos + 1u64 < order.len() {
+        let next_page: DocPage = pages[order[pos + 1u64]]
+        out.push_str("<a class=\"zd-pagination-link zd-pagination-next\" href=\"")
+        push_html_escaped(mut out, docs_route(next_page.slug.clone(), base))
+        out.push_str("\"><span class=\"zd-pagination-label\">next</span><span class=\"zd-pagination-title\">")
+        push_html_escaped(mut out, next_page.title.clone())
+        out.push_str("</span></a>\n")
+    }
+    out.push_str("</nav>\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 priv fn render_doc_page_html(
     title: str,
     description: str,
@@ -329,16 +342,19 @@ priv fn render_doc_page_html(
     sidebar_html: str,
     toc_html: str,
     markdown_href: str,
+    pagination_html: str,
     revision: str,
 ) -> str {
-    let out = std.bytes.Bytes.with_capacity(content_html.len() + sidebar_html.len() + toc_html.len() + 2048u64)
+    let out = std.bytes.Bytes.with_capacity(content_html.len() + sidebar_html.len() + toc_html.len() + 4096u64)
     out.push_str("<a class=\"zd-skip-link\" href=\"#zd-main\">Skip to content</a>\n")
-    out.push_str("<header class=\"zd-site-header\"><a class=\"zd-brand\" href=\"${SITE_BASE_PATH}/\">ZeroDeck</a>")
-    out.push_str("<nav class=\"zd-site-nav\" aria-label=\"Site\"><a class=\"zd-site-nav-link\" href=\"${SITE_BASE_PATH}/docs/\">Documentation</a>")
-    out.push_str("<a class=\"zd-site-nav-link\" href=\"https://github.com/ygorsimoes/zerodeck\">GitHub</a></nav></header>\n")
+    out.push_str(render_header(SITE_BASE_PATH.clone(), "docs"))
     out.push_str("<div class=\"zd-docs-layout\">\n")
+    out.push_str("<details class=\"zd-sidebar-mobile\"><summary class=\"zd-sidebar-mobile-summary\">docs menu</summary>\n")
+    out.push_str(sidebar_html.clone())
+    out.push_str("</details>\n<div class=\"zd-sidebar-desktop\">\n")
     out.push_str(sidebar_html)
-    out.push_str("<main id=\"zd-main\" class=\"zd-docs-main\">\n<article class=\"zd-docs-article\">\n<h1 class=\"zd-docs-title\">")
+    out.push_str("</div>\n")
+    out.push_str("<main id=\"zd-main\" class=\"zd-docs-main\">\n<article class=\"zd-docs-article\" data-pagefind-body>\n<h1 class=\"zd-docs-title\">")
     push_html_escaped(mut out, title.clone())
     out.push_str("</h1>\n")
     if description.len() > 0u64 {
@@ -351,14 +367,30 @@ priv fn render_doc_page_html(
     out.push_str("</div>\n")
     out.push_str("<p class=\"zd-docs-meta\"><a class=\"zd-markdown-link\" href=\"")
     push_html_escaped(mut out, markdown_href)
-    out.push_str("\">View as Markdown</a></p>\n")
+    out.push_str("\">view as markdown</a></p>\n")
+    out.push_str(pagination_html)
     out.push_str("</article>\n</main>\n")
     out.push_str(toc_html)
     out.push_str("</div>\n")
-    out.push_str("<footer class=\"zd-footer\"><p>Development documentation from the <code>main</code> branch. Revision: <code>")
-    push_html_escaped(mut out, revision)
-    out.push_str("</code>.</p></footer>\n")
+    out.push_str(render_footer(SITE_BASE_PATH.clone(), revision))
     std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn add_site_page(
+    mut site: web.build.Site,
+    route: str,
+    head: web.Head,
+    body_html: str,
+    in_sitemap: bool,
+) {
+    let rendered: str = web.page(head) { v =>
+        v.html(web.Html.trusted(body_html.clone()))
+    }
+    let patched: str = rendered.replace(
+        "<!doctype html><html lang=\"en\">",
+        "<!doctype html><html lang=\"en\" data-theme=\"dark\">",
+    )
+    site.add_html(route, patched, web.build.PageOptions { in_sitemap: in_sitemap })
 }
 
 struct PageOrder {
@@ -509,25 +541,34 @@ pub fn build_site_at(
     site.base_path = SITE_BASE_PATH.clone()
     site.emit_cf_headers = false
 
-    let landing_head = web.Head {
-        title: "ZeroDeck",
-        description: "Clean-room Blood replacement for decky-loader on Steam Deck.",
-        canonical: site.canonical("/"),
-        color_scheme: "dark light",
-        theme_color: "#0b0909",
-    }
-    site.add_page("/", landing_head) { v => draw_index(mut v) }
+    let assets: SiteAssets = register_site_assets(mut site, repo_root.clone())?
+    let binary_budget: Option<str> = read_binary_budget(repo_root.clone())
 
-    let not_found_head = web.Head {
-        title: "Page not found — ZeroDeck",
-        description: "The requested page was not found.",
-        canonical: site.canonical("/404.html"),
-        color_scheme: "dark light",
-        theme_color: "#0b0909",
-        noindex: true,
-    }
-    site.add_page("/404.html", not_found_head) { v => draw_not_found(mut v) }
+    let landing_head: web.Head = site_head(
+        "ZeroDeck",
+        "A stupidly fast plugin loader for Steam Deck. One native Blood daemon, signed updates, offline rollback and a clean-room MIT implementation of the Decky plugin contract.",
+        site.canonical("/"),
+        false,
+        assets.clone(),
+    )
+    let landing_body: str = render_landing(
+        SITE_BASE_PATH.clone(),
+        revision.clone(),
+        binary_budget.clone(),
+    )
+    add_site_page(mut site, "/", landing_head, landing_body, true)
 
+    let not_found_head: web.Head = site_head(
+        "Page not found — ZeroDeck",
+        "The requested page was not found.",
+        site.canonical("/404.html"),
+        true,
+        assets.clone(),
+    )
+    let not_found_body: str = render_not_found(SITE_BASE_PATH.clone(), revision.clone())
+    add_site_page(mut site, "/404.html", not_found_head, not_found_body, false)
+
+    let page_order: Vec<u64> = sorted_page_order(docs.pages.view_of())
     let di: u64 = 0u64
     while di < docs.pages.len() {
         let page: DocPage = docs.pages[di]
@@ -537,16 +578,22 @@ pub fn build_site_at(
         } else {
             "${page.title} — ZeroDeck"
         }
-        let head = web.Head {
-            title: head_title,
-            description: page.description.clone(),
-            canonical: site.canonical(route.clone()),
-            color_scheme: "dark light",
-            theme_color: "#0b0909",
-        }
+        let head: web.Head = site_head(
+            head_title,
+            page.description.clone(),
+            site.canonical(route.clone()),
+            false,
+            assets.clone(),
+        )
         let sidebar_html: str = render_sidebar(docs.pages.view_of(), docs.metas.view_of(), page.slug.clone(), SITE_BASE_PATH)
         let toc_html: str = render_toc(rendered[di].toc.view_of())
         let markdown_href: str = markdown_route(page.slug.clone(), SITE_BASE_PATH)
+        let pagination_html: str = render_pagination(
+            docs.pages.view_of(),
+            page_order.view_of(),
+            page.slug.clone(),
+            SITE_BASE_PATH,
+        )
         let doc_body: str = render_doc_page_html(
             page.title.clone(),
             page.description.clone(),
@@ -554,11 +601,10 @@ pub fn build_site_at(
             sidebar_html,
             toc_html,
             markdown_href,
+            pagination_html,
             revision.clone(),
         )
-        site.add_page(route, head) { v =>
-            v.html(web.Html.trusted(doc_body.clone()))
-        }
+        add_site_page(mut site, route, head, doc_body, true)
 
         let raw_rel: str = if page.slug.len() == 0u64 {
             "docs.md".clone()

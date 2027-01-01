@@ -247,11 +247,48 @@ test('focus stays on a plugin row across loader state updates and inventory refr
     await expect(row).toHaveAttribute('aria-label', `Open ${PLUGIN_NAME}, Running`);
 
     await page.evaluate(() => {
+      const scope = window as unknown as {
+        DeckyBackend?: { call: (route: string, ...args: unknown[]) => Promise<unknown> };
+        __zdGetPluginsCalls?: number;
+        __zdGetPluginsReplies?: number;
+      };
+      const router = scope.DeckyBackend;
+      if (!router) throw new Error('missing DeckyBackend router');
+      const originalCall = router.call.bind(router);
+      scope.__zdGetPluginsCalls = 0;
+      scope.__zdGetPluginsReplies = 0;
+      router.call = async (route: string, ...args: unknown[]) => {
+        if (route === 'loader/get_plugins') {
+          scope.__zdGetPluginsCalls = (scope.__zdGetPluginsCalls ?? 0) + 1;
+        }
+        const result = await originalCall(route, ...args);
+        if (route === 'loader/get_plugins') {
+          scope.__zdGetPluginsReplies = (scope.__zdGetPluginsReplies ?? 0) + 1;
+        }
+        return result;
+      };
+    });
+    await page.evaluate(() => {
       const loader = (
         window as unknown as { DeckyPluginLoader?: { markInventoryStale?: () => void } }
       ).DeckyPluginLoader;
       loader?.markInventoryStale?.();
     });
+    // Prove the stale flag triggered an actual loader/get_plugins round trip before checking focus.
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const scope = window as unknown as {
+            __zdGetPluginsCalls?: number;
+            __zdGetPluginsReplies?: number;
+          };
+          return {
+            calls: scope.__zdGetPluginsCalls ?? 0,
+            replies: scope.__zdGetPluginsReplies ?? 0,
+          };
+        }),
+      )
+      .toEqual({ calls: 1, replies: 1 });
     await expect
       .poll(() =>
         page.evaluate(() => {

@@ -53,6 +53,7 @@ debian_bookworm_slim_image := "debian:bookworm-slim@sha256:8fc23199a66929a35c183
 actionlint_image := "rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667"
 zizmor_image := "ghcr.io/zizmorcore/zizmor:1.33.1@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516"
 hadolint_image := "hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d"
+shellcheck_image := "koalaman/shellcheck:v0.10.0@sha256:2097951f02e735b613f4a34de20c40f937a6c8f18ecb170612c88c34517221fb"
 python_3_10_image := "python:3.10-slim-bookworm@sha256:5be5aaecb962a41567bc8041f1e9e3432cb085b037fe057f9a562630b2e4b370"
 python_3_11_image := "python:3.11-slim-bookworm@sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254"
 python_3_12_image := "python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2"
@@ -194,6 +195,11 @@ check-policy:
 [group('ci')]
 check-python:
     {{ dev }} just _py-lint _py-test
+
+# Production dependency vulnerability report (pnpm audit --prod, fails on high/critical)
+[group('ci')]
+audit-deps:
+    {{ dev }} just _audit-deps
 
 # Frontend: biome, tsc, build, tests (isolated install for CI jobs)
 [group('ci')]
@@ -377,7 +383,7 @@ _qualify-release dist tag profile source_sha source_ref release_id run_id run_at
         --scenarios-file "{{ scenarios_file }}" \
         --output "{{ dist }}/release-qualification.json"
 
-# Lint the infrastructure: version pins, sysroot sync, compose, workflows (actionlint, zizmor), Dockerfile (hadolint) and repo rules
+# Lint the infrastructure: version pins, sysroot sync, compose, workflows (actionlint, zizmor), Dockerfile (hadolint), shellcheck and repo rules
 [group('ci')]
 lint-infra: _toolchain-sync _check-sysroot-sync
     docker compose config --quiet
@@ -387,6 +393,7 @@ lint-infra: _toolchain-sync _check-sysroot-sync
     docker run --rm -v "$PWD:/repo:ro" -w /repo {{ zizmor_image }} --offline --no-progress .
     docker run --rm -i -v "$PWD/.hadolint.yaml:/hadolint.yaml:ro" {{ hadolint_image }} \
         hadolint --config /hadolint.yaml - < Dockerfile
+    just _shellcheck
     just _check-repo-rules
 
 # Clean-host diagnostics smoke: bare non-root Debian container, minimal PATH, no Blood/Docker
@@ -977,8 +984,19 @@ _fmt: _deps
     pnpm exec biome format --write frontend website
 
 [private]
+_shellcheck:
+    docker run --rm -v "$PWD:/repo:ro" -w /repo {{ shellcheck_image }} \
+        -x -P scripts -f gcc \
+        scripts/dev scripts/dev.sh scripts/lib/*.sh tools/*.sh \
+        deploy/update/install.sh deploy/update/uninstall.sh deploy/update/tests/*.sh
+
+[private]
 _check-repo-rules:
     {{ dev }} bash -c 'python3 tools/check-repo-rules.py && python3 tools/test-check-repo-rules.py'
+
+[private]
+_audit-deps:
+    pnpm audit --prod --audit-level=high
 
 [private]
 _dev-smoke:

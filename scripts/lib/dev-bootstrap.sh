@@ -1,4 +1,6 @@
 # shellcheck shell=bash
+# shellcheck disable=SC2034 # Shared globals initialized/read by the sourcing script (scripts/dev.sh).
+# RUNTIME, RUNTIME_RESOLVED, BOOTSTRAP_NEEDS_INSTALL, USER_BLOOD_PROBED, USER_BLOOD_OK_STATE.
 # Cache, downloads, checksum verification and user-space toolchain bootstrap.
 set -euo pipefail
 
@@ -323,6 +325,7 @@ bootstrap_missing_toolchain_error() {
   printf '  note: the pinned Blood tarball alone cannot compile ZeroDeck; it needs Clang >= 16, lld,\n' >&2
   printf '        libssl-dev and libsodium-dev headers.\n' >&2
   printf '  options:\n' >&2
+  # shellcheck disable=SC2153 # MODE is initialized by the sourcing script (scripts/dev.sh).
   if [[ "${MODE}" == "native" ]]; then
     printf '    - Docker: available as an alternative if a Docker daemon is usable (rerun with --docker)\n' >&2
   elif [[ "${DOCKER_STATE}" == "ok" ]]; then
@@ -556,6 +559,7 @@ bootstrap_install_user_blood() {
   activate_user_blood
   # The bootstrap resolution probed user-space Blood before installing it; clear the memo so a
   # later probe in this process sees the newly installed toolchain.
+  # shellcheck disable=SC2034 # Memo flags are read by scripts/dev.sh (user_blood_ok).
   USER_BLOOD_PROBED=0
   USER_BLOOD_OK_STATE=0
   printf 'bootstrap: installed Blood %s at %s (BLOOD_STD_STORE=%s)\n' "${BLOOD_VERSION}" "${USER_BLOOD_BIN}" "${USER_BLOOD_STORE}"

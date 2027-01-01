@@ -249,6 +249,7 @@ run_installer() {
         return "${helper_rc}"
     fi
     if [ "${CHECK_ONLY}" -eq 0 ] && [ "${QUIET}" -eq 0 ] && [ "${JSON}" -eq 0 ]; then
+        # shellcheck disable=SC2016 # Backticks are literal in the user-facing message.
         printf '\nZeroDeck installed. Run `zerodeck doctor` to verify the service.\n' >&2
     fi
     return 0

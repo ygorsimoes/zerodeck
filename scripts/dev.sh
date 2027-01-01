@@ -9,6 +9,7 @@
 set -euo pipefail
 
 TEMP_DIRS=()
+# shellcheck disable=SC2317 # Called only from the EXIT/INT/TERM/HUP traps below.
 cleanup_temp_dirs() {
   local dir
   if [[ ${#TEMP_DIRS[@]} -gt 0 ]]; then
@@ -208,8 +209,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-[[ "${DOCKER_SET}" -eq 1 && "${NATIVE_SET}" -eq 1 ]] && die_usage "the argument '--docker' cannot be used with '--native'"
-[[ "${PORT}" =~ ^[1-9][0-9]*$ ]] && (( PORT >= 1 && PORT <= 65535 )) || die_usage "invalid port: ${PORT} (expected 1-65535)"
+if [[ "${DOCKER_SET}" -eq 1 && "${NATIVE_SET}" -eq 1 ]]; then
+  die_usage "the argument '--docker' cannot be used with '--native'"
+fi
+if [[ ! "${PORT}" =~ ^[1-9][0-9]*$ ]] || (( PORT < 1 || PORT > 65535 )); then
+  die_usage "invalid port: ${PORT} (expected 1-65535)"
+fi
 [[ "${PORT_SET}" -eq 0 || "${SUBCMD}" == "run" || "${SUBCMD}" == "setup" || "${SUBCMD}" == "bootstrap" || "${SUBCMD}" == "doctor" ]] || die_usage "--port is only valid for run, setup or doctor (and bootstrap)"
 [[ "${BUILD_FRONTEND}" -eq 1 || "${SUBCMD}" == "run" || "${SUBCMD}" == "setup" || "${SUBCMD}" == "bootstrap" ]] || die_usage "--no-frontend is only valid for run or setup (and bootstrap)"
 [[ "${DEMO_PLUGIN}" -eq 1 || "${SUBCMD}" == "run" || "${SUBCMD}" == "setup" || "${SUBCMD}" == "bootstrap" ]] || die_usage "--no-demo-plugin is only valid for run or setup (and bootstrap)"
@@ -356,7 +361,12 @@ rotate_directory() {
   local staged="$1" target="$2" backup="${2}.old" had=0
   rm -rf "${backup}" || return 1
   if [[ -e "${target}" || -L "${target}" ]]; then mv "${target}" "${backup}" || return 1; had=1; fi
-  if ! mv "${staged}" "${target}"; then [[ "${had}" -eq 1 ]] && mv "${backup}" "${target}" 2>/dev/null || true; return 1; fi
+  if ! mv "${staged}" "${target}"; then
+    if [[ "${had}" -eq 1 ]]; then
+      mv "${backup}" "${target}" 2>/dev/null || true
+    fi
+    return 1
+  fi
   rm -rf "${backup}" 2>/dev/null || true
 }
 tar_verbose_has_unsafe_links() {

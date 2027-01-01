@@ -49,6 +49,7 @@ mkdir -p \
   "${WORK}/bin-blood-old"
 
 # Docker CLI present but the daemon socket is unreachable.
+# shellcheck disable=SC2016 # Stub body expands variables when executed, not when written.
 write_stub "${WORK}/bin-docker-down/docker" '#!/bin/sh
 case "${1:-}" in
   info)
@@ -66,6 +67,7 @@ case "${1:-}" in
 esac'
 
 # Docker CLI present but the current user cannot access the daemon socket.
+# shellcheck disable=SC2016 # Stub body expands variables when executed, not when written.
 write_stub "${WORK}/bin-docker-denied/docker" '#!/bin/sh
 case "${1:-}" in
   info)
@@ -83,6 +85,7 @@ case "${1:-}" in
 esac'
 
 # Host Blood present, but not the pinned version from tools/blood/toolchain.env.
+# shellcheck disable=SC2016 # Stub body expands variables when executed, not when written.
 write_stub "${WORK}/bin-blood-old/blood" '#!/bin/sh
 if [ "${1:-}" = "--version" ]; then
   echo "blood 0.0.24 (store vintage #00000000)"
@@ -168,12 +171,14 @@ expect_absent() {
 write_bootstrap_stubs() {
   local dir="$1" with_blood="$2" with_xz="$3"
   mkdir -p "${dir}"
+  # shellcheck disable=SC2016 # Stub body expands variables when executed, not when written.
   write_stub "${dir}/clang" '#!/bin/sh
 if [ "${1:-}" = "--version" ]; then echo "clang version 18.0.0"; exit 0; fi
 exit 0'
   write_stub "${dir}/ld.lld" '#!/bin/sh
 echo "LLD 18.0.0"
 exit 0'
+  # shellcheck disable=SC2016 # Stub body expands variables when executed, not when written.
   write_stub "${dir}/python3" '#!/bin/sh
 case "${1:-}" in
   --version) echo "Python 3.11.0" ;;
@@ -183,6 +188,7 @@ esac'
   write_stub "${dir}/git" '#!/bin/sh
 exit 0'
   if [[ "${with_blood}" == "1" ]]; then
+    # shellcheck disable=SC2016 # Stub body expands variables when executed, not when written.
     write_stub "${dir}/blood" '#!/bin/sh
 if [ "${1:-}" = "--version" ]; then echo "blood 0.0.28 (fixture)"; exit 0; fi
 if [ "${1:-}" = "pkg" ]; then exit 0; fi

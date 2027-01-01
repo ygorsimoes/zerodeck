@@ -139,8 +139,8 @@ priv fn pt_make_upgrade_fixture(root: str) -> str needs { std.sys.Fs, std.test.A
     pt_write(root.clone(), "docs/architecture/performance-budget.md", "Measured on Blood ${PT_OLD_VERSION} with digest ${PT_OLD_AMD64}.\n")
     pt_write(root.clone(), "tools/blood/README.md", "Pin ${PT_OLD_VERSION}.\nSHA-256: `${PT_OLD_AMD64}` and `${PT_OLD_ARM64}`.\n")
     pt_write(root.clone(), "frontend/src/protocol/README.md", "Host Blood ${PT_OLD_VERSION}.\n")
-    // The Astro site (`website/src/**`) was retired with Blood Web; `apps/website` carries no
-    // Blood version literals, so the upgrade rewrite fixture no longer has a website source case.
+    // `apps/website` carries no Blood version literals, so the upgrade rewrite fixture has no
+    // website source case.
     pt_write(root.clone(), ".github/actions/blood-image/action.yml", "# tag zerodeck-blood-dev:${PT_OLD_VERSION}\n")
     pt_write(root.clone(), ".github/workflows/ci.yml", "# Blood ${PT_OLD_VERSION}\n")
     pt_write(root.clone(), ".github/ISSUE_TEMPLATE/bug.yml", "description: Blood ${PT_OLD_VERSION}\n")

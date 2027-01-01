@@ -121,14 +121,13 @@ priv const REVIEW_MANUALLY_FILES: [str; 1] = [
     "docs/architecture/performance-budget.md",
 ]
 
-priv const SKIP_DIRS: [str; 10] = [
+priv const SKIP_DIRS: [str; 9] = [
     ".git",
     ".blood",
     ".dev-home",
     ".dev-homebrew",
     "node_modules",
     "dist",
-    ".astro",
     ".venv",
     "__pycache__",
     "notes",

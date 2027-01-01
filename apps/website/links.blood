@@ -1,4 +1,4 @@
-/// Relative documentation link rewriting and URL helpers (port of `website/src/lib/remark-links.ts`).
+/// Relative documentation link rewriting and URL helpers.
 namespace website
 
 priv const GITHUB_BASE: str = "https://github.com/ygorsimoes/zerodeck"
@@ -266,8 +266,7 @@ priv fn is_word_byte(b: u8) -> bool {
     is_alpha_ascii(b) || is_digit_ascii(b) || b == 95u8
 }
 
-/// Rewrites relative `src`/`href` attributes inside a raw HTML fragment
-/// (port of `resolveRawHtml` from `remark-links.ts`).
+/// Rewrites relative `src`/`href` attributes inside a raw HTML fragment.
 pub fn rewrite_raw_html(
     value: str,
     source_path: str,

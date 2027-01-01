@@ -14,6 +14,7 @@ pub struct SiteAssets {
     pub font_display_url: str,
     pub font_mono_400_url: str,
     pub font_mono_700_url: str,
+    pub search_js_url: str,
 }
 
 struct Feature {
@@ -28,6 +29,13 @@ struct Feature {
 /// Defaults to dark, restores `localStorage["zd-theme"]`, and updates `data-theme` on `<html>`.
 pub fn theme_init_script() -> str {
     "(function(){var k='zd-theme',r=document.documentElement;function t(v){r.setAttribute('data-theme',v)}var s='dark';try{s=localStorage.getItem(k)||'dark'}catch(e){}if(s!=='light')s='dark';t(s);function u(v){var b=document.querySelectorAll('[data-zd-theme-toggle]');for(var i=0;i<b.length;i++){b[i].setAttribute('aria-pressed',v==='dark'?'true':'false');b[i].setAttribute('aria-label',v==='light'?'Switch to dark theme':'Switch to light theme')}}u(s);document.addEventListener('DOMContentLoaded',function(){u(r.getAttribute('data-theme')||s)});document.addEventListener('click',function(e){var b=e.target&&e.target.closest&&e.target.closest('[data-zd-theme-toggle]');if(!b)return;var v=r.getAttribute('data-theme')==='light'?'dark':'light';t(v);try{localStorage.setItem(k,v)}catch(e){}u(v)})})()"
+}
+
+/// Progressive enhancement loader for search: the header trigger is a real link to the docs
+/// index, so Tier 0 works without JavaScript; when JS is available, the first activation opens
+/// the native `<dialog>` and appends the hashed search asset as a module script exactly once.
+pub fn search_loader_script() -> str {
+    "(function(){var loaded=false;function open(){var d=document.getElementById('zd-search-dialog');if(!d||typeof d.showModal!=='function')return false;if(!d.open){try{d.showModal()}catch(e){return false}}if(!loaded){var u=d.getAttribute('data-zd-search-script');if(u){loaded=true;var s=document.createElement('script');s.type='module';s.src=u;s.setAttribute('data-zd-search-asset','');document.head.appendChild(s)}}var i=document.getElementById('zd-search-input');if(i)try{i.focus()}catch(e){}return true}document.addEventListener('click',function(e){var t=e.target&&e.target.closest&&e.target.closest('[data-zd-search-open]');if(!t)return;if(open())e.preventDefault()});document.addEventListener('keydown',function(e){if(!(e.ctrlKey||e.metaKey)||(e.key!=='k'&&e.key!=='K'))return;var t=document.querySelector('[data-zd-search-open]');if(t&&open())e.preventDefault()})})()"
 }
 
 priv fn mark_svg() -> str {
@@ -110,6 +118,7 @@ pub fn register_site_assets(
     let font_display_url: str = add_repo_asset(mut site, repo_root.clone(), "apps/website/assets/fonts/barlow-condensed-700-latin.woff2", "barlow-condensed-700-latin.woff2")?
     let font_mono_400_url: str = add_repo_asset(mut site, repo_root.clone(), "apps/website/assets/fonts/ibm-plex-mono-400-latin.woff2", "ibm-plex-mono-400-latin.woff2")?
     let font_mono_700_url: str = add_repo_asset(mut site, repo_root.clone(), "apps/website/assets/fonts/ibm-plex-mono-700-latin.woff2", "ibm-plex-mono-700-latin.woff2")?
+    let search_js_url: str = add_repo_asset(mut site, repo_root.clone(), "apps/website/assets/search.js", "search.js")?
 
     let css_template: str = read_source_text(join_path(repo_root.clone(), "apps/website/assets/site.css"))?
     let css_text: str = css_template
@@ -129,6 +138,7 @@ pub fn register_site_assets(
         font_display_url,
         font_mono_400_url,
         font_mono_700_url,
+        search_js_url,
     }
 }
 
@@ -154,6 +164,11 @@ pub fn site_head(
         kind: "script",
         attrs: [],
         body: theme_init_script(),
+    })
+    more.push(web.Head.Tag {
+        kind: "script",
+        attrs: [],
+        body: search_loader_script(),
     })
     let light_meta: web.Head.Tag = web.Head.Tag.attr(
         web.Head.Tag.meta("theme-color", "#f6f1ea"),
@@ -195,9 +210,12 @@ pub fn site_head(
     }
 }
 
-/// Renders the shared site header (droplet-Z mark, uppercase wordmark, lowercase nav, toggle).
-pub fn render_header(base: str, current: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(2048u64)
+/// Renders the shared site header (droplet-Z mark, uppercase wordmark, lowercase nav, toggle)
+/// plus the native search `<dialog>` markup. Without JavaScript the search trigger is a normal
+/// link to the docs index; `search_loader_script` enhances it to load the hashed search asset on
+/// first open.
+pub fn render_header(base: str, current: str, search_js_url: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
     out.push_str("<header class=\"zd-site-header\" data-pagefind-ignore=\"all\"><div class=\"zd-site-header-inner\"><a class=\"zd-brand\" href=\"")
     push_html_escaped(mut out, base_home(base.clone()))
     out.push_str("\" aria-label=\"ZeroDeck home\">")
@@ -215,10 +233,20 @@ pub fn render_header(base: str, current: str) -> str {
     push_html_escaped(mut out, "${base}/#download")
     out.push_str("\">download</a><span class=\"zd-sep\" aria-hidden=\"true\">|</span>\n")
     out.push_str("<a class=\"zd-nav-link\" href=\"https://github.com/ygorsimoes/zerodeck\" rel=\"noopener noreferrer\">github</a><span class=\"zd-sep\" aria-hidden=\"true\">|</span>\n")
+    out.push_str("<a class=\"zd-nav-link zd-search-trigger\" href=\"")
+    push_html_escaped(mut out, docs_route("", base.clone()))
+    out.push_str("\" data-zd-search-open data-testid=\"search-trigger\" aria-haspopup=\"dialog\" aria-controls=\"zd-search-dialog\">search</a><span class=\"zd-sep\" aria-hidden=\"true\">|</span>\n")
     out.push_str("<button type=\"button\" class=\"zd-theme-toggle\" data-zd-theme-toggle aria-label=\"Switch to light theme\" aria-pressed=\"true\" title=\"Toggle color theme\">")
     out.push_str(theme_sun_svg())
     out.push_str(theme_moon_svg())
-    out.push_str("</button>\n</nav></div></header>\n")
+    out.push_str("</button>\n</nav></div>\n")
+    out.push_str("<dialog id=\"zd-search-dialog\" class=\"zd-search-dialog\" data-zd-search-dialog data-zd-search-script=\"")
+    push_html_attr_escaped(mut out, search_js_url)
+    out.push_str("\" aria-labelledby=\"zd-search-title\">\n<div class=\"zd-search-panel\">\n<div class=\"zd-search-head\"><p id=\"zd-search-title\" class=\"zd-search-title\">Search</p><button type=\"button\" class=\"zd-search-close\" data-zd-search-close aria-label=\"Close search\">close</button></div>\n")
+    out.push_str("<form class=\"zd-search-form\" role=\"search\" data-zd-search-form><label class=\"zd-search-label\" for=\"zd-search-input\">Search documentation</label><input id=\"zd-search-input\" class=\"zd-search-input\" type=\"search\" name=\"q\" autocomplete=\"off\" spellcheck=\"false\" placeholder=\"search docs\" data-zd-search-input aria-controls=\"zd-search-results\" aria-autocomplete=\"list\" aria-expanded=\"false\" /></form>\n")
+    out.push_str("<p class=\"zd-search-status\" role=\"status\" aria-live=\"polite\" data-zd-search-status>Type to search the documentation.</p>\n")
+    out.push_str("<ul class=\"zd-search-results\" id=\"zd-search-results\" data-zd-search-results role=\"listbox\" aria-label=\"Search results\"></ul>\n")
+    out.push_str("</div>\n</dialog>\n</header>\n")
     std.text.from_utf8_lossy(out.view_of())
 }
 
@@ -274,6 +302,7 @@ pub fn render_landing(
     base: str,
     revision: str,
     binary_budget: Option<str>,
+    search_js_url: str,
 ) -> str {
     let out = std.bytes.Bytes.with_capacity(12000u64)
     let docs_home: str = docs_route("", base.clone())
@@ -282,7 +311,7 @@ pub fn render_landing(
     let perf_budgets: str = docs_route("architecture/performance-budget", base.clone())
 
     out.push_str("<a class=\"zd-skip-link\" href=\"#zd-main\">Skip to content</a>\n")
-    out.push_str(render_header(base.clone(), "home"))
+    out.push_str(render_header(base.clone(), "home", search_js_url))
     out.push_str("<main id=\"zd-main\" class=\"zd-landing\" data-pagefind-ignore=\"all\">\n")
 
     // Hero
@@ -431,10 +460,10 @@ pub fn render_landing(
 }
 
 /// Renders the styled 404 page body (without `<body>` wrapper).
-pub fn render_not_found(base: str, revision: str) -> str {
+pub fn render_not_found(base: str, revision: str, search_js_url: str) -> str {
     let out = std.bytes.Bytes.with_capacity(2048u64)
     out.push_str("<a class=\"zd-skip-link\" href=\"#zd-main\">Skip to content</a>\n")
-    out.push_str(render_header(base.clone(), "not-found"))
+    out.push_str(render_header(base.clone(), "not-found", search_js_url))
     out.push_str("<main id=\"zd-main\" class=\"zd-not-found\" data-pagefind-ignore=\"all\">\n<div class=\"zd-container\">\n")
     out.push_str("<p class=\"zd-eyebrow\"><span class=\"zd-stamp\">404</span> · not found</p>\n")
     out.push_str("<h1 class=\"zd-not-found-title\">Page not found</h1>\n")

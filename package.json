@@ -1,12 +1,14 @@
 {
   "name": "zerodeck",
   "private": true,
+  "type": "module",
   "packageManager": "pnpm@12.29.0",
   "scripts": {
     "lint": "biome check frontend website",
     "format": "biome format --write frontend website"
   },
   "devDependencies": {
-    "@biomejs/biome": "catalog:"
+    "@biomejs/biome": "catalog:",
+    "@playwright/test": "catalog:"
   }
 }

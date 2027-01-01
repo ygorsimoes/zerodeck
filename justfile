@@ -211,38 +211,14 @@ audit-deps:
 check-frontend:
     {{ dev }} just _fe-deps-filtered _fe-lint _fe-build _fe-build-e2e _fe-test
 
-# Website: typecheck, build, unit/E2E tests (isolated install for CI jobs)
+# Website: biome, Blood static build, Pagefind index, dist checks, unit and Playwright tests
 [group('ci')]
 check-website:
-    {{ dev }} just _website-deps _website-lint _website-check _website-build _website-test
+    {{ dev }} just _website-deps _website-lint _website-check _website-test
 
-# Run the official website dev server
+# Build and serve the Blood static website at http://127.0.0.1:4322/zerodeck/
 [group('website')]
-website:
-    {{ if native == "true" { "pnpm --dir website dev" } else { "docker compose run --rm -p 127.0.0.1:${ZERODECK_WEBSITE_PORT:-4321}:4321 dev just _website-dev" } }}
-
-[private]
-_website-dev:
-    pnpm --dir website dev
-
-# Build the static website
-[group('website')]
-website-build:
-    {{ dev }} just _website-deps _website-build
-
-# Preview the built website
-[group('website')]
-website-preview:
-    {{ dev }} just _website-preview
-
-[private]
-_website-preview:
-    pnpm --dir website preview --port 4321
-
-# Run website unit and browser tests against the static build
-[group('website')]
-test-website:
-    {{ dev }} just _website-deps _website-build _website-test
+website: website-blood-build website-blood-serve
 
 # Build the Blood static website and its Pagefind search index into website/dist-blood
 # Manual/e2e verification (offline after the build):
@@ -250,6 +226,21 @@ test-website:
 #   just website-blood-check   # HTTP-probes the search asset, pagefind.js and index files
 #   just website-blood-serve   # http://127.0.0.1:4322/zerodeck/
 # Pagefind 1.6.0 has no --base-url flag; search.js passes baseUrl /zerodeck/ at runtime.
+[group('website')]
+website-build:
+    {{ dev }} just _website-blood-build _website-blood-search _website-blood-check-dist
+
+# Preview the built Blood website at http://127.0.0.1:4322/zerodeck/
+[group('website')]
+website-preview:
+    just website-blood-serve
+
+# Run website unit and Playwright tests against the Blood static build
+[group('website')]
+test-website:
+    {{ dev }} just _website-deps _website-check _website-test
+
+# Build the Blood static website and its Pagefind search index into website/dist-blood
 [group('website')]
 website-blood-build:
     {{ dev }} just _website-blood-build _website-blood-search
@@ -259,10 +250,10 @@ website-blood-build:
 website-blood-serve:
     {{ if native == "true" { "node apps/website/serve_dist.mjs" } else { "docker compose run --rm -p 127.0.0.1:${ZERODECK_WEBSITE_BLOOD_PORT:-4322}:4322 dev node apps/website/serve_dist.mjs" } }}
 
-# Build the Blood site + Pagefind index and run the offline HTTP probe (no browser or network)
+# Build the Blood site + Pagefind index, then run the dist check and offline HTTP probe
 [group('website')]
 website-blood-check:
-    {{ dev }} just _website-blood-build _website-blood-search _website-blood-probe
+    {{ dev }} just _website-blood-build _website-blood-search _website-blood-check-dist _website-blood-probe
 
 [private]
 _website-blood-build:
@@ -274,6 +265,10 @@ _website-blood-build:
 [private]
 _website-blood-search:
     tools/website-assets/pagefind.sh --site website/dist-blood --output-subdir pagefind
+
+[private]
+_website-blood-check-dist: _blood-build-release
+    {{ blood }} ./.blood/bin/zerodeck-release website check-dist --dist website/dist-blood
 
 [private]
 _website-blood-probe:
@@ -1219,7 +1214,7 @@ _check-runtime tag image:
 # ─── Implementations (run where the public recipe decided: container or native) ─────────────────
 
 [private]
-_check: _blood-lint _blood-test _dto-check _blood-build _release-security-check _docs-links _py-lint _py-test _deps _fe-lint _fe-build _fe-build-e2e _fe-test _website-lint _website-check _website-build _website-test _release-script-checks
+_check: _blood-lint _blood-test _dto-check _blood-build _release-security-check _docs-links _py-lint _py-test _deps _fe-lint _fe-build _fe-build-e2e _fe-test _website-lint _website-check _website-test _release-script-checks
 
 [private]
 _fmt: _deps
@@ -1619,7 +1614,7 @@ _fe-deps-filtered:
 
 [private]
 _website-deps:
-    if [[ "${ZERODECK_DEPS_READY:-0}" != "1" ]]; then pnpm install --frozen-lockfile --filter @zerodeck/website... --filter ".>@biomejs/biome" --config.confirmModulesPurge=false; fi
+    if [[ "${ZERODECK_DEPS_READY:-0}" != "1" ]]; then pnpm install --frozen-lockfile --filter zerodeck --filter ".>@biomejs/biome" --config.confirmModulesPurge=false; fi
 
 [private]
 _fe-lint:
@@ -1628,19 +1623,15 @@ _fe-lint:
 
 [private]
 _website-lint:
-    pnpm --dir website lint
+    pnpm exec biome check website
 
 [private]
-_website-check:
-    pnpm --dir website check
-
-[private]
-_website-build:
-    pnpm --dir website build
+_website-check: _website-blood-build _website-blood-search _website-blood-check-dist _website-blood-probe
 
 [private]
 _website-test:
-    pnpm --dir website test
+    node --test website/tests/dist.test.ts website/tests/brand.test.ts
+    pnpm exec playwright test --config website/playwright.config.ts
 
 [private]
 _fe-build:

@@ -38,7 +38,6 @@ x-dev: &dev
     - ${ZERODECK_BLOOD_CACHE:-blood-cache}:/home/dev/.cache/blood
     - node-modules:/workspace/node_modules
     - frontend-node-modules:/workspace/frontend/node_modules
-    - website-node-modules:/workspace/website/node_modules
     - ${ZERODECK_PNPM_STORE:-pnpm-store}:/home/dev/.local/share/pnpm
   environment:
     # Passed through only when set on the host (CI sets them).
@@ -159,7 +158,6 @@ volumes:
   blood-cache:
   node-modules:
   frontend-node-modules:
-  website-node-modules:
   pnpm-store:
   privileged-blood-build:
   privileged-root-blood-cache:

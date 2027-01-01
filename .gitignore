@@ -32,14 +32,10 @@ dist/
 !deploy/update/tests/fixtures/*/dist/
 !deploy/update/tests/fixtures/*/dist/**
 
-# Website build output and generated documentation copies
-website/.astro/
-website/.source/
-website/.generated/
-website/dist/
+# Website build output and test artifacts
+website/dist-blood/
 website/test-results/
 website/playwright-report/
-website/public/docs/assets/
 
 # Blood build cache
 .blood/

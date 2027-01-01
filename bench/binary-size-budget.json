@@ -3,9 +3,11 @@
   "measured_with": {
     "blood_version": "0.0.30",
     "build_flags": "--release --opt z",
-    "commit": "21c4051410d62b598047599dcf9b3b63c0bdc1d6",
+    "commit": "c62915233542cca2a0841b65011d74545a28f0a9",
     "image": "zerodeck-blood-dev:0.0.30",
-    "os": "Linux x86_64 (Ubuntu 26.04.1)"
+    "os": "Linux x86_64 (Ubuntu 26.04.1)",
+    "date": "2027-01-01",
+    "runner_class": "local-docker"
   },
   "policy": {
     "headroom_percent": 5,

@@ -1103,6 +1103,8 @@ pub const GATE_CV_NOISE_LIMIT: f64 = 0.20
 pub const GATE_BINARY_HEADROOM_PERCENT: u64 = 5u64
 /// Binary-size budget absolute headroom floor in bytes (64 KiB).
 pub const GATE_BINARY_HEADROOM_FLOOR_BYTES: u64 = 65536u64
+/// Maximum documented excess of a runner-class memory baseline over the default baseline.
+pub const GATE_RUNNER_CLASS_CALIBRATION_MARGIN_PERCENT: f64 = 25.0
 
 /// Required gated metrics; absence in the baseline or current summary is a hard failure.
 pub const REQUIRED_GATE_METRICS: [str; 10] = [
@@ -1316,6 +1318,236 @@ pub fn parsed_from_summary(s: BenchmarkSummary) -> ParsedSummary {
         commit: s.commit.clone(),
         date: .Some(s.date.clone()),
         metrics,
+    }
+}
+
+priv fn bg_json_object_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+                i = i + 1u64
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn bg_json_object_keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        std.json.Value.Object { keys, .. } => {
+            let i: u64 = 0u64
+            while i < keys.len() {
+                out.push(keys[i].clone())
+                i = i + 1u64
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Resolves the runner class used to select the gate baseline: explicit `--runner-class`, then
+/// `ZERODECK_BENCH_RUNNER_CLASS`/GitHub Actions env, then the baseline's default runner class.
+pub fn resolve_gate_runner_class(
+    explicit: Option<str>,
+    env_override: Option<str>,
+    baseline_class: Option<str>,
+) -> str {
+    match explicit {
+        .Some(v) => {
+            let t: str = std.text.trim(v)
+            if t.len > 0u64 {
+                return t
+            }
+        }
+        .None => {}
+    }
+    match env_override {
+        .Some(v) => {
+            let t: str = std.text.trim(v)
+            if t.len > 0u64 {
+                return t
+            }
+        }
+        .None => {}
+    }
+    match baseline_class {
+        .Some(v) => {
+            let t: str = std.text.trim(v)
+            if t.len > 0u64 {
+                return t
+            }
+        }
+        .None => {}
+    }
+    "local-docker".clone()
+}
+
+/// Selects `runner_class` from the baseline's `runner_classes` table and applies its documented
+/// memory-metric overrides. Fails closed for unknown classes, disallowed metric overrides, or a
+/// runner-class baseline worse than the default by more than the calibration margin.
+pub fn parse_baseline_for_runner_class(
+    text: str,
+    label: str,
+    runner_class: str,
+) -> Result<ParsedSummary, BenchError> {
+    let summary: ParsedSummary = parse_summary_json(text.clone(), label.clone())?
+    let doc = parse_json_text(text, label.clone())?
+    let rc_val: std.json.Value = match bg_json_field(doc, "runner_classes".clone()) {
+        .Some(v) => v,
+        .None => return .Err(BenchError.new(
+            .Lifecycle,
+            "${label}: missing 'runner_classes'; cannot select runner class '${runner_class}'",
+        )),
+    }
+    if !rc_val.is_object() {
+        return .Err(BenchError.new(.Lifecycle, "${label}: 'runner_classes' must be an object"))
+    }
+    let entry: std.json.Value = match bg_json_object_get(rc_val.clone(), runner_class.clone()) {
+        .Some(v) => v,
+        .None => {
+            let known: Vec<str> = bg_json_object_keys(rc_val)
+            let known_text: str = if known.len() == 0u64 {
+                "(none)".clone()
+            } else {
+                std.text.join(known, ", ")
+            }
+            return .Err(BenchError.new(
+                .Lifecycle,
+                "${label}: runner class '${runner_class}' has no baseline (known classes: ${known_text})",
+            ))
+        }
+    }
+    if !entry.is_object() {
+        return .Err(BenchError.new(.Lifecycle, "${label}: runner_classes.${runner_class} must be an object"))
+    }
+    let metrics_val: std.json.Value = match bg_json_obj_field(entry, "metrics".clone()) {
+        .Some(v) => v,
+        .None => return .Err(BenchError.new(
+            .Lifecycle,
+            "${label}: runner_classes.${runner_class} missing 'metrics' object",
+        )),
+    }
+    match metrics_val {
+        std.json.Value.Object { keys, values } => {
+            if keys.len() == 0u64 || keys.len() != values.len() {
+                return .Err(BenchError.new(
+                    .Lifecycle,
+                    "${label}: runner_classes.${runner_class}.metrics must not be empty",
+                ))
+            }
+            let updated: Vec<ParsedMetric> = summary.metrics.clone()
+            let has_p50: bool = false
+            let has_max: bool = false
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let id: str = keys[i].clone()
+                if id != "pss_kib_p50" && id != "pss_kib_max" {
+                    return .Err(BenchError.new(
+                        .Lifecycle,
+                        "${label}: runner class '${runner_class}' may only override idle-PSS metrics, not '${id}'",
+                    ))
+                }
+                if id == "pss_kib_p50" {
+                    has_p50 = true
+                }
+                if id == "pss_kib_max" {
+                    has_max = true
+                }
+                let ov: std.json.Value = values[i].clone()
+                if !ov.is_object() {
+                    return .Err(BenchError.new(
+                        .Lifecycle,
+                        "${label}: runner_classes.${runner_class}.metrics.${id} must be an object",
+                    ))
+                }
+                let median: f64 = match bg_json_num(ov.clone(), "median".clone()) {
+                    .Some(v) => v,
+                    .None => return .Err(BenchError.new(
+                        .Lifecycle,
+                        "${label}: runner_classes.${runner_class}.metrics.${id} missing numeric median",
+                    )),
+                }
+                if median <= 0.0 {
+                    return .Err(BenchError.new(
+                        .Lifecycle,
+                        "${label}: runner_classes.${runner_class}.metrics.${id} median must be positive",
+                    ))
+                }
+                let fi: Option<u64> = .None
+                let j: u64 = 0u64
+                while j < updated.len() {
+                    if updated[j].id == id {
+                        fi = .Some(j)
+                        break
+                    }
+                    j = j + 1u64
+                }
+                let .Some(idx) = fi else {
+                    return .Err(BenchError.new(
+                        .Lifecycle,
+                        "${label}: runner class '${runner_class}' overrides unknown metric '${id}'",
+                    ))
+                }
+                let default_median: f64 = updated[idx].median
+                if default_median <= 0.0 {
+                    return .Err(BenchError.new(
+                        .Lifecycle,
+                        "${label}: default baseline ${id} median must be positive for runner-class validation",
+                    ))
+                }
+                let delta: f64 = delta_percent(default_median, median) ?? 0.0
+                if delta > GATE_RUNNER_CLASS_CALIBRATION_MARGIN_PERCENT {
+                    return .Err(BenchError.new(
+                        .Lifecycle,
+                        "${label}: runner class '${runner_class}' baseline ${id} ${format_fixed(median, 0u64)} KiB is +${format_fixed(delta, 2u64)}% worse than default ${format_fixed(default_median, 0u64)} KiB, exceeding the ${format_fixed(GATE_RUNNER_CLASS_CALIBRATION_MARGIN_PERCENT, 0u64)}% calibration margin",
+                    ))
+                }
+                let min_v: f64 = bg_json_num(ov.clone(), "min".clone()) ?? median
+                let max_v: f64 = bg_json_num(ov.clone(), "max".clone()) ?? median
+                let cv: f64 = bg_json_num(ov.clone(), "cv".clone()) ?? 0.0
+                let n: u64 = bg_json_opt_u64(ov.clone(), "n".clone()) ?? 1u64
+                let stability: str = bg_json_opt_str(ov.clone(), "stability".clone()) ?? if cv > GATE_CV_NOISE_LIMIT { "noisy".clone() } else { "ok".clone() }
+                let unit: str = updated[idx].unit.clone()
+                let direction: str = updated[idx].direction.clone()
+                updated[idx] = ParsedMetric {
+                    id: id.clone(),
+                    unit,
+                    direction,
+                    median,
+                    min: min_v,
+                    max: max_v,
+                    cv,
+                    n,
+                    stability,
+                }
+                i = i + 1u64
+            }
+            if !has_p50 || !has_max {
+                return .Err(BenchError.new(
+                    .Lifecycle,
+                    "${label}: runner class '${runner_class}' baseline must override both pss_kib_p50 and pss_kib_max",
+                ))
+            }
+            .Ok(ParsedSummary {
+                protocol_version: summary.protocol_version,
+                probe: summary.probe,
+                runner_class: summary.runner_class,
+                commit: summary.commit,
+                date: summary.date,
+                metrics: updated,
+            })
+        }
+        _ => .Err(BenchError.new(
+            .Lifecycle,
+            "${label}: runner_classes.${runner_class}.metrics must be an object",
+        )),
     }
 }
 
@@ -1882,6 +2114,11 @@ pub fn gate_needs_retry(report: GateReport) -> bool {
     false
 }
 
+/// Renders the gate verdict table prefixed with the selected environment runner class.
+pub fn render_gate_markdown_for_class(report: GateReport, runner_class: str) -> str {
+    "runner_class: ${runner_class}\n${render_gate_markdown(report)}"
+}
+
 /// Renders the compact Markdown table plus the one-line final verdict.
 pub fn render_gate_markdown(report: GateReport) -> str {
     let lines: Vec<str> = []
@@ -1931,7 +2168,10 @@ priv fn load_current_parsed(input: str) -> Result<ParsedSummary, BenchError> nee
     load_summary_from_raw_path(input, .None)
 }
 
-priv fn run_fresh_quick(output_dir: str) -> Result<ParsedSummary, BenchError> needs {
+priv fn run_fresh_quick(
+    output_dir: str,
+    runner_class: Option<str>,
+) -> Result<ParsedSummary, BenchError> needs {
     std.sys.Fs,
     std.sys.Process,
     std.sys.Env,
@@ -1960,7 +2200,7 @@ priv fn run_fresh_quick(output_dir: str) -> Result<ParsedSummary, BenchError> ne
         results_json,
         .Some(.V2),
         .Some(.Common),
-        runner_class_env_override(),
+        runner_class,
     )?
     let json: str = render_summary_json(summary.clone())
     let summary_path: str = path_join(outcome.paths.run_dir.clone(), "latest.json".clone())
@@ -1982,11 +2222,24 @@ pub fn run_gate_cli(args: GateArgs) -> Result<(str, u8), BenchError> needs {
     let budget_text: str = read_text_or_error(args.budget.clone(), "binary size budget")?
     let budget: BinaryBudget = parse_binary_budget_json(budget_text, args.budget.clone())?
     let baseline_text: str = read_text_or_error(args.baseline.clone(), "baseline")?
-    let baseline: ParsedSummary = parse_summary_json(baseline_text, args.baseline.clone())?
+    let raw_baseline: ParsedSummary = parse_summary_json(baseline_text.clone(), args.baseline.clone())?
+    let selected_class: str = resolve_gate_runner_class(
+        args.runner_class.clone(),
+        runner_class_env_override(),
+        raw_baseline.runner_class.clone(),
+    )
+    let baseline: ParsedSummary = parse_baseline_for_runner_class(
+        baseline_text,
+        args.baseline.clone(),
+        selected_class.clone(),
+    )?
     let sizes: Vec<NamedSize> = read_binary_sizes(args.bin_dir.clone(), budget.clone())
 
     if args.fresh {
-        let first_cur: ParsedSummary = run_fresh_quick(args.output.clone())?
+        let first_cur: ParsedSummary = run_fresh_quick(
+            args.output.clone(),
+            .Some(selected_class.clone()),
+        )?
         let first: GateReport = evaluate_gate(
             first_cur,
             baseline.clone(),
@@ -1996,7 +2249,10 @@ pub fn run_gate_cli(args: GateArgs) -> Result<(str, u8), BenchError> needs {
             false,
         )
         if !args.strict_timing && gate_needs_retry(first.clone()) {
-            let second_cur: ParsedSummary = run_fresh_quick(args.output.clone())?
+            let second_cur: ParsedSummary = run_fresh_quick(
+                args.output.clone(),
+                .Some(selected_class.clone()),
+            )?
             let second: GateReport = evaluate_gate(
                 second_cur,
                 baseline,
@@ -2005,17 +2261,17 @@ pub fn run_gate_cli(args: GateArgs) -> Result<(str, u8), BenchError> needs {
                 args.strict_timing,
                 true,
             )
-            let text: str = render_gate_markdown(second.clone())
+            let text: str = render_gate_markdown_for_class(second.clone(), selected_class)
             let code: u8 = if gate_hard_failures(second) > 0u64 { 1u8 } else { 0u8 }
             return .Ok((text, code))
         }
-        let text: str = render_gate_markdown(first.clone())
+        let text: str = render_gate_markdown_for_class(first.clone(), selected_class)
         let code: u8 = if gate_hard_failures(first) > 0u64 { 1u8 } else { 0u8 }
         return .Ok((text, code))
     }
 
     let current: ParsedSummary = match args.run_dir.clone() {
-        .Some(dir) => load_summary_from_raw_path(dir, .None)?,
+        .Some(dir) => load_summary_from_raw_path(dir, .Some(selected_class.clone()))?,
         .None => {
             let input: str = args.input.clone() ?? "bench/results/latest.json".clone()
             load_current_parsed(input)?
@@ -2029,7 +2285,7 @@ pub fn run_gate_cli(args: GateArgs) -> Result<(str, u8), BenchError> needs {
         args.strict_timing,
         true,
     )
-    let text: str = render_gate_markdown(report.clone())
+    let text: str = render_gate_markdown_for_class(report.clone(), selected_class)
     let code: u8 = if gate_hard_failures(report) > 0u64 { 1u8 } else { 0u8 }
     .Ok((text, code))
 }

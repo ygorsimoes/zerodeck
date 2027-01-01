@@ -24,6 +24,7 @@ pub struct GateArgs {
     pub bin_dir: str
     pub strict_timing: bool
     pub output: str
+    pub runner_class: Option<str>
 }
 
 /// Validated arguments for `fetch-rival` (download a pinned rival into the external cache).
@@ -122,6 +123,7 @@ pub fn bench_spec() -> cli.Spec {
     arg_long(mut s, gate, "bin_dir", "bin-dir", "DIR", "Directory with built release binaries [default: .blood/bin]")
     arg_flag(mut s, gate, "strict_timing", "strict-timing", "Treat timing regressions as hard failures")
     arg_long(mut s, gate, "output", "output", "DIR", "Results root for --fresh [default: bench/results]")
+    arg_long(mut s, gate, "runner_class", "runner-class", "CLASS", "Runner-class baseline to select [env: ZERODECK_BENCH_RUNNER_CLASS]")
     s
 }
 
@@ -354,6 +356,7 @@ priv fn parse_matches(args: [str]) -> Result<BenchCommand, BenchError> {
         reject_duplicate(m, sub, "budget", "--budget")?
         reject_duplicate(m, sub, "bin_dir", "--bin-dir")?
         reject_duplicate(m, sub, "output", "--output")?
+        reject_duplicate(m, sub, "runner_class", "--runner-class")?
         if cli.count_hits(m, sub, "fresh") > 1u64 {
             return .Err(usage("the argument '--fresh' cannot be used multiple times"))
         }
@@ -397,6 +400,7 @@ priv fn parse_matches(args: [str]) -> Result<BenchCommand, BenchError> {
             .Some(v) => v,
             .None => "bench/results".clone(),
         }
+        let runner_class: Option<str> = require_value_text(m, sub, "runner_class", "--runner-class")?
         return .Ok(.Gate(GateArgs {
             input,
             fresh,
@@ -406,6 +410,7 @@ priv fn parse_matches(args: [str]) -> Result<BenchCommand, BenchError> {
             bin_dir,
             strict_timing,
             output,
+            runner_class,
         }))
     }
     if flag_hits(m, cli.ROOT_CMD, "list_targets") {

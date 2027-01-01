@@ -643,3 +643,116 @@ test "formatting helpers round ms to 0.01 and format signed deltas" {
     assert format_signed_percent(.Some(-5.5)) == "-5.50%"
     assert format_signed_percent(.None) == "N/A"
 }
+
+
+priv fn bg_baseline_with_runner_classes(
+    default_pss: f64,
+    ci_p50: f64,
+    ci_max: f64,
+) -> str {
+    let base: str = bg_gate_summary_text(100.0, default_pss, 0.5, 2.5, 3.0, 2500.0, 0u64, 0.05, "ok")
+    let classes: str = "\"runner_classes\":{\"local-docker\":{\"metrics\":{\"pss_kib_p50\":{\"median\":${default_pss},\"min\":${default_pss},\"max\":${default_pss},\"cv\":0.0,\"n\":15,\"stability\":\"ok\"},\"pss_kib_max\":{\"median\":${default_pss},\"min\":${default_pss},\"max\":${default_pss},\"cv\":0.0,\"n\":1,\"stability\":\"ok\"}}},\"github-ubuntu-latest\":{\"metrics\":{\"pss_kib_p50\":{\"median\":${ci_p50},\"min\":${ci_p50},\"max\":${ci_p50},\"cv\":0.0,\"n\":15,\"stability\":\"ok\"},\"pss_kib_max\":{\"median\":${ci_max},\"min\":${ci_max},\"max\":${ci_max},\"cv\":0.0,\"n\":1,\"stability\":\"ok\"}}}},"
+    return std.text.replace(
+        base,
+        "\"runner\":{\"class\":\"shared-2vcpu\"},",
+        "\"runner\":{\"class\":\"local-docker\"},${classes}",
+    )
+}
+
+test "runner class selection resolves explicit, env and baseline default" {
+    assert resolve_gate_runner_class(
+        .Some("github-ubuntu-latest".clone()),
+        .Some("env-class".clone()),
+        .Some("local-docker".clone()),
+    ) == "github-ubuntu-latest"
+    assert resolve_gate_runner_class(
+        .None,
+        .Some("env-class".clone()),
+        .Some("local-docker".clone()),
+    ) == "env-class"
+    assert resolve_gate_runner_class(
+        .None,
+        .None,
+        .Some("baseline-class".clone()),
+    ) == "baseline-class"
+    assert resolve_gate_runner_class(.None, .None, .None) == "local-docker"
+}
+
+test "runner class baseline applies memory overrides and rejects unknown or excessive classes" {
+    let text: str = bg_baseline_with_runner_classes(25000.0, 29634.0, 29634.0)
+    match parse_baseline_for_runner_class(text.clone(), "test baseline", "local-docker".clone()) {
+        .Ok(s) => match find_parsed_metric(s.metrics, "pss_kib_p50".clone()) {
+            .Some(m) => assert m.median == 25000.0,
+            .None => assert false,
+        },
+        .Err(_) => assert false,
+    }
+    match parse_baseline_for_runner_class(text.clone(), "test baseline", "github-ubuntu-latest".clone()) {
+        .Ok(s) => {
+            match find_parsed_metric(s.metrics.clone(), "pss_kib_p50".clone()) {
+                .Some(m) => assert m.median == 29634.0,
+                .None => assert false,
+            }
+            match find_parsed_metric(s.metrics, "pss_kib_max".clone()) {
+                .Some(m) => assert m.median == 29634.0,
+                .None => assert false,
+            }
+        }
+        .Err(_) => assert false,
+    }
+    match parse_baseline_for_runner_class(text.clone(), "test baseline", "unknown-runner".clone()) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message.contains("has no baseline"),
+    }
+
+    let too_high: str = bg_baseline_with_runner_classes(25000.0, 40000.0, 40000.0)
+    match parse_baseline_for_runner_class(too_high, "test baseline", "github-ubuntu-latest".clone()) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message.contains("calibration margin"),
+    }
+
+    let partial: str = "{\"schema_version\":2,\"runner\":{\"class\":\"local-docker\"},\"metrics\":[{\"id\":\"pss_kib_p50\",\"unit\":\"KiB\",\"direction\":\"lower_is_better\",\"median\":25000},{\"id\":\"pss_kib_max\",\"unit\":\"KiB\",\"direction\":\"lower_is_better\",\"median\":25000}],\"runner_classes\":{\"github-ubuntu-latest\":{\"metrics\":{\"pss_kib_p50\":{\"median\":26000}}}}}"
+    match parse_baseline_for_runner_class(partial, "test baseline", "github-ubuntu-latest".clone()) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message.contains("must override both"),
+    }
+
+    let other_metric: str = "{\"schema_version\":2,\"runner\":{\"class\":\"local-docker\"},\"metrics\":[{\"id\":\"pss_kib_p50\",\"unit\":\"KiB\",\"direction\":\"lower_is_better\",\"median\":25000},{\"id\":\"pss_kib_max\",\"unit\":\"KiB\",\"direction\":\"lower_is_better\",\"median\":25000},{\"id\":\"startup_ms_p50\",\"unit\":\"ms\",\"direction\":\"lower_is_better\",\"median\":100}],\"runner_classes\":{\"local-docker\":{\"metrics\":{\"pss_kib_p50\":{\"median\":25000},\"pss_kib_max\":{\"median\":25000},\"startup_ms_p50\":{\"median\":100}}}}}"
+    match parse_baseline_for_runner_class(other_metric, "test baseline", "local-docker".clone()) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message.contains("may only override idle-PSS metrics"),
+    }
+}
+
+test "gate output prints the selected environment runner class" {
+    let report = evaluate_gate(
+        bg_clean_summary(),
+        bg_clean_summary(),
+        bg_test_budget(),
+        bg_sizes(100000u64, 80000u64),
+        false,
+        true,
+    )
+    let text: str = render_gate_markdown_for_class(report, "local-docker".clone())
+    assert text.starts_with("runner_class: local-docker\n")
+    assert text.contains("gate: PASS")
+}
+
+
+test "committed baseline resolves both runner classes and stays within calibration margin" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let text: str = std.sys.Fs.read_text("bench/baseline.json")?
+        let local: ParsedSummary = parse_baseline_for_runner_class(text.clone(), "committed baseline", "local-docker".clone())?
+        let ci: ParsedSummary = parse_baseline_for_runner_class(text, "committed baseline", "github-ubuntu-latest".clone())?
+        let local_pss: f64 = match find_parsed_metric(local.metrics, "pss_kib_p50".clone()) {
+            .Some(m) => m.median,
+            .None => 0.0,
+        }
+        let ci_pss: f64 = match find_parsed_metric(ci.metrics, "pss_kib_p50".clone()) {
+            .Some(m) => m.median,
+            .None => 0.0,
+        }
+        assert local_pss > 0.0
+        assert ci_pss >= local_pss
+    }
+}

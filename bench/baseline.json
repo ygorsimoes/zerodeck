@@ -2,11 +2,11 @@
   "schema_version": 2,
   "protocol_version": 2,
   "probe": "common-v1",
-  "commit": "876c70d0afe209340242a78b3811d01926149c9f",
-  "date": "2027-01-01T01:32:58Z",
+  "commit": "c62915233542cca2a0841b65011d74545a28f0a9",
+  "date": "2027-01-01T06:16:42Z",
   "measurement_tier": "exploratory",
   "runner": {
-    "class": "shared-2vcpu",
+    "class": "local-docker",
     "os": "Ubuntu 26.04.1 LTS",
     "kernel": "7.0.0-48-generic",
     "arch": "x86_64",
@@ -14,9 +14,55 @@
     "mem_total_kib": 8126108,
     "noise_floor_cv": null
   },
+  "runner_classes": {
+    "local-docker": {
+      "description": "Local dev container on this host (transparent huge pages in madvise mode); default baseline measurement.",
+      "calibrated_from": "local quick protocol v2 common-probe run on pinned zerodeck-blood-dev:0.0.30, commit c629152, 2027-01-01",
+      "metrics": {
+        "pss_kib_p50": {
+          "median": 25380,
+          "min": 25336,
+          "max": 25620,
+          "cv": 0.003,
+          "n": 16,
+          "stability": "ok"
+        },
+        "pss_kib_max": {
+          "median": 25620,
+          "min": 25620,
+          "max": 25620,
+          "cv": 0.0,
+          "n": 1,
+          "stability": "ok"
+        }
+      }
+    },
+    "github-ubuntu-latest": {
+      "description": "GitHub-hosted ubuntu-latest runner (kernel transparent huge pages in always mode pad anonymous RSS); memory-only override.",
+      "calibrated_from": "GitHub Actions blood job on ubuntu-latest at commit 0e9a67d: pss_kib_p50 and pss_kib_max measured 29634 KiB (all 16 idle samples identical)",
+      "metrics": {
+        "pss_kib_p50": {
+          "median": 29634,
+          "min": 29634,
+          "max": 29634,
+          "cv": 0.0,
+          "n": 16,
+          "stability": "ok"
+        },
+        "pss_kib_max": {
+          "median": 29634,
+          "min": 29634,
+          "max": 29634,
+          "cv": 0.0,
+          "n": 1,
+          "stability": "ok"
+        }
+      }
+    }
+  },
   "toolchain": {
     "zerodeck_version": "0.1.0",
-    "blood_version": "blood 0.0.29 (#60aab0c7, store vintage #0a10e4f8)",
+    "blood_version": "blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)",
     "build_flags": "--release --opt z"
   },
   "rivals": [],
@@ -28,16 +74,16 @@
       "unit": "bytes",
       "direction": "lower_is_better",
       "fairness_note": "zerodeckd uses system Python for plugins; Decky PluginLoader bundles CPython via PyInstaller.",
-      "median": 1978328,
-      "min": 1978328,
-      "max": 1978328,
+      "median": 1994824,
+      "min": 1994824,
+      "max": 1994824,
       "cv": 0.0,
       "n": 1,
       "stability": "ok",
       "zerodeck": {
-        "median": 1978328,
-        "min": 1978328,
-        "max": 1978328,
+        "median": 1994824,
+        "min": 1994824,
+        "max": 1994824,
         "cv": 0.0,
         "n": 1,
         "stability": "ok"
@@ -50,17 +96,17 @@
       "unit": "ms",
       "direction": "lower_is_better",
       "fairness_note": "",
-      "median": 9.77,
-      "min": 8.2,
-      "max": 12.28,
-      "cv": 0.1275,
+      "median": 27.02,
+      "min": 21.23,
+      "max": 38.66,
+      "cv": 0.1873,
       "n": 9,
       "stability": "ok",
       "zerodeck": {
-        "median": 9.77,
-        "min": 8.2,
-        "max": 12.28,
-        "cv": 0.1275,
+        "median": 27.02,
+        "min": 21.23,
+        "max": 38.66,
+        "cv": 0.1873,
         "n": 9,
         "stability": "ok"
       }
@@ -72,17 +118,17 @@
       "unit": "KiB",
       "direction": "lower_is_better",
       "fairness_note": "",
-      "median": 25474,
-      "min": 25166,
-      "max": 25668,
-      "cv": 0.0079,
+      "median": 25380,
+      "min": 25336,
+      "max": 25620,
+      "cv": 0.003,
       "n": 16,
       "stability": "ok",
       "zerodeck": {
-        "median": 25474,
-        "min": 25166,
-        "max": 25668,
-        "cv": 0.0079,
+        "median": 25380,
+        "min": 25336,
+        "max": 25620,
+        "cv": 0.003,
         "n": 16,
         "stability": "ok"
       }
@@ -94,16 +140,16 @@
       "unit": "KiB",
       "direction": "lower_is_better",
       "fairness_note": "",
-      "median": 25668,
-      "min": 25668,
-      "max": 25668,
+      "median": 25620,
+      "min": 25620,
+      "max": 25620,
       "cv": 0.0,
       "n": 1,
       "stability": "ok",
       "zerodeck": {
-        "median": 25668,
-        "min": 25668,
-        "max": 25668,
+        "median": 25620,
+        "min": 25620,
+        "max": 25620,
         "cv": 0.0,
         "n": 1,
         "stability": "ok"
@@ -118,15 +164,15 @@
       "fairness_note": "",
       "median": 0.09,
       "min": 0.05,
-      "max": 2.32,
-      "cv": 1.756,
+      "max": 1.96,
+      "cv": 1.4087,
       "n": 500,
       "stability": "noisy",
       "zerodeck": {
         "median": 0.09,
         "min": 0.05,
-        "max": 2.32,
-        "cv": 1.756,
+        "max": 1.96,
+        "cv": 1.4087,
         "n": 500,
         "stability": "noisy"
       }
@@ -138,17 +184,17 @@
       "unit": "ms",
       "direction": "lower_is_better",
       "fairness_note": "",
-      "median": 2.32,
+      "median": 2.36,
       "min": 1.35,
-      "max": 6.62,
-      "cv": 0.3463,
+      "max": 5.56,
+      "cv": 0.2674,
       "n": 500,
       "stability": "noisy",
       "zerodeck": {
-        "median": 2.32,
+        "median": 2.36,
         "min": 1.35,
-        "max": 6.62,
-        "cv": 0.3463,
+        "max": 5.56,
+        "cv": 0.2674,
         "n": 500,
         "stability": "noisy"
       }
@@ -160,19 +206,19 @@
       "unit": "ms",
       "direction": "lower_is_better",
       "fairness_note": "",
-      "median": 3.03,
-      "min": 1.19,
-      "max": 11.93,
-      "cv": 0.4489,
+      "median": 2.82,
+      "min": 1.59,
+      "max": 5.34,
+      "cv": 0.1932,
       "n": 500,
-      "stability": "noisy",
+      "stability": "ok",
       "zerodeck": {
-        "median": 3.03,
-        "min": 1.19,
-        "max": 11.93,
-        "cv": 0.4489,
+        "median": 2.82,
+        "min": 1.59,
+        "max": 5.34,
+        "cv": 0.1932,
         "n": 500,
-        "stability": "noisy"
+        "stability": "ok"
       }
     },
     {
@@ -182,16 +228,16 @@
       "unit": "req/s",
       "direction": "higher_is_better",
       "fairness_note": "",
-      "median": 2263.98,
-      "min": 2263.98,
-      "max": 2263.98,
+      "median": 2606.34,
+      "min": 2606.34,
+      "max": 2606.34,
       "cv": 0.0,
       "n": 1,
       "stability": "ok",
       "zerodeck": {
-        "median": 2263.98,
-        "min": 2263.98,
-        "max": 2263.98,
+        "median": 2606.34,
+        "min": 2606.34,
+        "max": 2606.34,
         "cv": 0.0,
         "n": 1,
         "stability": "ok"

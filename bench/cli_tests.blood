@@ -252,9 +252,16 @@ test "summarize and gate subcommands parse with defaults" {
             assert args.baseline == "bench/baseline.json"
             assert args.budget == "bench/binary-size-budget.json"
             assert args.bin_dir == ".blood/bin"
+            assert args.runner_class is .None
         }
         _ => assert false,
     }
+    match parse_ok(["gate", "--runner-class", "github-ubuntu-latest"]) {
+        .Gate(args) => assert args.runner_class == .Some("github-ubuntu-latest".clone()),
+        _ => assert false,
+    }
+    expect_usage(["gate", "--runner-class", ""])
+    expect_usage(["gate", "--runner-class", "a", "--runner-class", "b"])
     match parse_ok(["gate", "--fresh", "--strict-timing"]) {
         .Gate(args) => {
             assert args.input is .None

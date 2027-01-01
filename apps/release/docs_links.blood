@@ -747,3 +747,143 @@ priv fn check_docs_links(root_in: str, required: [str]) -> Result<DocsLinksRepor
     }
     .Ok(DocsLinksReport { failures })
 }
+
+/// Extracts the quoted route names from the `REPLAY_SAFE_ROUTES` array in
+/// `packages/contracts/routes.blood`.
+priv fn dl_extract_replay_safe_routes(text: str) -> Result<Vec<str>, str> {
+    let marker: str = "const REPLAY_SAFE_ROUTES"
+    let marker_pos: u64 = match dl_find_sub(text.clone(), marker.clone(), 0u64) {
+        .Some(pos) => pos,
+        .None => return .Err("contracts/routes.blood is missing const REPLAY_SAFE_ROUTES"),
+    }
+    let assign: u64 = match dl_find_sub(text.clone(), "=", marker_pos) {
+        .Some(pos) => pos,
+        .None => return .Err("contracts/routes.blood REPLAY_SAFE_ROUTES has no assignment"),
+    }
+    let open: u64 = match dl_find_sub(text.clone(), "[", assign + 1u64) {
+        .Some(pos) => pos,
+        .None => return .Err("contracts/routes.blood REPLAY_SAFE_ROUTES has no array literal"),
+    }
+    let close: u64 = match dl_find_sub(text.clone(), "]", open + 1u64) {
+        .Some(pos) => pos,
+        .None => return .Err("contracts/routes.blood REPLAY_SAFE_ROUTES array is unterminated"),
+    }
+    let routes: Vec<str> = []
+    let i: u64 = open + 1u64
+    while i < close {
+        if text.byte(i) == 34u8 {
+            let start: u64 = i + 1u64
+            let end: u64 = start
+            while end < close && text.byte(end) != 34u8 {
+                end += 1u64
+            }
+            if end >= close {
+                return .Err("contracts/routes.blood REPLAY_SAFE_ROUTES has an unterminated string")
+            }
+            if end > start {
+                routes.push(text[start..end].clone())
+            }
+            i = end + 1u64
+            continue
+        }
+        i += 1u64
+    }
+    if routes.len() == 0u64 {
+        return .Err("contracts/routes.blood REPLAY_SAFE_ROUTES is empty")
+    }
+    .Ok(routes)
+}
+
+/// Finds the wire-protocol side-effect-free allowlist paragraph, starting at the
+/// "side-effect-free" sentence and ending at the next paragraph, heading, or top-level list item.
+priv fn dl_wire_allowlist_paragraph(text: str) -> Result<str, str> {
+    let marker: str = "side-effect-free"
+    let start: u64 = match dl_find_sub(text.clone(), marker.clone(), 0u64) {
+        .Some(pos) => pos,
+        .None => return .Err("docs/architecture/wire-protocol.md is missing the side-effect-free allowlist paragraph"),
+    }
+    let end: u64 = text.len
+    let i: u64 = start
+    while i < text.len {
+        if text.byte(i) == 10u8 {
+            let next: u64 = i + 1u64
+            if next >= text.len {
+                end = next
+                break
+            }
+            let b: u8 = text.byte(next)
+            if b == 10u8 || b == 35u8 {
+                end = i
+                break
+            }
+            if b == 45u8 && next + 1u64 < text.len && text.byte(next + 1u64) == 32u8 {
+                end = i
+                break
+            }
+        }
+        i += 1u64
+    }
+    .Ok(text[start..end].clone())
+}
+
+priv fn dl_is_route_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 45u8 || b == 47u8
+}
+
+/// Returns true when `route` occurs in `paragraph` as an exact route token.
+priv fn dl_paragraph_contains_route(paragraph: str, route: str) -> bool {
+    let from: u64 = 0u64
+    while from < paragraph.len {
+        let pos: u64 = match dl_find_sub(paragraph.clone(), route.clone(), from) {
+            .Some(p) => p,
+            .None => return false,
+        }
+        let before_ok: bool = pos == 0u64 || !dl_is_route_byte(paragraph.byte(pos - 1u64))
+        let after: u64 = pos + route.len
+        let after_ok: bool = after >= paragraph.len || !dl_is_route_byte(paragraph.byte(after))
+        if before_ok && after_ok {
+            return true
+        }
+        from = pos + 1u64
+    }
+    false
+}
+
+/// Checks that every route in `contracts.routes.REPLAY_SAFE_ROUTES` appears in the
+/// wire-protocol side-effect-free allowlist paragraph.
+priv fn check_wire_protocol_allowlist(root_in: str) -> Result<DocsLinksReport, str> needs { std.sys.Fs } {
+    let root: str = try {
+        std.sys.Fs.resolve(root_in.clone())?
+    } catch {
+        err => return .Err("cannot resolve documentation root ${root_in}: ${err.kind}"),
+    }
+    let routes_path: str = if root == "/" { "/packages/contracts/routes.blood" } else { "${root}/packages/contracts/routes.blood" }
+    let doc_path: str = if root == "/" { "/docs/architecture/wire-protocol.md" } else { "${root}/docs/architecture/wire-protocol.md" }
+    let routes_text: str = try {
+        std.sys.Fs.read_text(routes_path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot read ${routes_path}: ${kind}"),
+        std.Malformed { .. } => return .Err("cannot read ${routes_path}: malformed UTF-8"),
+    }
+    let doc_text: str = try {
+        std.sys.Fs.read_text(doc_path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot read ${doc_path}: ${kind}"),
+        std.Malformed { .. } => return .Err("cannot read ${doc_path}: malformed UTF-8"),
+    }
+    let routes: Vec<str> = match dl_extract_replay_safe_routes(routes_text) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let paragraph: str = match dl_wire_allowlist_paragraph(doc_text) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let failures: Vec<str> = []
+    for route in routes {
+        if !dl_paragraph_contains_route(paragraph.clone(), route.clone()) {
+            failures.push("wire-protocol.md side-effect-free allowlist is missing route: ${route}")
+        }
+    }
+    .Ok(DocsLinksReport { failures })
+}

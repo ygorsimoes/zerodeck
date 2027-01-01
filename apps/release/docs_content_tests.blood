@@ -1,0 +1,59 @@
+/// Documentation content drift tests: the wire-protocol replay allowlist must match
+/// `contracts.routes.REPLAY_SAFE_ROUTES`.
+namespace release
+
+priv fn dc_write_text(path: str, text: str) needs { std.sys.Fs, std.test.Asserts } {
+    let dir: str = parent_dir(path.clone())
+    if dir != "." && dir != "/" {
+        try {
+            std.sys.Fs.make_dir_all(dir.clone())?
+        } catch {
+            e => std.test.fail_msg("mkdir ${dir}: ${e.kind}"),
+        }
+    }
+    let bytes: [u8] = text
+    try {
+        std.sys.Fs.write_durable(path.clone(), bytes, .Stable)?
+    } catch {
+        e => std.test.fail_msg("write ${path}: ${e.kind}"),
+    }
+}
+
+priv fn dc_seed_root(root: str, doc: str) needs { std.sys.Fs, std.test.Asserts } {
+    let routes: str = "namespace contracts.routes\n\npub const REPLAY_SAFE_ROUTES: [str; 8] = [\n    \"utilities/ping\"\n    \"utilities/filepicker\"\n    \"loader/get_plugins\"\n    \"loader/get_settings\"\n    \"zerodeck/health\"\n    \"zerodeck/update_status\"\n    \"zerodeck/system/status\"\n    \"zerodeck/system/operation\"\n]\n"
+    dc_write_text("${root}/packages/contracts/routes.blood", routes)
+    dc_write_text("${root}/docs/architecture/wire-protocol.md", doc)
+}
+
+test "docs content wire-protocol allowlist accepts all replay-safe routes" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-docs-content")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let doc: str = "# Wire\n\n## WebSocket Router\n\n- If the daemon has no recorded outcome, a replay executes only when its route is in the\n  side-effect-free allowlist (`contracts.routes.REPLAY_SAFE_ROUTES` is the source of truth):\n  `utilities/ping`, `utilities/filepicker`, `loader/get_plugins`, `loader/get_settings`,\n  `zerodeck/health`, `zerodeck/update_status`, `zerodeck/system/status`, and\n  `zerodeck/system/operation`. Every other route is mutating.\n- The frontend negotiates `full-sync-at-most-once` before replaying.\n"
+        dc_seed_root(root.clone(), doc)
+        match check_wire_protocol_allowlist(root.clone()) {
+            .Ok(report) => assert report.failures.len() == 0u64,
+            .Err(err) => std.test.fail_msg("wire-protocol allowlist valid: ${err}"),
+        }
+    }
+}
+
+test "docs content wire-protocol allowlist fails when a replay-safe route is missing" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "zd-docs-content-missing")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        // The missing route is mentioned outside the allowlist paragraph; the check must stay
+        // scoped to that paragraph instead of accepting any mention in the document.
+        let doc: str = "# Wire\n\n## WebSocket Router\n\nThe daemon exposes `zerodeck/health` for plugin status.\n\n- If the daemon has no recorded outcome, a replay executes only when its route is in the\n  side-effect-free allowlist: `utilities/ping`, `utilities/filepicker`, `loader/get_plugins`,\n  `loader/get_settings`, `zerodeck/update_status`, `zerodeck/system/status`, and\n  `zerodeck/system/operation`. Every other route is mutating.\n- The frontend negotiates `full-sync-at-most-once` before replaying.\n"
+        dc_seed_root(root.clone(), doc)
+        match check_wire_protocol_allowlist(root.clone()) {
+            .Ok(report) => {
+                assert report.failures.len() == 1u64
+                assert report.failures[0].contains("missing route: zerodeck/health")
+            }
+            .Err(err) => std.test.fail_msg("wire-protocol allowlist missing route: ${err}"),
+        }
+    }
+}

@@ -56,6 +56,7 @@ priv fn tg_pkg(
         test_deps: [],
         has_ffi,
         ffi_raw: "",
+        doc: "synthetic test package",
     }
 }
 

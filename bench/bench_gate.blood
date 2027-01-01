@@ -1097,7 +1097,8 @@ pub const GATE_THROUGHPUT_FLOOR_RPS: f64 = 100.0
 pub const GATE_BACKSTOP_LATENCY_PERCENT: f64 = 40.0
 /// Advisory-mode catastrophe backstop for throughput (-35% after retry, R3 §3).
 pub const GATE_BACKSTOP_THROUGHPUT_PERCENT: f64 = 35.0
-/// CV above which a metric is marked noisy and skipped by the gate.
+/// CV above which a metric is marked noisy. Noisy timing comparisons are skipped by the gate;
+/// noisy hard-gate PSS metrics fail closed instead of skipping.
 pub const GATE_CV_NOISE_LIMIT: f64 = 0.20
 /// Binary-size budget headroom policy: 5% or 64 KiB, whichever is larger.
 pub const GATE_BINARY_HEADROOM_PERCENT: u64 = 5u64
@@ -1953,17 +1954,20 @@ pub fn evaluate_gate(
         }
 
         if id == "pss_kib_p50" || id == "pss_kib_max" {
-            if is_noisy {
+            // Idle PSS is a HARD GATE. Never skip it on noise: pss_kib_max is n=1/cv=0 by
+            // construction and is always evaluated, while a noisy pss_kib_p50 fails closed so a
+            // real leak cannot hide behind a noisy CV.
+            if id == "pss_kib_p50" && is_noisy {
                 rows.push(make_row(
                     label,
                     base_text,
                     now_text,
                     delta_text,
-                    "SKIPPED (noisy CV > 20%)".clone(),
-                    false,
-                    false,
-                    false,
+                    "FAIL (noisy CV > 20% on a hard gate — re-run or raise n)".clone(),
                     true,
+                    false,
+                    false,
+                    false,
                 ))
                 ri = ri + 1u64
                 continue

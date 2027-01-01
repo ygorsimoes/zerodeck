@@ -165,6 +165,18 @@ pub fn OpenedPath.read_all(o: OpenedPath, max_bytes: u64) -> Result<Vec<u8>, Pla
                 return .Err(.Io { path: o.path.clone(), detail: "file grew beyond maximum allowed size" })
             }
         }
+        if offset == max_bytes {
+            // The file may have grown after `fstat` or while filling the exact cap; probe one
+            // byte past `max_bytes` so the native path rejects growth like the virtual path.
+            let probe: [u8] = chunk.slice_mut(0u64, 1u64)
+            let n: i64 = SafeFs.pread_raw(o.native_fd, mut probe, offset.to_i64())
+            if n < 0i64 {
+                return .Err(io_error_code(n.to_i32(), o.path.clone()))
+            }
+            if n > 0i64 {
+                return .Err(.Io { path: o.path.clone(), detail: "file grew beyond maximum allowed size" })
+            }
+        }
     } else if o.virtual_fd is .Some(fd) {
         loop {
             let n = try {

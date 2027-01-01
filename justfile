@@ -53,6 +53,7 @@ debian_bookworm_slim_image := "debian:bookworm-slim@sha256:8fc23199a66929a35c183
 actionlint_image := "rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667"
 zizmor_image := "ghcr.io/zizmorcore/zizmor:1.33.1@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516"
 hadolint_image := "hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d"
+shellcheck_image := "koalaman/shellcheck:v0.10.0@sha256:2097951f02e735b613f4a34de20c40f937a6c8f18ecb170612c88c34517221fb"
 python_3_10_image := "python:3.10-slim-bookworm@sha256:5be5aaecb962a41567bc8041f1e9e3432cb085b037fe057f9a562630b2e4b370"
 python_3_11_image := "python:3.11-slim-bookworm@sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254"
 python_3_12_image := "python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2"
@@ -135,6 +136,11 @@ lint:
 test:
     {{ dev }} just _blood-test _py-test _fe-test
 
+# Print the workspace package graph JSON from zerodeck-policy (extra args are forwarded)
+[group('dev')]
+graph *args:
+    just _graph {{ args }}
+
 # Probe Steam's loopback CEF targets (development only; not part of the release)
 [group('dev')]
 qam-probe *args:
@@ -194,6 +200,11 @@ check-policy:
 [group('ci')]
 check-python:
     {{ dev }} just _py-lint _py-test
+
+# Production dependency vulnerability report (pnpm audit --prod, fails on high/critical)
+[group('ci')]
+audit-deps:
+    {{ dev }} just _audit-deps
 
 # Frontend: biome, tsc, build, tests (isolated install for CI jobs)
 [group('ci')]
@@ -377,7 +388,7 @@ _qualify-release dist tag profile source_sha source_ref release_id run_id run_at
         --scenarios-file "{{ scenarios_file }}" \
         --output "{{ dist }}/release-qualification.json"
 
-# Lint the infrastructure: version pins, sysroot sync, compose, workflows (actionlint, zizmor), Dockerfile (hadolint)
+# Lint the infrastructure: version pins, sysroot sync, compose, workflows (actionlint, zizmor), Dockerfile (hadolint), shellcheck and repo rules
 [group('ci')]
 lint-infra: _toolchain-sync _check-sysroot-sync
     docker compose config --quiet
@@ -387,6 +398,8 @@ lint-infra: _toolchain-sync _check-sysroot-sync
     docker run --rm -v "$PWD:/repo:ro" -w /repo {{ zizmor_image }} --offline --no-progress .
     docker run --rm -i -v "$PWD/.hadolint.yaml:/hadolint.yaml:ro" {{ hadolint_image }} \
         hadolint --config /hadolint.yaml - < Dockerfile
+    just _shellcheck
+    just _check-repo-rules
 
 # Clean-host diagnostics smoke: bare non-root Debian container, minimal PATH, no Blood/Docker
 [group('ci')]
@@ -521,6 +534,12 @@ bench profile="quick" targets="zerodeck" scenario="all":
 [group('bench')]
 bench-smoke:
     just _bench "smoke" "zerodeck" "all"
+
+# Benchmark gate: build the seven shipped release binaries, run a fresh quick v2 common-probe run
+# and enforce bench/binary-size-budget.json and bench/baseline.json (timing advisory, not strict).
+[group('bench')]
+bench-gate:
+    just _bench-gate
 
 # Package only the managed generation archive (archive root: release.json, bin, python, frontend)
 [group('release')]
@@ -696,6 +715,52 @@ _bench profile targets scenario out="bench/results": _bench-build
 [private]
 _perf-workload:
     just _bench "smoke" "zerodeck" "rpc"
+
+[private]
+_bench-gate: _bench-build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ blood }} blood build --release --opt z zerodeck_cli.main -o .blood/bin/zerodeck
+    {{ blood }} blood build --release --opt z controller.main -o .blood/bin/zerodeckctl
+    {{ blood }} blood build --release --opt z installer.main -o .blood/bin/zerodeck-install
+    {{ blood }} blood build --release --opt z recover.main -o .blood/bin/zerodeck-recover
+    {{ blood }} blood build --release --opt z release.main -o .blood/bin/zerodeck-release
+    {{ blood }} blood build --release --opt z signer.main -o .blood/bin/zerodeck-signer
+    if [[ "{{ native }}" == "true" ]]; then
+        if [[ "$(id -u)" -eq 0 ]]; then
+            echo "error: run the benchmark gate as a non-root user; plugin workers refuse to load as root" >&2
+            exit 1
+        fi
+        exec ./bench/run.sh gate --fresh --baseline bench/baseline.json \
+            --budget bench/binary-size-budget.json --bin-dir .blood/bin --output bench/results
+    fi
+    env_args=()
+    for name in ZERODECK_BENCH_DAEMON ZERODECK_BENCH_CGROUP ZERODECK_BENCH_IDLE_PLUGINS ZERODECK_BENCH_COMMIT ZERODECK_PYTHON_HOST ZERODECK_BENCH_ROOT; do
+        if [[ -n "${!name:-}" ]]; then
+            env_args+=(-e "${name}=${!name}")
+        fi
+    done
+    cache_dir="${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}"
+    mkdir -p "${cache_dir}"
+    run_uid="${DEV_UID}"
+    run_gid="${DEV_GID}"
+    out="bench/results"
+    mkdir -p "${out}"
+    if [[ "${run_uid}" == "0" ]]; then
+        # Plugin workers refuse to run as root; run the gate as the build user.
+        run_uid="{{ build_uid }}"
+        run_gid="{{ build_gid }}"
+        chown "${run_uid}:${run_gid}" "${out}"
+    fi
+    exec docker run --rm --user "${run_uid}:${run_gid}" \
+        -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood -e PYTHONDONTWRITEBYTECODE=1 \
+        "${env_args[@]+${env_args[@]}}" \
+        -v "$PWD:/workspace" \
+        -v "${cache_dir}:/home/dev/.cache/blood" \
+        -w /workspace \
+        "{{ blood_image }}" \
+        ./bench/run.sh gate --fresh --baseline bench/baseline.json \
+            --budget bench/binary-size-budget.json --bin-dir .blood/bin --output bench/results
 
 [private]
 _bench-baseline profile label: _bench-build
@@ -924,6 +989,21 @@ _fmt: _deps
     pnpm exec biome format --write frontend website
 
 [private]
+_shellcheck:
+    docker run --rm -v "$PWD:/repo:ro" -w /repo {{ shellcheck_image }} \
+        -x -P scripts -f gcc \
+        scripts/dev scripts/dev.sh scripts/lib/*.sh tools/*.sh \
+        deploy/update/install.sh deploy/update/uninstall.sh deploy/update/tests/*.sh
+
+[private]
+_check-repo-rules:
+    {{ dev }} bash -c 'python3 tools/check-repo-rules.py && python3 tools/test-check-repo-rules.py'
+
+[private]
+_audit-deps:
+    pnpm audit --prod --audit-level=high
+
+[private]
 _dev-smoke:
     bash scripts/tests/dev-smoke.sh
 
@@ -1114,6 +1194,15 @@ _py-lint:
         echo "error: ruff/pyright missing from the dev image" >&2
         exit 1
     fi
+
+[private]
+_graph *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ blood }} blood pkg fetch >&2
+    {{ blood }} mkdir -p .blood/bin >&2
+    {{ blood }} blood build policy.main -o .blood/bin/zerodeck-policy >&2
+    {{ blood }} ./.blood/bin/zerodeck-policy graph --json {{ args }}
 
 [private]
 _policy-check: _blood-build-release _blood-build-policy

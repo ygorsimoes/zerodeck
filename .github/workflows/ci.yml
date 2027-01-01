@@ -53,6 +53,8 @@ jobs:
         run: just docs-links
       - name: Benchmark smoke (smoke profile, ZeroDeck, no thresholds)
         run: just bench-smoke
+      - name: Benchmark gate (binary size and PSS hard gates, timing advisory)
+        run: just bench-gate
       - name: Write benchmark smoke summary (no thresholds)
         if: always()
         run: |
@@ -78,23 +80,37 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # Fast infrastructure/policy gate kept under the required `infra` id. It needs no dev image: it
-  # builds the pinned Blood image for `zerodeck-policy sysroot-sync`; `just lint-infra` syncs the
-  # toolchain pins and glibc-sysroot block and runs compose config, actionlint, zizmor and hadolint.
+  # Fast infrastructure/policy gate kept under the required `infra` id. It runs the gitleaks secret
+  # scan, builds the pinned Blood image for `zerodeck-policy sysroot-sync` and the pinned dev image
+  # for the repo-rules checker; `just lint-infra` syncs the toolchain pins and glibc-sysroot block
+  # and runs compose config, actionlint, zizmor, hadolint, shellcheck and check-repo-rules.
   # The package graph, license and version policy runs in `blood` via `just check-blood`.
   infra:
     name: infra
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Secret scan (gitleaks)
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITLEAKS_CONFIG: .gitleaks.toml
+          GITLEAKS_ENABLE_COMMENTS: "false"
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
+          GITLEAKS_ENABLE_SUMMARY: "false"
       - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
         with:
           tool: just@1.59.0
       - uses: ./.github/actions/blood-image
-      - name: Toolchain pins, compose, workflows and Dockerfile lint
+      - uses: ./.github/actions/dev-image
+      - name: Toolchain pins, compose, workflows, Dockerfile, shellcheck and repo rules
         run: just lint-infra
 
   python-tests:
@@ -168,6 +184,8 @@ jobs:
       - uses: ./.github/actions/dev-image
       - name: biome, tsc, build, tests
         run: just check-frontend
+      - name: Production dependency audit (high/critical)
+        run: just audit-deps
 
   website:
     name: website

@@ -14,8 +14,10 @@ trap 'rm -rf "${tmp}"' EXIT
 mkdir -p "${tmp}/bin"
 log="${tmp}/cli-args"
 cli="${tmp}/bin/zerodeck"
+# shellcheck disable=SC2016 # $@ expands only when the generated stub runs.
 printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" > "%s"\n' "${log}" >"${cli}"
 chmod 0755 "${cli}"
+# shellcheck disable=SC2016 # $@ expands only when the generated stub runs.
 printf '#!/usr/bin/env bash\nshift\n[[ "${1:-}" == "--" ]] && shift\nexec "$@"\n' \
     >"${tmp}/bin/sudo"
 chmod 0755 "${tmp}/bin/sudo"

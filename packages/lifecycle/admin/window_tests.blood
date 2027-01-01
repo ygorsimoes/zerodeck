@@ -1,10 +1,6 @@
 /// Exact boundary and precedence tests for the pure admin window, plan and decision machine.
 ///
 /// Clock is always injected (`now_ns`); there is no real-time or filesystem access.
-///
-/// TODO(verify): `pkg/verify` is not cached in the pinned offline dev image, so the planned
-/// property models (window never expires before 300 s / a committed operation never expires) and
-/// the linearizability model of single-use consumption remain deferred.
 namespace admin
 
 const NS_S: u64 = 1_000_000_000u64

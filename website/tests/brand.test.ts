@@ -32,6 +32,12 @@ test('README uses the generated local Blood badge instead of a hardcoded shields
   const readme = readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
   assert.ok(readme.includes('[![Blood](docs/assets/badge-blood.svg)](workspace.blood)'));
   assert.equal(/shields\.io\/badge\/Blood-/i.test(readme), false);
+  assert.equal(/logo=astro/i.test(readme), false);
+  const badgeUrls = readme.match(/https:\/\/img\.shields\.io\/[^\s)]+/g) ?? [];
+  assert.ok(badgeUrls.length > 0, 'README must keep its shields.io badges');
+  for (const url of badgeUrls) {
+    assert.ok(url.includes('style=flat-square'), `badge URL must be flat-square: ${url}`);
+  }
 });
 
 test('logo uses the sharp «A Gota» droplet-Z mark without gradients, filters or masks', () => {

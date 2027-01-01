@@ -376,7 +376,29 @@ priv fn raw_push_attr_escaped(mut out: std.bytes.Bytes, s: str) {
     }
 }
 
+/// True when a compacted, lower-cased `data:` URL embeds a raster image MIME type.
+priv fn raw_is_allowed_data_image(norm: str) -> bool {
+    let mimes: [str; 6] = [
+        "data:image/png".clone(),
+        "data:image/jpeg".clone(),
+        "data:image/jpg".clone(),
+        "data:image/gif".clone(),
+        "data:image/webp".clone(),
+        "data:image/avif".clone(),
+    ]
+    for mime in mimes {
+        if norm.starts_with(mime.clone()) && norm.len() > mime.len() {
+            let next: u8 = norm.byte(mime.len())
+            if next == 59u8 || next == 44u8 {
+                return true
+            }
+        }
+    }
+    false
+}
+
 /// True when an attribute URL uses a scheme that can execute code or smuggle non-image data.
+/// Only raster `data:image/*` payloads are accepted; `data:image/svg+xml` is rejected.
 priv fn raw_is_forbidden_url(value: str, allow_data_image: bool) -> bool {
     let compact = std.bytes.Bytes.with_capacity(value.len())
     let i: u64 = 0u64
@@ -396,7 +418,7 @@ priv fn raw_is_forbidden_url(value: str, allow_data_image: bool) -> bool {
         return true
     }
     if norm.starts_with("data:") {
-        return !(allow_data_image && norm.starts_with("data:image/"))
+        return !(allow_data_image && raw_is_allowed_data_image(norm.clone()))
     }
     false
 }

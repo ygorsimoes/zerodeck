@@ -20,7 +20,7 @@ function renderPluginList(props: QamViewProps): ReactNode {
           props.plugins.map((plugin) =>
             createElement(
               'li',
-              { key: plugin.name },
+              { key: plugin.name, 'data-plugin-name': plugin.name },
               createElement(
                 Button,
                 {
@@ -39,7 +39,11 @@ function renderPluginList(props: QamViewProps): ReactNode {
             ),
           ),
         )
-      : createElement('p', null, 'No plugins installed.'),
+      : createElement(
+          'p',
+          { 'data-testid': 'zerodeck-plugin-empty', tabIndex: -1 },
+          'No plugins installed.',
+        ),
     props.onInstallLocal
       ? createElement(
           Button,

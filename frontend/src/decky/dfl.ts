@@ -6,11 +6,65 @@
  * diagnostic placeholder instead of crashing the whole menu.
  */
 
-import { Component, type ComponentType, createElement, type ReactNode } from 'react';
+import {
+  Component,
+  type ComponentType,
+  createElement,
+  type ReactNode,
+  useEffect,
+  useRef,
+} from 'react';
 import { surfaceDocument } from '../qam/surface-context.ts';
 import { useQuickAccessVisible } from './visibility.ts';
 
 type Props = Record<string, unknown> & { children?: ReactNode };
+
+/**
+ * Host layer ladder: panel 10001, floating toggle 10002, in-panel dialog 10003, file picker 10004
+ * and DFL plugin modal 10005. Plugin modals must stay above every ZeroDeck surface.
+ */
+const MODAL_Z_INDEX = 10005;
+const MODAL_CONTROL_MIN_HEIGHT = 'var(--zd-control-min-height, 44px)';
+
+const FOCUSABLE = [
+  'button:not([disabled]):not([aria-disabled="true"]):not([hidden]):not([tabindex="-1"])',
+  '[href]:not([aria-disabled="true"]):not([hidden]):not([tabindex="-1"])',
+  'input:not([disabled]):not([aria-disabled="true"]):not([hidden]):not([tabindex="-1"])',
+  'select:not([disabled]):not([aria-disabled="true"]):not([hidden]):not([tabindex="-1"])',
+  'textarea:not([disabled]):not([aria-disabled="true"]):not([hidden]):not([tabindex="-1"])',
+  '[tabindex]:not([tabindex="-1"]):not([disabled]):not([aria-disabled="true"]):not([hidden])',
+].join(', ');
+
+function isModalFocusTarget(element: HTMLElement | null | undefined): element is HTMLElement {
+  if (!element || typeof element.focus !== 'function') return false;
+  if (element.isConnected === false) return false;
+  if (element.hasAttribute?.('disabled')) return false;
+  if ((element as HTMLButtonElement).disabled === true) return false;
+  if (element.getAttribute?.('aria-disabled') === 'true') return false;
+  const view = element.ownerDocument?.defaultView;
+  for (let node: HTMLElement | null = element; node; node = node.parentElement) {
+    if (node.hidden === true || node.hasAttribute?.('hidden')) return false;
+    if (node.getAttribute?.('aria-hidden') === 'true') return false;
+    if (node.style?.display === 'none' || node.style?.visibility === 'hidden') return false;
+    if (typeof view?.getComputedStyle === 'function') {
+      const style = view.getComputedStyle(node);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+    }
+  }
+  return true;
+}
+
+function focusModalElement(element: HTMLElement): void {
+  element.focus({ preventScroll: true });
+  if (typeof element.scrollIntoView === 'function') {
+    element.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+}
+
+function firstModalFocusTarget(container: HTMLElement): HTMLElement | null {
+  if (typeof container.querySelectorAll !== 'function') return null;
+  return [...container.querySelectorAll<HTMLElement>(FOCUSABLE)].find(isModalFocusTarget) ?? null;
+}
 
 const panelStyle = {
   background: 'rgba(0, 0, 0, 0.2)',
@@ -47,7 +101,7 @@ function ButtonItem(props: Props): ReactNode {
       className: 'zerodeck-button-item',
       disabled: Boolean(props.disabled),
       onClick: props.onClick as (() => void) | undefined,
-      style: { cursor: 'pointer', padding: '6px 10px' },
+      style: { cursor: 'pointer', padding: '6px 10px', minHeight: MODAL_CONTROL_MIN_HEIGHT },
     },
     props.children,
   );
@@ -193,6 +247,7 @@ function DialogButton(props: Props): ReactNode {
       disabled: Boolean(props.disabled),
       onClick: props.onClick as (() => void) | undefined,
       className: 'zerodeck-dialog-button',
+      style: { minHeight: MODAL_CONTROL_MIN_HEIGHT },
     },
     props.children,
   );
@@ -218,8 +273,10 @@ function Focusable(props: Props): ReactNode {
       role: 'button',
       tabIndex: 0,
       onClick: props.onClick as (() => void) | undefined,
-      onKeyDown: (event: { key: string }) => {
+      onKeyDown: (event: { key: string; repeat?: boolean; preventDefault?: () => void }) => {
         if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault?.();
+          if (event.repeat === true) return;
           (props.onActivate as (() => void) | undefined)?.();
         }
       },
@@ -244,10 +301,56 @@ function Spinner(): ReactNode {
 }
 
 function ModalRoot(props: Props): ReactNode {
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const onCancel =
+    typeof props.onCancel === 'function' ? (props.onCancel as () => void) : undefined;
+  const onCancelRef = useRef<(() => void) | undefined>(onCancel);
+  onCancelRef.current = onCancel;
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root) return;
+    const doc = root.ownerDocument;
+    const win = doc.defaultView;
+    const previous = doc.activeElement as HTMLElement | null;
+    const target = firstModalFocusTarget(root) ?? contentRef.current ?? root;
+    focusModalElement(target);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      const cancel = onCancelRef.current;
+      if (!cancel) return;
+      event.preventDefault();
+      if (event.repeat === true) return;
+      event.stopPropagation();
+      cancel();
+    };
+    const onBack = (event: Event) => {
+      const cancel = onCancelRef.current;
+      if (!cancel) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      cancel();
+    };
+    // Capture on the document/window so plugin Back/Escape closes the modal before the QAM panel.
+    doc.addEventListener('keydown', onKeyDown, true);
+    win?.addEventListener('zerodeck:qam-back', onBack, true);
+    return () => {
+      doc.removeEventListener('keydown', onKeyDown, true);
+      win?.removeEventListener('zerodeck:qam-back', onBack, true);
+      if (previous && previous !== doc.body && isModalFocusTarget(previous)) {
+        focusModalElement(previous);
+      }
+    };
+  }, []);
   return createElement(
     'div',
     {
+      ref: rootRef,
       className: 'zerodeck-modal-root',
+      role: 'dialog',
+      'aria-modal': 'true',
+      'data-zd-dfl-modal': 'true',
+      tabIndex: -1,
       style: {
         alignItems: 'center',
         background: 'rgba(0, 0, 0, 0.65)',
@@ -255,15 +358,31 @@ function ModalRoot(props: Props): ReactNode {
         inset: 0,
         justifyContent: 'center',
         position: 'fixed',
-        zIndex: 10000,
+        zIndex: MODAL_Z_INDEX,
       },
       onClick: (event: { target: unknown; currentTarget: unknown }) => {
         if (event.target === event.currentTarget) {
-          (props.onCancel as (() => void) | undefined)?.();
+          onCancelRef.current?.();
         }
       },
     },
-    createElement('div', { style: { background: '#1b2838', padding: '16px' } }, props.children),
+    createElement(
+      'div',
+      {
+        ref: contentRef,
+        tabIndex: -1,
+        style: {
+          background: '#1b2838',
+          boxSizing: 'border-box',
+          color: '#c6d4df',
+          maxHeight: 'calc(100vh - 32px)',
+          maxWidth: 'calc(100vw - 32px)',
+          overflow: 'auto',
+          padding: '16px',
+        },
+      },
+      props.children,
+    ),
   );
 }
 
@@ -279,12 +398,20 @@ function ConfirmModal(props: Props): ReactNode {
       { style: { display: 'flex', gap: '8px', justifyContent: 'flex-end' } },
       createElement(
         'button',
-        { type: 'button', onClick: props.onCancel as (() => void) | undefined },
+        {
+          type: 'button',
+          onClick: props.onCancel as (() => void) | undefined,
+          style: { minHeight: MODAL_CONTROL_MIN_HEIGHT, padding: '6px 12px' },
+        },
         String(props.strCancelButtonText ?? 'Cancel'),
       ),
       createElement(
         'button',
-        { type: 'button', onClick: props.onOK as (() => void) | undefined },
+        {
+          type: 'button',
+          onClick: props.onOK as (() => void) | undefined,
+          style: { minHeight: MODAL_CONTROL_MIN_HEIGHT, padding: '6px 12px' },
+        },
         String(props.strOKButtonText ?? 'OK'),
       ),
     ),
@@ -434,6 +561,39 @@ interface SteamReactDom {
   createRoot?: (container: Element) => { render: (node: ReactNode) => void; unmount: () => void };
 }
 
+interface ModalHostRecord {
+  close: () => void;
+}
+
+const openModalHosts = new Set<ModalHostRecord>();
+
+/** Host wrapper that moves focus into a modal root and restores the opener when it unmounts. */
+function ModalHost(props: Props): ReactNode {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    const doc = host.ownerDocument;
+    const previous = doc.activeElement as HTMLElement | null;
+    focusModalElement(firstModalFocusTarget(host) ?? host);
+    return () => {
+      if (previous && previous !== doc.body && isModalFocusTarget(previous)) {
+        focusModalElement(previous);
+      }
+    };
+  }, []);
+  return createElement(
+    'div',
+    {
+      ref: hostRef,
+      className: 'zerodeck-modal-host-frame',
+      'data-zd-modal-host': 'true',
+      tabIndex: -1,
+    },
+    props.children,
+  );
+}
+
 /** Opens a modal using Steam's own ReactDOM, falling back with an explicit error. */
 export function showModal(element: ReactNode): ModalRef {
   const reactDom = (globalThis as { SP_REACTDOM?: SteamReactDom }).SP_REACTDOM;
@@ -445,12 +605,28 @@ export function showModal(element: ReactNode): ModalRef {
   container.className = 'zerodeck-modal-host';
   document.body.appendChild(container);
   const root = reactDom.createRoot(container);
-  root.render(element);
+  let closed = false;
+  const record: ModalHostRecord = { close: () => {} };
   const close = () => {
+    if (closed) return;
+    closed = true;
+    openModalHosts.delete(record);
     root.unmount();
     container.remove();
   };
+  record.close = close;
+  openModalHosts.add(record);
+  root.render(createElement(ModalHost, null, element));
   return { Close: close };
+}
+
+/**
+ * Internal cleanup hook used by plugin-attempt teardown: unmounts every modal host opened through
+ * `showModal` so a reload or unload cannot leave stale plugin roots on the visible surface.
+ */
+export function closeDflModalHosts(): void {
+  for (const record of [...openModalHosts]) record.close();
+  openModalHosts.clear();
 }
 
 /** The component type plugin bundles receive for `react` externalized to `SP_REACT`. */

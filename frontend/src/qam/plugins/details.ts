@@ -31,6 +31,7 @@ export function renderPluginDetails(props: QamViewProps, selected: QamPluginEntr
   const index = props.plugins.findIndex((plugin) => plugin.name === selected.name);
   const atStart = index <= 0;
   const atEnd = index < 0 || index === props.plugins.length - 1;
+  const isBusy = props.busy === selected.name;
   return createElement(
     'article',
     { 'data-testid': 'zerodeck-qam-plugin' },
@@ -75,7 +76,8 @@ export function renderPluginDetails(props: QamViewProps, selected: QamPluginEntr
                 variant: 'secondary',
                 iconOnly: true,
                 'aria-label': `Move ${selected.name} up`,
-                disabled: props.busy === selected.name || atStart,
+                disabled: atStart,
+                busy: isBusy,
                 onClick: () => props.onMove?.(selected.name, -1),
               },
               '↑',
@@ -88,7 +90,8 @@ export function renderPluginDetails(props: QamViewProps, selected: QamPluginEntr
                 variant: 'secondary',
                 iconOnly: true,
                 'aria-label': `Move ${selected.name} down`,
-                disabled: props.busy === selected.name || atEnd,
+                disabled: atEnd,
+                busy: isBusy,
                 onClick: () => props.onMove?.(selected.name, 1),
               },
               '↓',
@@ -98,7 +101,7 @@ export function renderPluginDetails(props: QamViewProps, selected: QamPluginEntr
           Button,
           {
             variant: 'secondary',
-            disabled: props.busy === selected.name,
+            busy: isBusy,
             onClick: () => props.onTogglePlugin(selected),
           },
           selected.disabled ? 'Enable' : 'Disable',
@@ -107,10 +110,10 @@ export function renderPluginDetails(props: QamViewProps, selected: QamPluginEntr
           Button,
           {
             variant: 'secondary',
-            busy: props.busy === selected.name,
+            busy: isBusy,
             onClick: () => props.onReload(selected.name),
           },
-          props.busy === selected.name ? 'Working…' : 'Reload',
+          isBusy ? 'Working…' : 'Reload',
         ),
         props.onUninstall
           ? createElement(
@@ -118,7 +121,7 @@ export function renderPluginDetails(props: QamViewProps, selected: QamPluginEntr
               {
                 variant: 'danger',
                 'data-testid': 'zerodeck-uninstall-plugin',
-                disabled: props.busy === selected.name,
+                busy: isBusy,
                 onClick: () => props.onUninstall?.(selected.name),
               },
               'Uninstall',

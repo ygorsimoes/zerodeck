@@ -47,11 +47,11 @@ import type {
 } from './generated/index.ts';
 
 /** Wire schema version accepted for `zerodeck/system/status` replies. */
-export const PROTOCOL_SYSTEM_STATUS_SCHEMA = 1;
+const PROTOCOL_SYSTEM_STATUS_SCHEMA = 1;
 /** Wire schema version accepted for admin plan and operation replies. */
-export const PROTOCOL_ADMIN_SCHEMA = 1;
+const PROTOCOL_ADMIN_SCHEMA = 1;
 /** Wire schema version accepted for `zerodeck/update_status` replies. */
-export const PROTOCOL_UPDATE_STATUS_SCHEMA = 1;
+const PROTOCOL_UPDATE_STATUS_SCHEMA = 1;
 
 const MAX_SAFE_INTEGER = Number.MAX_SAFE_INTEGER;
 const MAX_U32 = 0xffff_ffff;
@@ -219,17 +219,17 @@ const PLUGIN_STATES = [
 const ADMIN_CHANNELS = ['stable', 'beta', 'testing'] as const;
 
 /** Parses the closed wire enum of admin authorization modes. */
-export function parseAdminAuthorization(value: unknown, path = '$'): AdminAuthorization {
+function parseAdminAuthorization(value: unknown, path = '$'): AdminAuthorization {
   return enumValue(value, path, ADMIN_AUTHORIZATIONS);
 }
 
 /** Parses the closed wire enum of administration operation phases. */
-export function parseAdminPhase(value: unknown, path = '$'): AdminPhase {
+function parseAdminPhase(value: unknown, path = '$'): AdminPhase {
   return enumValue(value, path, ADMIN_PHASES);
 }
 
 /** Parses which surface (`none`, `native` or `overlay`) currently owns the QAM panel. */
-export function parseQamSurface(value: unknown, path = '$'): QamSurface {
+function parseQamSurface(value: unknown, path = '$'): QamSurface {
   return enumValue(value, path, QAM_SURFACES);
 }
 
@@ -239,17 +239,17 @@ export function parseQamPhase(value: unknown, path = '$'): QamPhase {
 }
 
 /** Parses the preview scope union (`managed` or `full`). */
-export function parsePreviewScope(value: unknown, path = '$'): PreviewScope {
+function parsePreviewScope(value: unknown, path = '$'): PreviewScope {
   return enumValue(value, path, PREVIEW_SCOPES);
 }
 
 /** Parses the coarse outcome of an update check. */
-export function parseUpdateOutcome(value: unknown, path = '$'): UpdateOutcome {
+function parseUpdateOutcome(value: unknown, path = '$'): UpdateOutcome {
   return enumValue(value, path, UPDATE_OUTCOMES);
 }
 
 /** Parses why an update check failed. */
-export function parseUpdateCheckFailure(value: unknown, path = '$'): UpdateCheckFailure {
+function parseUpdateCheckFailure(value: unknown, path = '$'): UpdateCheckFailure {
   return enumValue(value, path, UPDATE_FAILURES);
 }
 
@@ -264,7 +264,7 @@ export function parsePluginState(value: unknown, path = '$'): PluginState {
 }
 
 /** Parses the numeric plugin load type (legacy IIFE or ES module). */
-export function parsePluginLoadType(value: unknown, path = '$'): PluginLoadType {
+function parsePluginLoadType(value: unknown, path = '$'): PluginLoadType {
   return integerEnum(value, path, [0, 1] as const);
 }
 
@@ -334,7 +334,7 @@ export function parseAdminAction(value: unknown, path = '$'): AdminAction {
 }
 
 /** Parses an installed generation identity; optional fields stay absent when the wire omits them. */
-export function parseInstalledIdentity(value: unknown, path = '$'): InstalledIdentity {
+function parseInstalledIdentity(value: unknown, path = '$'): InstalledIdentity {
   const input = record(value, path);
   const result: Record<string, unknown> = {
     version: nonEmptyString(required(input, 'version', path), `${path}.version`),
@@ -348,7 +348,7 @@ export function parseInstalledIdentity(value: unknown, path = '$'): InstalledIde
 }
 
 /** Parses the PR, commit and scope that identify an installed or planned preview. */
-export function parsePreviewIdentity(value: unknown, path = '$'): PreviewIdentity {
+function parsePreviewIdentity(value: unknown, path = '$'): PreviewIdentity {
   const input = record(value, path);
   return {
     pr: integer(required(input, 'pr', path), `${path}.pr`, {
@@ -361,7 +361,7 @@ export function parsePreviewIdentity(value: unknown, path = '$'): PreviewIdentit
 }
 
 /** Parses a planned destination, preserving optional channel, digest and preview metadata. */
-export function parsePlannedTarget(value: unknown, path = '$'): PlannedTarget {
+function parsePlannedTarget(value: unknown, path = '$'): PlannedTarget {
   const input = record(value, path);
   let result: Record<string, unknown> = {
     version: nonEmptyString(required(input, 'version', path), `${path}.version`),
@@ -471,7 +471,7 @@ export function parseQamStatus(value: unknown, path = '$'): QamStatus {
 }
 
 /** Parses the installed version/build identity plus safe-mode and Python host readiness flags. */
-export function parseInstalledInfo(value: unknown, path = '$'): InstalledInfo {
+function parseInstalledInfo(value: unknown, path = '$'): InstalledInfo {
   const input = record(value, path);
   return {
     version: nonEmptyString(required(input, 'version', path), `${path}.version`),
@@ -485,10 +485,7 @@ export function parseInstalledInfo(value: unknown, path = '$'): InstalledInfo {
 }
 
 /** Parses the version, digest and channel of an available update. */
-export function parseAvailableUpdate(
-  value: unknown,
-  path = '$',
-): NonNullable<UpdateStatus['available']> {
+function parseAvailableUpdate(value: unknown, path = '$'): NonNullable<UpdateStatus['available']> {
   const input = record(value, path);
   return {
     version: nonEmptyString(required(input, 'version', path), `${path}.version`),
@@ -679,7 +676,7 @@ export function parsePluginHealthEntries(value: unknown, path = '$'): PluginHeal
 }
 
 /** Parses the host OS release fields read from `os-release` by the daemon. */
-export function parseSteamOsRelease(value: unknown, path = '$'): SteamOsRelease {
+function parseSteamOsRelease(value: unknown, path = '$'): SteamOsRelease {
   const input = record(value, path);
   let result: Record<string, unknown> = {
     id: nonEmptyString(required(input, 'id', path), `${path}.id`),
@@ -692,7 +689,7 @@ export function parseSteamOsRelease(value: unknown, path = '$'): SteamOsRelease 
 }
 
 /** Parses host OS, Steam client channel and CEF marker state reported alongside status. */
-export function parseSteamEnvironment(value: unknown, path = '$'): SteamEnvironment {
+function parseSteamEnvironment(value: unknown, path = '$'): SteamEnvironment {
   const input = record(value, path);
   let result: Record<string, unknown> = {
     client_running: bool(required(input, 'client_running', path), `${path}.client_running`),
@@ -708,7 +705,7 @@ export function parseSteamEnvironment(value: unknown, path = '$'): SteamEnvironm
 }
 
 /** Parses the injected-client runtime readiness and optional strategy/reason. */
-export function parseCefClientStatus(value: unknown, path = '$'): CefClientStatus {
+function parseCefClientStatus(value: unknown, path = '$'): CefClientStatus {
   const input = record(value, path);
   const runtime = enumValue(
     required(input, 'runtime', path),
@@ -722,7 +719,7 @@ export function parseCefClientStatus(value: unknown, path = '$'): CefClientStatu
 }
 
 /** Parses the last CEF failure code, count and timestamp. */
-export function parseCefFailure(value: unknown, path = '$'): CefFailure {
+function parseCefFailure(value: unknown, path = '$'): CefFailure {
   const input = record(value, path);
   let result: Record<string, unknown> = {
     code: nonEmptyString(required(input, 'code', path), `${path}.code`),
@@ -778,9 +775,6 @@ export function parseAdminCancelResult(value: unknown, path = '$'): AdminCancelR
   };
 }
 
-/** Backwards-compatible alias for {@link parseAdminCancelResult}. */
-export const parseCancelResult = parseAdminCancelResult;
-
 function guard<T>(parse: (value: unknown, path?: string) => T): (value: unknown) => value is T {
   return (value: unknown): value is T => {
     try {
@@ -800,11 +794,5 @@ export const isAdminPhase = guard(parseAdminPhase);
 export const isReleaseTarget = guard(parseReleaseTarget);
 /** Type guard for {@link AdminAction} values. */
 export const isAdminAction = guard(parseAdminAction);
-/** Type guard for {@link QamStatus} values. */
-export const isQamStatus = guard(parseQamStatus);
-/** Type guard for {@link PluginState} values. */
-export const isPluginState = guard(parsePluginState);
-/** Type guard for {@link PluginSummary} values. */
-export const isPluginSummary = guard(parsePluginSummary);
 /** Type guard for {@link SystemStatus} values. */
 export const isSystemStatus = guard(parseSystemStatus);

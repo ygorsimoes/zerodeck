@@ -5,7 +5,7 @@
 
 import type { QamStatus } from './system/types.ts';
 
-export type { QamPhase, QamStatus, QamSurface } from './system/types.ts';
+export type { QamStatus } from './system/types.ts';
 
 /** Default state before any surface has attempted to mount. */
 export const defaultQamStatus: QamStatus = {

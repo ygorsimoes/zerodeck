@@ -7,7 +7,7 @@
  */
 
 /** Module system detected in the running Steam client. */
-export type SteamClientMode = 'webpack' | 'esm' | 'unknown';
+type SteamClientMode = 'webpack' | 'esm' | 'unknown';
 
 /** Read-only capabilities observed on the Steam page during bootstrap. */
 export interface SteamEnvironment {

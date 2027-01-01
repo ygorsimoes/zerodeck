@@ -1,7 +1,7 @@
 /** Read-only module registry used to locate QAM renderers. */
 
 /** One module id and its exported value as exposed by the runtime registry. */
-export interface ModuleEntry {
+interface ModuleEntry {
   id: string;
   exports: unknown;
 }

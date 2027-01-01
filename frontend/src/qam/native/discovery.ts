@@ -5,7 +5,7 @@ import type { ModuleRegistry } from '../../steam/registry.ts';
 import type { NativeQamRenderer } from './adapter.ts';
 
 /** Export names checked, in order, when searching Steam modules for the QAM renderer. */
-export const QAM_RENDERER_EXPORTS = ['QuickAccessMenuBrowserView', 'QuickAccessMenu'];
+const QAM_RENDERER_EXPORTS = ['QuickAccessMenuBrowserView', 'QuickAccessMenu'];
 
 /**
  * Finds the single QAM renderer. `render` is only a placeholder: Steam invokes the patched

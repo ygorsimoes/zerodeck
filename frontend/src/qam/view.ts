@@ -17,7 +17,7 @@ import { SystemPanel } from './system/panel.ts';
 import type { AdminOperation, AdminPlan, ReleaseTarget, SystemStatus } from './system/types.ts';
 
 /** Render variant: the native tab has no page overlay positioning or floating toggle. */
-export type QamVariant = 'native' | 'overlay';
+type QamVariant = 'native' | 'overlay';
 
 /** Plugin row combining the backend summary with its loaded definition and errors. */
 export interface QamPluginEntry {
@@ -41,7 +41,7 @@ export interface QamHealthEntry {
 }
 
 /** Version, digest and channel of the update offered by the last check. */
-export interface QamAvailableUpdate {
+interface QamAvailableUpdate {
   version: string;
   digest: string;
   channel: string;
@@ -66,7 +66,7 @@ export interface QamInstalledInfo {
 }
 
 /** SteamOS data read from `os-release` by the daemon. */
-export interface QamSteamOsRelease {
+interface QamSteamOsRelease {
   id: string;
   version_id?: string | null;
   build_id?: string | null;
@@ -86,10 +86,10 @@ export interface QamSteamEnvironment {
 export type QamTab = 'plugins' | 'system';
 
 /** Presentation severity for the update status summary. */
-export type UpdateTone = 'ok' | 'warn' | 'error';
+type UpdateTone = 'ok' | 'warn' | 'error';
 
 /** Rendered update summary: headline, supporting detail and severity tone. */
-export interface UpdateSummary {
+interface UpdateSummary {
   headline: string;
   detail: string;
   tone: UpdateTone;
@@ -154,7 +154,7 @@ export interface QamViewProps {
 }
 
 /** Stable UTC rendering: the panel never guesses the Deck's timezone. */
-export function formatCheckedAt(seconds: number | undefined | null): string | null {
+function formatCheckedAt(seconds: number | undefined | null): string | null {
   if (typeof seconds !== 'number' || !Number.isFinite(seconds)) return null;
   const milliseconds = seconds * 1000;
   // Outside the ECMAScript date range `toISOString()` throws and would unmount the panel.
@@ -213,10 +213,7 @@ function validityHint(validity: CheckValidity, action: string): string {
  * Describes the last signed check. A missing, unreadable or expired check is never rendered as
  * "up to date": the installed generation is only claimed current while the authorization holds.
  */
-export function describeUpdate(
-  update: QamUpdateStatus | null | undefined,
-  nowMs: number,
-): UpdateSummary {
+function describeUpdate(update: QamUpdateStatus | null | undefined, nowMs: number): UpdateSummary {
   if (!update) {
     return {
       headline: 'Update status unavailable',

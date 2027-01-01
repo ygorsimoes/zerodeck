@@ -1,5 +1,6 @@
 import { resolve } from 'node:path';
 import { defineConfig, type Plugin } from 'vite-plus';
+import { playwright } from 'vite-plus/test/browser-playwright';
 
 import { STEAM_GLOBAL_CONTRACT } from './src/steam/contract.ts';
 
@@ -184,7 +185,36 @@ export default defineConfig({
     ignorePatterns: IGNORED_PATHS,
   },
   test: {
-    include: ['tests/**/*.test.ts'],
-    environment: 'node',
+    projects: [
+      {
+        extends: true,
+        test: {
+          name: 'unit',
+          environment: 'node',
+          include: ['tests/**/*.test.ts'],
+        },
+      },
+      {
+        extends: true,
+        // Pre-bundle the browser test runtime so a cold cache never reloads mid-run.
+        optimizeDeps: {
+          include: ['react', 'react-dom/client', 'vite-plus/test/browser'],
+        },
+        test: {
+          name: 'browser',
+          include: ['tests/browser/**/*.spec.tsx'],
+          setupFiles: ['./tests/browser/setup.ts'],
+          browser: {
+            enabled: true,
+            headless: true,
+            screenshotFailures: false,
+            // The dev image installs Playwright Chromium under PLAYWRIGHT_BROWSERS_PATH=/ms-playwright;
+            // Playwright resolves that matching revision itself, so no local browser download is needed.
+            provider: playwright(),
+            instances: [{ browser: 'chromium' }],
+          },
+        },
+      },
+    ],
   },
 });

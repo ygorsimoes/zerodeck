@@ -5,7 +5,7 @@
     "src/bootstrap.ts",
     "src/fallback.ts",
     "src/ui/index.ts",
-    "tests/**/*.test.{ts,tsx}",
+    "tests/**/*.{test,spec}.{ts,tsx}",
     "e2e/**/*.ts",
     "scripts/**/*.{ts,mjs,js}",
     "vite.config.ts",

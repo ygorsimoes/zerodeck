@@ -270,8 +270,9 @@ sample count `n` and errors; high quantiles at small `n` are shown honestly as s
   `startup_phases` diagnostics (`/healthz`, `/readyz`, daemon phase breakdown).
 - **Statistics:** nearest-rank median/min/max, population standard deviation / mean as `cv`
   (coefficient of variation), and `n`. Summaries mark any metric with `cv > 0.20` as
-  `"stability": "noisy"`; the gate skips comparing noisy metrics instead of falsely failing on
-  shared-runner variance.
+  `"stability": "noisy"`; the gate skips the tight `+15%` timing comparison for noisy metrics
+  instead of falsely failing on shared-runner variance, while the `+40%` latency / `-35%`
+  throughput catastrophe backstop still applies.
 
 ## Gate thresholds and rationale (R3 §3)
 
@@ -280,13 +281,13 @@ in `bench/bench_gate.blood`; the exact policy:
 
 | Metric class | Metric | Gate threshold | Absolute floor | Shared-runner behavior |
 |---|---|---:|---:|---|
-| Deterministic | Shipped binary sizes (`zerodeckd` + all 7 binaries + total) | +5% or +64 KiB headroom (whichever larger) in `bench/binary-size-budget.json` | 64 KiB | HARD GATE |
+| Deterministic | Shipped binary sizes (7 binaries, including `zerodeckd`, plus total) | +5% or +64 KiB headroom (whichever larger) in `bench/binary-size-budget.json` | 64 KiB | HARD GATE |
 | Deterministic | Error counts (`errors_total`, `pipeline_errors`) | `> 0` | 0 | HARD GATE |
 | Memory | Idle PSS (`pss_kib_p50`, `pss_kib_max`) | +15% | 1 MiB (1,024 KiB) | HARD GATE |
-| Timing (startup) | `startup_ms_p50` | +15% (CV ≤ 20% guard) | 600 ms delta floor | ADVISORY; hard only with `--strict-timing` or > +40% backstop after retry |
-| Timing (RPC) | `ping_ms_p50`, `echo_ms_p50`, `pipeline_echo_ms_p50` | +15% (CV ≤ 20% guard) | 0.5 ms delta floor | ADVISORY; hard only with `--strict-timing` or > +40% backstop after retry |
-| Throughput | `throughput_rps` | -15% (CV ≤ 20% guard) | 100 req/s | ADVISORY; hard only with `--strict-timing` or < -35% backstop after retry |
-| Required metrics | All gated metrics above + `binary_bytes` | present on baseline and current | N/A | HARD GATE (missing = fail) |
+| Timing (startup) | `startup_ms_p50` | +15% (CV ≤ 20% guard) | 600 ms delta floor | ADVISORY; hard only with `--strict-timing` or > +40% backstop after retry (floors always apply) |
+| Timing (RPC) | `ping_ms_p50`, `echo_ms_p50`, `pipeline_echo_ms_p50` | +15% (CV ≤ 20% guard) | 0.5 ms delta floor | ADVISORY; hard only with `--strict-timing` or > +40% backstop after retry (floors always apply) |
+| Throughput | `throughput_rps` | -15% (CV ≤ 20% guard) | 100 req/s | ADVISORY; hard only with `--strict-timing` or < -35% backstop after retry (floors always apply) |
+| Required metrics | All gated metrics above + `binary_bytes` | present on baseline and current; `binary_bytes` matches measured `zerodeckd` | N/A | HARD GATE (missing or mismatched = fail) |
 
 **Rationale (verbatim from R3 §3):**
 
@@ -310,15 +311,22 @@ in `bench/bench_gate.blood`; the exact policy:
 **Gate semantics implemented here:**
 
 - Hard failures (exit `1`): binary size over budget (per binary or total), idle PSS regression over
-  +15% with more than 1 MiB absolute increase, any `errors_total`/`pipeline_errors > 0`, or a
-  required metric missing from baseline or current summary.
+  +15% with more than 1 MiB absolute increase, any `errors_total`/`pipeline_errors > 0`, a required
+  metric missing from baseline or current summary, or a `binary_bytes` value that does not match
+  the measured `zerodeckd` file size.
+- `bench/binary-size-budget.json` is validated on load: every per-binary and total `limit_bytes`
+  must equal `baseline_bytes + max(ceil(baseline_bytes * 5 / 100), 65536)`; an inflated or stale
+  limit is rejected with a hard error instead of being trusted verbatim.
 - Timing comparisons are skipped (`SKIPPED (noisy CV > 20%)`) when either side has
-  `stability: "noisy"` or `cv > 0.20`.
+  `stability: "noisy"` or `cv > 0.20`, but only for the tight `+15%`/`-15%` comparison; the
+  catastrophe backstop is evaluated before the noisy skip.
 - Timing regressions beyond `+15%` (or `-15%` for throughput) and above their absolute floor are
-  advisory warnings (exit `0`) unless `--strict-timing` is passed.
-- Catastrophe backstop: latency >= `+40%` or throughput <= `-35%` becomes a hard failure in advisory
-  mode too. `gate --fresh` retries the fresh quick run once; only a retry-confirmed backstop fails.
-  With `--input`/`--run-dir` a single summary is already final, so the backstop is applied directly.
+  advisory warnings (exit `0`) unless `--strict-timing` is passed. `--strict-timing` also requires
+  the absolute floor, so small absolute changes below the floor never become hard failures.
+- Catastrophe backstop: latency >= `+40%` or throughput <= `-35%`, above the metric's absolute
+  floor, becomes a hard failure in advisory mode too. `gate --fresh` retries the fresh quick run
+  once; only a retry-confirmed backstop fails. With `--input`/`--run-dir` a single summary is
+  already final, so the backstop is applied directly.
 - Markdown output is a compact `metric | baseline | now | Δ% | verdict |` table followed by one
   final verdict line (`gate: PASS|FAIL (hard_failures=… advisories=… skipped=…)`), suitable for
   `GITHUB_STEP_SUMMARY`.
@@ -350,7 +358,8 @@ Committed on `main` are two small reviewable files:
 - `bench/baseline.json`: schema_version 2 summary seeded from a real `quick` protocol v2
   `common`-probe run of `zerodeck` on the pinned 0.0.29 image (`n = 9`, CV, date, commit, runner
   class `shared-2vcpu`, default `idle_plugin_count = 1`). Any metric with CV > 20% keeps its honest
-  median but is marked `"stability": "noisy"` so the gate skips comparing it.
+  median but is marked `"stability": "noisy"` so the gate skips its tight `+15%` comparison (the
+  catastrophe backstop still applies).
 
 Deliberate update procedure (never auto-commit generated `latest.json` to `main`):
 

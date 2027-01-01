@@ -117,6 +117,8 @@ class RepoRulesTest(unittest.TestCase):
             "pnpm --dir frontend exec depcruise --config .dependency-cruiser.cjs src",
             "pnpm --dir frontend exec vitest run",
             "pnpm --dir frontend exec tsc --noEmit",
+            "pnpm --dir frontend exec vp lint",
+            "vp test",
             "pagefind --site website/dist-blood",
             "shellcheck scripts/dev",
         ):

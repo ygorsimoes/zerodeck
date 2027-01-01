@@ -10,9 +10,9 @@ Rules:
 3. `ci-workflow`: `.github/workflows/ci.yml` must keep the required top-level job ids (`blood`,
    `infra`, `python`, `frontend`, `docker`) and every workflow step must call `just` recipes instead
    of invoking `blood check|test|build`, `ruff`, `pyright`, `biome`, `playwright`, `oxlint`, `oxfmt`,
-   `knip`, `depcruise`, `vitest`, `tsc`, `pagefind` or `shellcheck` inline. Only shell text under
-   `run:` is inspected; quote-aware comment stripping keeps `#` inside strings, and comments, `uses:`
-   steps and YAML metadata keys such as `name:` are allowlisted.
+   `knip`, `depcruise`, `vitest`, `tsc`, `vp`, `pagefind` or `shellcheck` inline. Only shell text
+   under `run:` is inspected; quote-aware comment stripping keeps `#` inside strings, and comments,
+   `uses:` steps and YAML metadata keys such as `name:` are allowlisted.
 4. `just-recipe-ref`: every backticked `just <recipe>` reference and every `just <recipe>` command
    inside fenced `bash`/`sh` blocks in `AGENTS.md`, `CONTRIBUTING.md`, `README.md`,
    `docs/**/*.md`, `bench/README.md`, `tools/blood/README.md`,
@@ -91,10 +91,10 @@ INLINE_FORBIDDEN: Sequence[Tuple[re.Pattern[str], str]] = (
     (
         re.compile(
             r"(?<![\w/-])"
-            r"(?:ruff|pyright|biome|playwright|oxlint|oxfmt|knip|depcruise|vitest|tsc|pagefind|shellcheck)"
+            r"(?:ruff|pyright|biome|playwright|oxlint|oxfmt|knip|depcruise|vitest|tsc|vp|pagefind|shellcheck)"
             r"(?![\w/-])"
         ),
-        "ruff/pyright/biome/playwright/oxlint/oxfmt/knip/depcruise/vitest/tsc/pagefind/shellcheck",
+        "ruff/pyright/biome/playwright/oxlint/oxfmt/knip/depcruise/vitest/tsc/vp/pagefind/shellcheck",
     ),
 )
 

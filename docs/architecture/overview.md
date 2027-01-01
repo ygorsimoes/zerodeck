@@ -1,13 +1,13 @@
 # Architecture overview
 
 ZeroDeck is a clean-room, MIT-licensed plugin loader for Steam Deck built as one Blood `0.0.29`
-workspace with 45 members: nine apps, 34 packages, `tools/dto_gen` and the non-shipped `bench`
-package. Pure domain packages make decisions (`caps: []`); I/O adapters carry per-package
-capability ceilings and are composed in `main`. The workspace graph, capability ceilings,
-FFI/crypto source rules and lock license policy are enforced by `zerodeck-policy graph` and
-`zerodeck-policy license` in `apps/policy` (run via `just check-policy` and the required `blood`
-CI job's `just check-blood`), with the workspace declared in `workspace.blood`;
-`zerodeck-release versions check` verifies the declared version markers.
+workspace whose membership is declared in [`workspace.blood`](../../workspace.blood). Pure domain
+packages make decisions (`caps: []`); I/O adapters carry per-package capability ceilings and are
+composed in `main`. The package graph, capability ceilings, FFI/crypto source rules and lock
+license policy are enforced by `zerodeck-policy graph` and `zerodeck-policy license` in `apps/policy`
+(run via `just check-policy` and the required `blood` CI job's `just check-blood`);
+`zerodeck-policy graph --json` (or `just graph`) is the machine-readable package map (`nodes`
+and `edges`), and `zerodeck-release versions check` verifies the declared version markers.
 
 `zerodeckd` serves the authenticated HTTP/WebSocket gateway on `127.0.0.1:1337` (rejecting
 non-loopback `SERVER_HOST`/`--host` unless `ZERODECK_ALLOW_NON_LOOPBACK=1|true`), serves the React
@@ -30,53 +30,13 @@ and `zerodeck-recover` restores installations independently of the controller.
 
 ## Workspace layout
 
-| Member | Kind | Responsibility |
-|---|---|---|
-| `apps/daemon` (`zerodeckd`) | app | Authenticated loopback HTTP/WS gateway, Steam CEF panel serving and plugin supervision |
-| `apps/cli` (`zerodeck`) | app | Public user command; delegates privileged operations to the controller |
-| `apps/controller` (`zerodeckctl`) | app | Administrative controller for root-owned state and host operations |
-| `apps/installer` (`zerodeck-install`) | app | Verified host transaction installer |
-| `apps/recover` (`zerodeck-recover`) | app | Independent recovery binary; depends only on `packages/lifecycle/recover_reader` |
-| `apps/release` (`zerodeck-release`) | app | Offline release packaging, archive validation, policy/version/badge tooling |
-| `apps/signer` (`zerodeck-signer`) | app | Offline release/document signing helper |
-| `apps/dev` (`zerodeck-dev`) | app | Developer CLI behind `./scripts/dev` |
-| `apps/policy` (`zerodeck-policy`) | app | Graph, license, symbol-floor and sysroot policy verifier |
-| `packages/contracts` | package | Dependency-free wire DTOs, route/limit tables and protocol errors (`caps: []`) |
-| `packages/lifecycle/activation` | package | Pure activation checkpoint machine |
-| `packages/lifecycle/admin` | package | Pure admin window, plan validation and operation-state rules |
-| `packages/lifecycle/backup` | package | Pure backup manifest, archive validation and restore planning |
-| `packages/lifecycle/boot_fs` | package | Per-boot recovery marker adapter |
-| `packages/lifecycle/host` | package | Pure host install/upgrade/uninstall transaction machine |
-| `packages/lifecycle/host_fs` | package | Filesystem, process and clock adapters for `host` |
-| `packages/lifecycle/journal` | package | Pure recovery-journal schema, parser, serializer and crash decisions |
-| `packages/lifecycle/recover_reader` | package | Independent recovery-journal reader and planner |
-| `packages/lifecycle/selection` | package | Pure release-channel, pin and preview selection rules |
-| `packages/lifecycle/staging` | package | Pure download and extraction planning |
-| `packages/lifecycle/state` | package | Pure `UpdateState` v2 model, codec and migration |
-| `packages/lifecycle/trust` | package | Pure monotonic trust state, admission and revocation rules |
-| `packages/lifecycle/trust_crypto` | package | Isolated audited libsodium Ed25519 boundary |
-| `packages/platform/archives` | package | Incremental ZIP and TAR readers for plugin and release archives |
-| `packages/platform/dns_native` | package | Narrow POSIX `getaddrinfo` DNS boundary |
-| `packages/platform/hash` | package | Pure SHA-256/SHA-1 helpers without `std.crypto` |
-| `packages/platform/network_policy` | package | Pure outbound HTTP/SSRF and proxy-header policy |
-| `packages/platform/notify` | package | `sd_notify(3)` support for the daemon unit |
-| `packages/platform/processes` | package | Single shim for spawning long-lived worker processes |
-| `packages/platform/storage` | package | Durable file/directory primitives, path jails and ownership adapters |
-| `packages/platform/storage_pure` | package | Pure path-jail, ownership, generation and privilege rules |
-| `packages/platform/tls_native` | package | Narrow OpenSSL 3 client TLS boundary |
-| `packages/runtime/cef_cdp` | package | Loopback DevTools HTTP/WS transport adapter for Steam CEF |
-| `packages/runtime/gateway_fetch` | package | Streaming `/fetch` CORS proxy adapter |
-| `packages/runtime/gateway_http` | package | HTTP/1.1 and WebSocket transport adapter for the daemon |
-| `packages/runtime/http_policy` | package | Pure HTTP loopback/auth helper predicates |
-| `packages/runtime/inventory` | package | Pure plugin inventory settings, file picker and scope policy |
-| `packages/runtime/plugins` | package | Pure plugin lifecycle, install journal, privilege and call-admission rules |
-| `packages/runtime/replay` | package | Pure WebSocket replay deduplication and call-admission policy |
-| `packages/runtime/steam` | package | Pure Steam/CEF supervision and QAM mode policy |
-| `packages/runtime/steam_bundle` | package | Pure QAM bundle assembly and CDP/page-message codecs |
-| `packages/runtime/ws_session` | package | Pure WebSocket frame codec and session state machine |
-| `packages/terminal` | package | Pure dashboard state machine, models, key decoding and rendering |
-| `tools/dto_gen` | tool | Offline generator from `contracts/dto/*.json` to TypeScript bindings |
-| `bench` | non-shipped | Benchmark suite; never enters the runtime image or release archives |
+[`workspace.blood`](../../workspace.blood) declares the member globs, toolchain and grants, and each
+workspace member owns a `package.blood` whose first `///` line states its responsibility. The
+generated map is the single source for the current member list and dependency graph:
+`zerodeck-policy graph --json` (wrapped by `just graph`) emits deterministic `nodes` (`dir`,
+`name`, `caps`, `test_caps`, `deps`, `doc`) and `edges` (`from`, `to`) derived from those manifests.
+Read that JSON (or the manifests) rather than copying member lists or counts into prose; review
+ownership falls back to [`.github/CODEOWNERS`](../../.github/CODEOWNERS).
 
 The Python worker host (`hosts/python`) and React frontend (`frontend`) are separate non-Blood
 components of the product.
@@ -86,6 +46,7 @@ components of the product.
 | Topic | Canonical source |
 |---|---|
 | Workspace membership, toolchain and grants | [`workspace.blood`](../../workspace.blood) and each `package.blood` |
+| Generated package map (`nodes`/`edges`, caps, deps, doc) | `zerodeck-policy graph --json` / `just graph` |
 | Package, FFI, crypto and license policy | [`apps/policy/graph.blood`](../../apps/policy/graph.blood); run `just check-policy` |
 | Security policy and threat model | [`SECURITY.md`](../../SECURITY.md) and [`threat-model.md`](threat-model.md) |
 | Wire, IPC and manifest contracts | [`wire-protocol.md`](wire-protocol.md) and [`plugin-frontend-abi.md`](plugin-frontend-abi.md) |

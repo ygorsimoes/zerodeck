@@ -1,9 +1,10 @@
 /// Static target registry for the benchmark suite.
 ///
-/// The registry lists the three v1 candidates (`zerodeck`, `decky`, `decky-rust`) without
-/// embedding any third-party URLs or binaries. Only ZeroDeck is qualified in v1; the other
-/// targets are refused during preflight until an operator supplies verified release artifacts
-/// and isolation.
+/// The registry lists the three candidates (`zerodeck`, `decky`, `decky-rust`) without embedding
+/// any third-party URLs or binaries. ZeroDeck is always qualified. Decky Loader is a pinned
+/// black-box comparator: preflight accepts it only when `--probe common` is selected and the
+/// pinned `v4.0.0` binary (from `bench/rivals.json`) is present at `ZERODECK_BENCH_DECKY_BIN` or
+/// the fetched external cache path with a matching SHA-256. `decky-rust` stays refused.
 namespace bench
 
 /// Candidate target identifiers supported by the benchmark CLI.
@@ -60,8 +61,8 @@ pub fn target_spec(id: TargetId) -> TargetSpec {
             id: .Decky,
             display_name: "Decky Loader",
             protocol_family: "decky-wire (HTTP JSON + WebSocket JSON)",
-            qualified: false,
-            refusal: .Some(UNQUALIFIED_REASON),
+            qualified: true,
+            refusal: .None,
         },
         .DeckyRust => TargetSpec {
             id: .DeckyRust,
@@ -79,7 +80,12 @@ pub fn target_specs() -> [TargetSpec; 3] {
 }
 
 /// Refuses any unqualified target before execution. Exit code 2 via `TargetNotQualified`.
-pub fn preflight(config: Config) -> Result<Config, BenchError> {
+/// Decky Loader additionally requires `--probe common` and a pinned, SHA-256-verified binary.
+pub fn preflight(config: Config) -> Result<Config, BenchError> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+} {
     if config.targets.len() == 0u64 {
         return .Err(BenchError.new(.Usage, "at least one target is required"))
     }
@@ -96,6 +102,9 @@ pub fn preflight(config: Config) -> Result<Config, BenchError> {
                 .TargetNotQualified,
                 "target '${TargetId.as_str(id)}' is ${reason}",
             ))
+        }
+        if id is .Decky {
+            decky_preflight(config.probe)?
         }
         i = i + 1u64
     }

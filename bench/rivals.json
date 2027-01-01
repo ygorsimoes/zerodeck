@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "rivals": [
+    {
+      "id": "decky-loader",
+      "target": "decky",
+      "display_name": "Decky Loader",
+      "repo": "SteamDeckHomebrew/decky-loader",
+      "version": "v4.0.0",
+      "published_at": "2026-12-16T23:48:52Z",
+      "asset_name": "PluginLoader",
+      "url": "https://github.com/SteamDeckHomebrew/decky-loader/releases/download/v4.0.0/PluginLoader",
+      "source_url": "https://github.com/SteamDeckHomebrew/decky-loader/releases/tag/v4.0.0",
+      "sha256": "e8f10df8b2f7e213c70edf64567575bcffffe361518b03b5b023f1e9688560b5",
+      "size_bytes": 35324064,
+      "license": "GPL-2.0",
+      "packaging": "pyinstaller-bundled-cpython",
+      "packaging_note": "PyInstaller onefile bundling CPython (it self-extracts into _MEIPASS on every start), while ZeroDeck plugins use system Python.",
+      "launch_env": {
+        "CHOWN_PLUGIN_PATH": "0",
+        "LIVE_RELOAD": "0",
+        "LOG_LEVEL": "WARNING",
+        "SERVER_HOST": "127.0.0.1"
+      },
+      "measured_date": null
+    }
+  ]
+}

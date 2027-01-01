@@ -12,7 +12,24 @@ priv fn config_with(targets: Vec<TargetId>) -> Config {
     }
 }
 
-test "registry lists zerodeck, decky and decky-rust with only zerodeck qualified" {
+priv fn config_with_probe(targets: Vec<TargetId>, probe: ProbeKind) -> Config {
+    Config {
+        profile: .Quick,
+        targets: targets.clone(),
+        scenario: .All,
+        output: "bench/results",
+        protocol: .V1,
+        probe,
+    }
+}
+
+priv fn target_vec(id: TargetId) -> Vec<TargetId> {
+    let v: Vec<TargetId> = []
+    v.push(id)
+    v
+}
+
+test "registry lists zerodeck and decky as qualified and decky-rust refused" {
     let specs = target_specs()
     assert specs.len() == 3u64
     assert specs[0u64].id == .Zerodeck
@@ -21,7 +38,8 @@ test "registry lists zerodeck, decky and decky-rust with only zerodeck qualified
     assert specs[0u64].refusal is .None
     assert specs[1u64].id == .Decky
     assert specs[1u64].display_name == "Decky Loader"
-    assert !specs[1u64].qualified
+    assert specs[1u64].qualified
+    assert specs[1u64].refusal is .None
     assert specs[2u64].id == .DeckyRust
     assert specs[2u64].display_name == "Decky Loader Rust"
     assert !specs[2u64].qualified
@@ -40,57 +58,65 @@ test "target ids parse strictly and render canonical names" {
 }
 
 test "unqualified targets carry explicit v1 refusal reasons" {
-    let decky = target_spec(.Decky)
     let rust = target_spec(.DeckyRust)
-    let .Some(decky_reason) = decky.refusal else {
-        assert false
-        return
-    }
     let .Some(rust_reason) = rust.refusal else {
         assert false
         return
     }
-    assert decky_reason.contains("not qualified in v1")
-    assert decky_reason.contains("operator-provided release artifact")
-    assert decky_reason.contains("bench/README.md")
     assert rust_reason.contains("not qualified in v1")
+    assert rust_reason.contains("operator-provided release artifact")
+    assert rust_reason.contains("bench/README.md")
 }
 
 test "preflight accepts qualified zerodeck and refuses unqualified targets with exit 2" {
-    let ok = preflight(default_config())
-    assert ok is .Ok { .. }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let ok = preflight(default_config())
+        assert ok is .Ok { .. }
 
-    let decky_targets: Vec<TargetId> = []
-    decky_targets.push(.Decky)
-    match preflight(config_with(decky_targets)) {
-        .Ok(_) => assert false,
-        .Err(err) => {
-            assert err.code == .TargetNotQualified
-            assert BenchError.exit_code(err) == 2u8
-            assert err.message.contains("target 'decky' is not qualified in v1")
-            assert err.message.contains("bench/README.md")
+        match preflight(config_with(target_vec(.DeckyRust))) {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.code == .TargetNotQualified
+                assert BenchError.exit_code(err) == 2u8
+                assert err.message.contains("target 'decky-rust' is not qualified in v1")
+            }
+        }
+
+        let mixed: Vec<TargetId> = []
+        mixed.push(.Zerodeck)
+        mixed.push(.DeckyRust)
+        match preflight(config_with(mixed)) {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.code == .TargetNotQualified
+                assert BenchError.exit_code(err) == 2u8
+                assert err.message.contains("target 'decky-rust' is not qualified in v1")
+            }
         }
     }
+}
 
-    let mixed: Vec<TargetId> = []
-    mixed.push(.Zerodeck)
-    mixed.push(.DeckyRust)
-    match preflight(config_with(mixed)) {
-        .Ok(_) => assert false,
-        .Err(err) => {
-            assert err.code == .TargetNotQualified
-            assert BenchError.exit_code(err) == 2u8
-            assert err.message.contains("target 'decky-rust' is not qualified in v1")
+test "preflight refuses decky with full probe before looking for a binary" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        match preflight(config_with_probe(target_vec(.Decky), .Full)) {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.code == .TargetNotQualified
+                assert BenchError.exit_code(err) == 2u8
+                assert err.message.contains("requires --probe common")
+            }
         }
     }
 }
 
 test "preflight rejects empty target lists as a usage error" {
-    match preflight(config_with(Vec.new<TargetId>())) {
-        .Ok(_) => assert false,
-        .Err(err) => {
-            assert err.code == .Usage
-            assert BenchError.exit_code(err) == 2u8
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        match preflight(config_with(Vec.new<TargetId>())) {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.code == .Usage
+                assert BenchError.exit_code(err) == 2u8
+            }
         }
     }
 }
@@ -98,7 +124,7 @@ test "preflight rejects empty target lists as a usage error" {
 test "registry text prints qualification status and refusal" {
     let text: str = targets_text()
     assert text.contains("zerodeck\tZeroDeck\tqualified\tzerodeck-wire")
-    assert text.contains("decky\tDecky Loader\tnot qualified\tdecky-wire")
+    assert text.contains("decky\tDecky Loader\tqualified\tdecky-wire")
     assert text.contains("decky-rust\tDecky Loader Rust\tnot qualified\tdecky-wire")
     assert text.contains("refusal: not qualified in v1")
     assert text.contains("bench/README.md")

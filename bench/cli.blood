@@ -26,6 +26,12 @@ pub struct GateArgs {
     pub output: str
 }
 
+/// Validated arguments for `fetch-rival` (download a pinned rival into the external cache).
+@derive(Eq)
+pub struct FetchRivalArgs {
+    pub id: str
+}
+
 /// Parsed top-level CLI action, including the validated `Config` for `run`.
 @derive(Eq)
 pub enum BenchCommand {
@@ -35,6 +41,7 @@ pub enum BenchCommand {
     Run(Config),
     Summarize(SummarizeArgs),
     Gate(GateArgs),
+    FetchRival(FetchRivalArgs),
     RuntimeSmoke(SmokeArgs),
     BrowserSmoke(BrowserSmokeArgs),
     FakeDaemon(FakeDaemonArgs),
@@ -62,7 +69,7 @@ pub fn default_config() -> Config {
 /// Returns the `--help` text documenting commands, options, defaults, deferred v1 features and
 /// exit codes.
 pub fn help_text() -> str {
-    "zerodeck-bench - ZeroDeck benchmark suite v1 (startup, idle, rpc)\n\nUsage: zerodeck-bench run [OPTIONS]\n       zerodeck-bench summarize --input <RAW> [--out <PATH>]\n       zerodeck-bench gate [OPTIONS]\n       zerodeck-bench runtime-smoke <base-url> <build-id> [ok|fail]\n       zerodeck-bench browser-smoke <base-url> [chrome-path]\n       zerodeck-bench fake-daemon [--mode <MODE>] [--host <HOST>] [--port <PORT>]\n       zerodeck-bench --help | --version | --list-targets\n\nCommands:\n  run                     Run the selected benchmark scenarios (explicit 'run' required)\n  summarize               Emit schema_version 2 latest.json from a raw benchmark run\n  gate                    Compare a summary (or fresh quick run) against baseline and budgets\n  runtime-smoke           Exercise a packaged daemon over HTTP and WebSocket\n  browser-smoke           Drive the packaged frontend E2E harness over CDP in Chrome/Chromium\n  fake-daemon             Run the loopback test fixture daemon for lifecycle tests\n\nRun options:\n      --profile <PROFILE>    smoke or quick [default: quick]\n      --targets <LIST>       Comma-separated ids: zerodeck, decky, decky-rust [default: zerodeck]\n      --scenario <SCENARIO>  startup, idle, rpc or all [default: all]\n      --output <DIR>         Results directory [default: bench/results]\n      --protocol <VERSION>   v1 (compat profiles) or v2 (1 warmup + N=9 startup) [default: v1]\n      --probe <PROBE>        full (ZeroDeck /healthz+/readyz) or common (...) [default: full]\n      --list-targets         Print the target registry and qualification status\n\nGlobal options:\n  -h, --help                 Print help\n  -V, --version              Print version\n\nV1 profiles: smoke, quick. Protocol v2 applies 1 discarded warmup + odd N=9 startup reps.\nDeferred: scale, soak, full profile and third-party qualification.\nExit codes: 0 ok/help/version/list, 1 runtime/gate hard failure, 2 usage/preflight refusal, 77 browser-smoke skipped."
+    "zerodeck-bench - ZeroDeck benchmark suite v1 (startup, idle, rpc)\n\nUsage: zerodeck-bench run [OPTIONS]\n       zerodeck-bench summarize --input <RAW> [--out <PATH>]\n       zerodeck-bench gate [OPTIONS]\n       zerodeck-bench fetch-rival <decky|decky-loader>\n       zerodeck-bench runtime-smoke <base-url> <build-id> [ok|fail]\n       zerodeck-bench browser-smoke <base-url> [chrome-path]\n       zerodeck-bench fake-daemon [--mode <MODE>] [--host <HOST>] [--port <PORT>]\n       zerodeck-bench --help | --version | --list-targets\n\nCommands:\n  run                     Run the selected benchmark scenarios (explicit 'run' required)\n  summarize               Emit schema_version 2 latest.json from a raw benchmark run\n  gate                    Compare a summary (or fresh quick run) against baseline and budgets\n  fetch-rival             Fetch a pinned rival binary into the external XDG cache (verifies SHA-256)\n  runtime-smoke           Exercise a packaged daemon over HTTP and WebSocket\n  browser-smoke           Drive the packaged frontend E2E harness over CDP in Chrome/Chromium\n  fake-daemon             Run the loopback test fixture daemon for lifecycle tests\n\nRun options:\n      --profile <PROFILE>    smoke or quick [default: quick]\n      --targets <LIST>       Comma-separated ids: zerodeck, decky, decky-rust [default: zerodeck]\n      --scenario <SCENARIO>  startup, idle, rpc or all [default: all]\n      --output <DIR>         Results directory [default: bench/results]\n      --protocol <VERSION>   v1 (compat profiles) or v2 (1 warmup + N=9 startup) [default: v1]\n      --probe <PROBE>        full (ZeroDeck /healthz+/readyz) or common (...) [default: full]\n      --list-targets         Print the target registry and qualification status\n\nGlobal options:\n  -h, --help                 Print help\n  -V, --version              Print version\n\nV1 profiles: smoke, quick. Protocol v2 applies 1 discarded warmup + odd N=9 startup reps.\nTargets: zerodeck is always qualified; decky is a pinned black-box comparator that requires\n--probe common and a SHA-256-verified binary from fetch-rival or ZERODECK_BENCH_DECKY_BIN.\nDeferred: scale, soak, full profile and decky-rust.\nExit codes: 0 ok/help/version/list, 1 runtime/gate hard failure, 2 usage/preflight refusal, 77 browser-smoke skipped."
 }
 
 /// Returns the `--version` line embedding the workspace `contracts.version.DECLARED_VERSION`.
@@ -418,6 +425,25 @@ pub fn parse_args(args: [str]) -> Result<BenchCommand, BenchError> {
     let first: str = args[0u64]
     if first == "--help" || first == "-h" {
         return .Ok(.Help)
+    }
+    if first == "fetch-rival" || first == "--fetch-rival" {
+        let rest = Vec.with_capacity<str>(args.len() - 1u64)
+        let ri: u64 = 1u64
+        while ri < args.len() {
+            rest.push(args[ri].clone())
+            ri = ri + 1u64
+        }
+        if rest.len() == 1u64 && (rest[0u64] == "--help" || rest[0u64] == "-h") {
+            return .Ok(.Help)
+        }
+        if rest.len() > 1u64 {
+            return .Err(usage("fetch-rival accepts at most one rival id (decky or decky-loader)"))
+        }
+        let id: str = if rest.len() == 0u64 { "decky".clone() } else { rest[0u64].clone() }
+        if id != "decky" && id != "decky-loader" {
+            return .Err(usage("invalid value '${id}' for 'fetch-rival': expected decky or decky-loader"))
+        }
+        return .Ok(.FetchRival(FetchRivalArgs { id }))
     }
     if first == "runtime-smoke" {
         let rest = Vec.with_capacity<str>(args.len() - 1u64)

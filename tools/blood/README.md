@@ -320,8 +320,8 @@ After the upgrade, follow the printed next steps in this verified order:
    direct `Dep` that gains a `ref` pin).
 4. Run the migration dry-run, then apply with `--allow-dirty` because the pin/lock changes are
    already on disk: `blood rewrite --to <version> --from <old> --apply --allow-dirty`. Rewrite
-   notes are advisory — in the 0.0.29 rehearsal 195/200 were false positives — so validate against
-   `blood check` errors instead of applying every note site.
+   notes are advisory and include false positives, so validate against `blood check` errors
+   instead of applying every note site.
 5. Review every changed `package.lock` entry, then mirror the commit and hashes into
    `package-licenses.json` with
    `just release pin sync-licenses --force-hashes` (without `--force-hashes` the tool

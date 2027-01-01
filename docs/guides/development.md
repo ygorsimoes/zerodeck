@@ -12,7 +12,7 @@ By default, `just` runs recipes inside pinned containers; `./scripts/dev` auto-d
 
 | Mode | How to select | Toolchain / image | Typical use |
 |---|---|---|---|
-| Docker dev (full) | Default for `just <recipe>` | `zerodeck-dev:local` (root `Dockerfile` `dev` stage, ~4.03 GB before build cache/volumes) | Full checks (`just check`, Python, frontend, website, `docs-links`) |
+| Docker dev (full) | Default for `just <recipe>` | `zerodeck-dev:local` (root `Dockerfile` `dev` stage, ~4.03 GB before build cache/volumes) | Full local checks (`just check`) and `just docs-links` separately |
 | Docker Blood-only | Default for `just check-blood` / `./scripts/dev --docker` | `zerodeck-blood-dev:0.0.29` (`tools/blood/Dockerfile`, ~1.51 GB before build cache/volumes) | Fast Blood checks, tests, builds, policy tools, release helpers |
 | Native | `ZERODECK_NATIVE=1 just <recipe>` or `./scripts/dev --native` | Host Blood `0.0.29`, Clang >= 16, `lld`, `python3` >= 3.10, `pnpm@12.29.0` | Fastest loop when tools are installed locally |
 | Inside container | `just shell` (sets `ZERODECK_IN_CONTAINER=1`) | `zerodeck-dev:local` | Interactive shell where `just` runs natively automatically |
@@ -69,20 +69,9 @@ code 2.
 ### Script layout
 
 `./scripts/dev` is a thin wrapper around `scripts/dev.sh`, a minimal POSIX-compatible bootstrap
-shim that resolves/installs the pinned Blood toolchain on bare hosts and then builds and `exec`s
-`zerodeck-dev` (`apps/dev`). The Blood binary owns argument parsing, terminal formatting, runtime
-detection, build planning, frontend staging (direct `std.sys.Fs` copies, no `tar`), `dev.env`/`zd`
-generation, loopback HTTP readiness probes (`std.sys.Net`, no `curl`/`wget`), SHA-256 cache
-fingerprints (`packages/platform/hash`), `doctor`, `logs`, `clean` and `check`.
-
-| Component | Responsibility |
-|---|---|
-| `apps/dev` (`zerodeck-dev`) | Native Blood dev CLI: `args.blood`, `terminal.blood` (color policy, width, wrapping, timing, reuse summary), `paths.blood` (pins, `hash` SHA-256 fingerprints, `dev.env`/`zd`), `runtime.blood` (Blood/Docker/toolchain probes), `net_probe.blood` (`std.sys.Net` loopback HTTP), `build.blood` (preflight, `std.sys.Fs.lock`, build plan, frontend staging), `doctor.blood` (grouped report, `fix:` lines, `Next step`, color-TTY `Start here` on failing runs; plain/pipe output keeps the summary only), `lifecycle.blood` (`check`, launch, `logs`, `clean`, `sha256`, `http-get`) |
-| `scripts/dev` + `scripts/dev.sh` | Thin bootstrap shim: reads `tools/blood/toolchain.env` and `tools/node-toolchain.env`, handles `--help` and bare-host diagnostics, builds/caches `zerodeck-dev` and `exec`s it |
-| `scripts/lib/dev-bootstrap.sh` | Cache/lock helpers, checksum-verified downloads with TTY timing/spinner, user-space Blood/Node/pnpm installs, and bootstrap runtime resolution on hosts without Blood or Docker |
-
-Both `scripts/dev` and `scripts/dev.sh` keep `set -euo pipefail`; paths are resolved from
-`BASH_SOURCE` so `./scripts/dev` works from any working directory.
+shim that resolves or installs the pinned Blood toolchain on bare hosts and then builds and
+`exec`s `zerodeck-dev` from `apps/dev`. Run `./scripts/dev --help` for the complete subcommand and
+flag reference; the `apps/dev` sources are the implementation reference.
 
 ### Subcommands
 
@@ -186,52 +175,40 @@ just browser-e2e            # Playwright suite in the dev container
 
 ## Focused checks and `just` recipes
 
-Run `just` with no arguments to list every recipe. The most common contributor commands:
+Run `just --list` (or `just` with no arguments) for the complete recipe inventory; the recipe
+comments and implementations in [`justfile`](../../justfile) are the source of truth. The most
+common contributor commands:
 
 | Recipe | What it runs |
 |---|---|
 | `just setup` | Creates `${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}`, builds `zerodeck-dev:local` and `zerodeck-blood-dev:0.0.29`, installs workspace deps |
-| `just blood-pin` | Prints the pinned Blood version, SHA-256 digests, commit and image tag from `tools/blood/toolchain.env` |
-| `just blood-upgrade <version>` | Upgrades the Blood pin, `workspace.blood` and prose allowlist, then prints the follow-up steps |
-| `just blood-pin-check` | Verifies every Blood toolchain pin consumer matches `tools/blood/toolchain.env` |
-| `just check` | Full PR gate: Blood lint/tests/DTO/builds/release-security, Python lint/tests, frontend, website, release script checks |
-| `just ci` | `check` + `py-matrix` + `lint-infra` + `smoke` + `test-privileged` |
-| `just dev [args]` | Calls `./scripts/dev run [args]` (e.g. `just dev --port 1400`) |
-| `just dev-smoke` | Runs `scripts/tests/dev-smoke.sh` (verifies build-only outputs, `/healthz`, `/readyz`, `/frontend/index.js`, `zd status`/`doctor`, graceful `SIGTERM`) |
+| `just check` | Local `_check` subset: Blood lint/tests/DTO/builds/release-security, Python lint/tests, frontend and website lint/build/tests, release-script checks; excludes `docs-links`, `lint-infra`, `py-matrix`, Docker/lifecycle/clean-host and privileged checks |
+| `just ci` | `check` + `py-matrix` + `lint-infra` + `smoke` + `test-privileged` (a local subset; `.github/workflows/ci.yml` is authoritative and adds Docker `check-runtime`, lifecycle/recovery/qualification, clean-host and bench-smoke) |
 | `just check-blood` | `_blood-lint` (`zerodeck-policy graph`, `zerodeck-policy license`, `zerodeck-policy symbol-floor`, `zerodeck-release versions check`, `blood check`), `_blood-test` (native + `BLOOD_TEST_VM=1` `zerodeck-policy test-gate`), `_dto-check`, `_blood-build` (all 7 shipped app binaries; `apps/policy` is built in `_policy-check`), `_release-security-check` |
 | `just check-policy` | `_policy-check` + `zerodeck-release website badge --check` |
-| `just check-python` | `ruff`, strict `pyright`, and `unittest` for `hosts/python` |
-| `just py-test-on 3.10` | Python host unit tests in `python:3.10-slim-bookworm` |
-| `just py-matrix` | Python host unit tests on `3.10`, `3.11`, `3.12`, and `3.13` |
-| `just check-frontend` | Filtered install, `lint`, `typecheck`, `build`, `build:e2e`, and `node --test frontend/tests/` |
-| `just check-website` | Filtered install, `lint`, `check` (badge/sync-docs/astro/tsc), `build`, and `test` (node + Playwright) |
-| `just website` | Website dev server on `http://127.0.0.1:4321` |
-| `just website-build` | Static build into `website/dist` |
-| `just website-preview` | Preview the built website on port `4321` |
-| `just test-website` | Build and test `website/` |
-| `just test` | Blood (native + VM), Python, and frontend tests (does **not** run website tests) |
-| `just lint` | `_blood-lint`, `_py-lint`, `_deps`, `_fe-lint` |
-| `just fmt` | `pnpm exec biome format --write frontend website` |
-| `just check-release` | `check-release-scripts` + `blood test --engine native apps/release` |
-| `just check-release-scripts` | `entrypoints.sh`, `install-local-e2e.sh`, `release.sh --self-test` |
-| `just check-release-versions` | `zerodeck-release versions check` |
-| `just lint-infra` | Blood pin check, toolchain pin sync, `zerodeck-policy sysroot-sync`, `docker compose config`, `actionlint`, `zizmor`, `hadolint` |
-| `just test-lifecycle` | Native Blood suites for `apps/installer`, `apps/recover`, and all `packages/lifecycle/*` packages (discovered from `package.blood`; does not consume `ci-package`) |
-| `just test-recovery` | Native Blood suites for `apps/recover`, `recover_reader`, `journal` |
-| `just test-privileged` | Root-only Docker tests (privilege drop, `security_w4_p0_02_cwd_probe.sh`, full native suite) |
-| `just test-qualification` | Packaged archive qualification (requires root + archive env vars; `linux/x86_64`) |
-| `just fuzz [target] [sec]` | Run a Blood VM `--fuzz` campaign on one target (default `packages/runtime/ws_session` `60`) via `zerodeck-policy fuzz-gate` (fails on `executed=0`, `failed>0`, or `refused>0`) |
-| `just fuzz-all [sec]` | Independently run `packages/platform/archives` (`--seeds 1:8` and `--fuzz <sec>s`) and `packages/runtime/ws_session` (`--fuzz <sec>s`), failing if any lane executes 0 tests, refuses, or fails |
-| `just perf` / `perf-workload` | Compatibility aliases that run the native `zerodeck-bench` smoke profile (`all` / `rpc`); `just bench-baseline` captures commit, binary digest and host metadata under `bench/results/` |
-| `just bench-profile [entry] [args...]` | Non-gating `blood profile --release --alloc` over a Blood entry (default `bench.main -- --version`); extra args forward to `blood profile` (use `--sample` where `perf` is installed) |
-| `just bench-save [name]` | Non-gating `blood bench --save <name>` baseline over the pure `bench_*` microbenchmarks (default name `baseline`) |
-| `just bench-compare [baseline]` | Non-gating `blood bench --compare <baseline>` comparison against a saved microbenchmark baseline |
-| `just docs-links` | Check Markdown relative links, local fragments, and required pages |
+| `just docs-links` | Check Markdown relative links, bare `#anchor` fragments and required pages |
+| `just dev [args]` | Calls `./scripts/dev run [args]` (e.g. `just dev --port 1400`) |
 | `just clean` | Stop dev daemon, remove `.dev-home/`, compose services/volumes, `.blood/`, and `.dev-homebrew/` |
+
+See [CONTRIBUTING § CI](../../CONTRIBUTING.md#ci) for the authoritative job list and
+`.github/workflows/ci.yml` for the exact commands each job runs.
 
 `just check-runtime <tag> [image]` validates a prebuilt `zerodeck:runtime` image and its archives;
 you must export `ZERODECK_EXPECTED_BUILD_ID` matching the `ZERODECK_BUILD_ID` baked into that image.
 See [Troubleshooting](troubleshooting.md#just-check-runtime-asks-for-zerodeck_expected_build_id).
+
+## Packaged runtime and release archives
+
+```bash
+just up / just down / just logs   # hardened container on 127.0.0.1:1337
+just smoke                        # build, wait until healthy, probe /healthz, stop
+ZERODECK_BUILD_ID="local-$(git rev-parse --short HEAD)"
+docker build --target runtime -t zerodeck:runtime \
+  --build-arg ZERODECK_BUILD_ID="${ZERODECK_BUILD_ID}" \
+  --build-arg ZERODECK_REQUIRE_BUILD_ID=1 .
+ZERODECK_EXPECTED_BUILD_ID="${ZERODECK_BUILD_ID}" just check-runtime v0.1.0  # smoke + both release archives
+just dist v0.1.0                  # release tarballs + SHA256SUMS into dist/
+```
 
 Note that `blood lint` is advisory only on Blood `0.0.29` (exits non-zero on style advisories) and
 is not part of any gate.

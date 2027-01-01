@@ -7,7 +7,8 @@
  * actions itself.
  */
 
-import { createElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createElement, Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { PluginLoader, PluginSnapshot } from '../decky/plugin-loader.ts';
 import { setQuickAccessVisible } from '../decky/visibility.ts';
 import { parseCefStatusReply } from '../protocol/validation.ts';
@@ -19,6 +20,8 @@ import {
   selectPluginBusy,
   selectPluginError,
 } from './actions.ts';
+import { createBackStack } from './back-stack.ts';
+import { ConfirmDialog } from './confirm-dialog.tsx';
 import type { QamContext } from './context.ts';
 import {
   bindPickerRequestOwner,
@@ -142,6 +145,16 @@ function readOnlyStore<T>(read: () => T, subscribe: (notify: () => void) => () =
   };
 }
 
+interface PendingConfirm {
+  name: string;
+  message: string;
+}
+
+interface PendingConfirmEntry extends PendingConfirm {
+  backHandled: boolean;
+  resolve: (approved: boolean) => void;
+}
+
 const INSTALL_PLUGIN = 'install';
 
 /**
@@ -157,6 +170,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   const [open, setOpen] = useState(variant === 'native');
   const [selected, setSelected] = useState<string | undefined>();
   const [tab, setTab] = useState<QamTab>('plugins');
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
   const mounted = useRef(true);
   const [systemController] = useState(
     () =>
@@ -177,6 +191,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       }),
   );
   const [tracker] = useState(() => new ActionTracker({ isMounted: () => mounted.current }));
+  const [backStack] = useState(() => createBackStack());
   const loaderStore = useMemo(
     () =>
       readOnlyStore(
@@ -200,7 +215,9 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
   const opener = useRef<HTMLElement | null>(null);
   const pickerOwner = useRef({}).current;
   const wasOpen = useRef(false);
+  const pendingConfirmRef = useRef<PendingConfirmEntry | null>(null);
   const confirmingUninstall = useRef<string | null>(null);
+  const hadPendingConfirm = useRef(false);
 
   useEffect(() => {
     props.onReady?.();
@@ -212,6 +229,9 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     mounted.current = true;
     return () => {
       mounted.current = false;
+      const pending = pendingConfirmRef.current;
+      pendingConfirmRef.current = null;
+      pending?.resolve(false);
       inspector.stop();
       tracker.reset();
       systemController.dispose();
@@ -240,7 +260,20 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     setOpen(true);
   }, [captureOpener]);
 
+  const finishConfirm = useCallback(
+    (approved: boolean) => {
+      const entry = pendingConfirmRef.current;
+      if (!entry) return;
+      pendingConfirmRef.current = null;
+      if (!entry.backHandled) backStack.pop();
+      setPendingConfirm(null);
+      entry.resolve(approved);
+    },
+    [backStack],
+  );
+
   const closePanel = useCallback(() => {
+    if (pendingConfirmRef.current) finishConfirm(false);
     inspector.stop();
     // Do not show the previous session's result while the first poll is in flight.
     inspector.store.set((previous) =>
@@ -249,7 +282,7 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
         : { ...previous, update: null, installed: null },
     );
     setOpen(false);
-  }, [inspector]);
+  }, [finishConfirm, inspector]);
 
   const togglePanel = useCallback(() => {
     if (open) {
@@ -261,8 +294,8 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
 
   const handleBack = useCallback(() => {
     if (!open) return;
-    closePanel();
-  }, [open, closePanel]);
+    if (!backStack.back()) closePanel();
+  }, [open, backStack, closePanel]);
 
   useEffect(() => {
     const onToggle = () => togglePanel();
@@ -277,6 +310,14 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (context && handleGamepadKey(event, context, open)) return;
+      // A modal confirmation owns Escape/Back even when focus is outside the panel (for example
+      // in a portal or before focus is restored), without closing the panel.
+      if (event.key === 'Escape' && open && pendingConfirmRef.current !== null) {
+        event.preventDefault();
+        if (event.repeat === true) return;
+        handleBack();
+        return;
+      }
       // Never consume Steam's Back key while focus is outside our panel (for example inside a
       // plugin modal or a sibling document region).
       if (event.key === 'Escape' && open && panelHasFocus()) {
@@ -318,6 +359,23 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     }
     viewDocument.querySelector<HTMLElement>('[data-testid="zerodeck-qam-toggle"]')?.focus();
   }, [open, context, viewDocument, variant, props.nativeVisibility]);
+
+  useEffect(() => {
+    if (pendingConfirm) {
+      hadPendingConfirm.current = true;
+      return;
+    }
+    if (!hadPendingConfirm.current) return;
+    hadPendingConfirm.current = false;
+    if (!open) return;
+    const panel = viewDocument.getElementById('zerodeck-qam-panel');
+    if (!panel) return;
+    const active = viewDocument.activeElement;
+    // Dialog restores a usable opener itself; only supply a fallback when focus was lost to the
+    // document body or a detached control.
+    if (active && active !== viewDocument.body && active.isConnected) return;
+    focusFirst(panel);
+  }, [pendingConfirm, open, viewDocument]);
 
   useEffect(() => {
     // The loader in `index.ts` owns the inventory read; the panel renders whatever it publishes.
@@ -518,20 +576,40 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
     });
   };
 
+  const requestConfirm = (name: string, message: string): Promise<boolean> => {
+    if (pendingConfirmRef.current) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      const entry: PendingConfirmEntry = { name, message, backHandled: false, resolve };
+      pendingConfirmRef.current = entry;
+      backStack.push(() => {
+        entry.backHandled = true;
+        finishConfirm(false);
+      });
+      setPendingConfirm({ name, message });
+    });
+  };
+
   const uninstall = (name: string) => {
-    if (confirmingUninstall.current !== null || tracker.isBusy(name)) {
+    if (
+      confirmingUninstall.current !== null ||
+      pendingConfirmRef.current !== null ||
+      tracker.isBusy(name)
+    ) {
       return;
     }
     confirmingUninstall.current = name;
     void (async () => {
       try {
         const message = `Remove plugin ${name}?`;
-        const confirm = props.confirm ?? ((text: string) => globalThis.confirm(text));
         let approved = false;
-        try {
-          approved = await confirm(message);
-        } catch {
-          approved = false;
+        if (props.confirm) {
+          try {
+            approved = await props.confirm(message);
+          } catch {
+            approved = false;
+          }
+        } else {
+          approved = await requestConfirm(name, message);
         }
         if (!approved || !mounted.current) return;
         await tracker.run({
@@ -564,7 +642,19 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       : selected && pluginError
         ? { name: selected, message: pluginError }
         : null;
-  return createElement(QamView, {
+  const confirmDialog = pendingConfirm
+    ? createPortal(
+        createElement(ConfirmDialog, {
+          open: true,
+          title: pendingConfirm.message,
+          message: `This removes ${pendingConfirm.name} from ZeroDeck.`,
+          onConfirm: () => finishConfirm(true),
+          onCancel: () => finishConfirm(false),
+        }),
+        viewDocument.getElementById('zerodeck-qam-panel') ?? viewDocument.body,
+      )
+    : null;
+  const view = createElement(QamView, {
     open,
     variant,
     plugins,
@@ -633,4 +723,5 @@ export function QamApp(props: QamAppProps): ReturnType<typeof QamView> {
       move(name, direction);
     },
   });
+  return confirmDialog ? createElement(Fragment, null, view, confirmDialog) : view;
 }

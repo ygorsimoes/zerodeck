@@ -185,7 +185,7 @@ pub fn escape_html(s: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-// ─── sync-docs parity helpers ────────────────────────────────────────────────────────────────
+// ─── docs source allowlist and Markdown helpers ───────────────────────────────────────────────
 
 priv fn ws_is_alpha(b: u8) -> bool {
     (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
@@ -199,7 +199,7 @@ priv fn ws_is_ws(b: u8) -> bool {
     b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
 }
 
-/// Explicit allowlist matching `apps/release/website.blood` (`website_sync_docs`).
+/// Canonical docs source allowlist consumed by the Blood Web site generator and its tests.
 pub fn docs_source_specs() -> Vec<SourceSpec> {
     let out: Vec<SourceSpec> = []
     out.push(SourceSpec { source: "docs/README.md", target: "index.md" })

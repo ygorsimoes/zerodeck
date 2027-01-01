@@ -9,12 +9,10 @@ const SEARCH_DEBOUNCE_MS = 100;
 const MAX_RESULTS = 12;
 
 function initSearch(dialog) {
-  const trigger = document.querySelector("[data-zd-search-open]");
   const form = dialog.querySelector("[data-zd-search-form]");
   const input = dialog.querySelector("[data-zd-search-input]");
   const status = dialog.querySelector("[data-zd-search-status]");
   const list = dialog.querySelector("[data-zd-search-results]");
-  const closeButton = dialog.querySelector("[data-zd-search-close]");
   if (!form || !input || !status || !list) return;
 
   let pagefindPromise = null;
@@ -196,44 +194,11 @@ function initSearch(dialog) {
       openResult();
     }
   });
-  dialog.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      dialog.close();
-      return;
-    }
-    if (event.key !== "Tab") return;
-    const focusable = Array.from(
-      dialog.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'),
-    ).filter((element) => element.getClientRects().length > 0);
-    if (!focusable.length) return;
-    const first = focusable[0];
-    const last = focusable[focusable.length - 1];
-    if (event.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement))) {
-      event.preventDefault();
-      first.focus();
-    }
-  });
-  dialog.addEventListener("cancel", (event) => {
-    event.preventDefault();
-    dialog.close();
-  });
-  dialog.addEventListener("click", (event) => {
-    if (event.target === dialog) dialog.close();
-  });
-  dialog.addEventListener("close", () => {
-    input.setAttribute("aria-expanded", "false");
-    if (trigger) trigger.focus();
-  });
-  if (closeButton) {
-    closeButton.addEventListener("click", () => {
-      dialog.close();
-    });
+  if (dialog.open) {
+    input.focus();
+    if (input.value.trim()) void runSearch(input.value);
   }
-  if (dialog.open) input.focus();
+  dialog.setAttribute("data-zd-search-ready", "");
 }
 
 const searchDialog = document.querySelector("[data-zd-search-dialog]");

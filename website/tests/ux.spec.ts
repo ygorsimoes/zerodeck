@@ -608,12 +608,38 @@ test('fonts are preloaded and the shell logo reserves intrinsic dimensions', asy
 test('search dialog traps focus while open and restores focus to its trigger on close', async ({
   page,
 }) => {
+  let releaseModule!: () => void;
+  const moduleGate = new Promise<void>((resolve) => {
+    releaseModule = resolve;
+  });
+  const searchModulePattern = '**/assets/search.*.js';
+  await page.route(searchModulePattern, async (route) => {
+    await moduleGate;
+    await route.continue();
+  });
   await page.goto(`${BASE}/docs/`);
   const trigger = page.locator('[data-testid="search-trigger"]');
   await trigger.click();
   const dialog = page.locator('#zd-search-dialog[open]');
   await expect(dialog).toBeVisible();
   await expect(page.locator('[data-zd-search-input]')).toBeFocused();
+  await expect(dialog).not.toHaveAttribute('data-zd-search-ready', '');
+
+  // The inline bootstrap must trap focus synchronously, before search.js executes.
+  await page.keyboard.press('Tab');
+  expect(
+    await page.evaluate(() => Boolean(document.activeElement?.closest('#zd-search-dialog'))),
+    'Tab escaped the open search dialog before search.js loaded',
+  ).toBe(true);
+  await page.keyboard.press('Shift+Tab');
+  expect(
+    await page.evaluate(() => Boolean(document.activeElement?.closest('#zd-search-dialog'))),
+    'Shift+Tab escaped the open search dialog before search.js loaded',
+  ).toBe(true);
+
+  releaseModule();
+  await expect(dialog).toHaveAttribute('data-zd-search-ready', '');
+  await page.unroute(searchModulePattern);
 
   for (let index = 0; index < 8; index += 1) {
     await page.keyboard.press('Tab');
@@ -652,25 +678,40 @@ test('search dialog reports loading and results states', async ({ page }) => {
 });
 
 test('search dialog reports error and empty states', async ({ page }) => {
-  await page.route('**/zerodeck/pagefind/pagefind.js', (route) => route.abort());
+  const pagefindPattern = '**/zerodeck/pagefind/pagefind.js';
+  await page.route(pagefindPattern, (route) => route.abort());
   await page.goto(`${BASE}/docs/`);
   await page.locator('[data-testid="search-trigger"]').click();
   const dialog = page.locator('#zd-search-dialog[open]');
   const input = page.locator('[data-zd-search-input]');
+  await expect(dialog).toHaveAttribute('data-zd-search-ready', '');
   await expect(input).toBeVisible();
   await input.fill('wire protocol');
   await expect(dialog).toHaveAttribute('data-zd-search-state', 'error');
   await expect(dialog.locator('[data-zd-search-status]')).toContainText(/Search is unavailable/i);
 
-  await page.unroute('**/zerodeck/pagefind/pagefind.js');
-  await page.reload();
+  await page.unroute(pagefindPattern);
+  // A fresh document discards the failed dynamic import cached in the previous module map.
+  await page.goto(`${BASE}/docs/`);
   await page.locator('[data-testid="search-trigger"]').click();
   const emptyDialog = page.locator('#zd-search-dialog[open]');
   const emptyInput = page.locator('[data-zd-search-input]');
+  await expect(emptyDialog).toHaveAttribute('data-zd-search-ready', '');
   await expect(emptyInput).toBeVisible();
   await emptyInput.fill('flibbertigibbet');
   await expect(emptyDialog).toHaveAttribute('data-zd-search-state', 'empty', { timeout: 15_000 });
   await expect(emptyDialog.locator('[data-zd-search-status]')).toContainText(/No results/i);
+});
+
+test('search dialog reports an error when the search module fails to load', async ({ page }) => {
+  await page.route('**/assets/search.*.js', (route) => route.abort());
+  await page.goto(`${BASE}/docs/`);
+  await page.locator('[data-testid="search-trigger"]').click();
+  const dialog = page.locator('#zd-search-dialog[open]');
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toHaveAttribute('data-zd-search-state', 'error');
+  await expect(dialog.locator('[data-zd-search-status]')).toContainText(/Search is unavailable/i);
+  await expect(dialog).not.toHaveAttribute('data-zd-search-ready', '');
 });
 
 test('landing standalone actions keep 44px touch targets', async ({ page }) => {

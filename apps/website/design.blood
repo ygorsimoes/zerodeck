@@ -198,7 +198,7 @@ pub fn site_head(
 /// Renders the shared site header (droplet-Z mark, uppercase wordmark, lowercase nav, toggle).
 pub fn render_header(base: str, current: str) -> str {
     let out = std.bytes.Bytes.with_capacity(2048u64)
-    out.push_str("<header class=\"zd-site-header\"><div class=\"zd-site-header-inner\"><a class=\"zd-brand\" href=\"")
+    out.push_str("<header class=\"zd-site-header\" data-pagefind-ignore=\"all\"><div class=\"zd-site-header-inner\"><a class=\"zd-brand\" href=\"")
     push_html_escaped(mut out, base_home(base.clone()))
     out.push_str("\" aria-label=\"ZeroDeck home\">")
     out.push_str(mark_svg())
@@ -225,7 +225,7 @@ pub fn render_header(base: str, current: str) -> str {
 /// Renders the shared footer (development line, revision, lowercase links).
 pub fn render_footer(base: str, revision: str) -> str {
     let out = std.bytes.Bytes.with_capacity(1024u64)
-    out.push_str("<footer class=\"zd-footer\" data-testid=\"site-footer\"><p class=\"zd-footer-dev\">development documentation from <code>main</code> — not official release documentation. rev <code class=\"zd-revision\" data-testid=\"site-revision\">")
+    out.push_str("<footer class=\"zd-footer\" data-testid=\"site-footer\" data-pagefind-ignore=\"all\"><p class=\"zd-footer-dev\">development documentation from <code>main</code> — not official release documentation. rev <code class=\"zd-revision\" data-testid=\"site-revision\">")
     push_html_escaped(mut out, revision.clone())
     out.push_str("</code>.</p>\n<p class=\"zd-footer-links\"><a href=\"")
     push_html_escaped(mut out, docs_route("", base.clone()))
@@ -283,7 +283,7 @@ pub fn render_landing(
 
     out.push_str("<a class=\"zd-skip-link\" href=\"#zd-main\">Skip to content</a>\n")
     out.push_str(render_header(base.clone(), "home"))
-    out.push_str("<main id=\"zd-main\" class=\"zd-landing\">\n")
+    out.push_str("<main id=\"zd-main\" class=\"zd-landing\" data-pagefind-ignore=\"all\">\n")
 
     // Hero
     out.push_str("<section id=\"overview\" class=\"zd-hero\">\n<div class=\"zd-container\">\n")
@@ -435,7 +435,7 @@ pub fn render_not_found(base: str, revision: str) -> str {
     let out = std.bytes.Bytes.with_capacity(2048u64)
     out.push_str("<a class=\"zd-skip-link\" href=\"#zd-main\">Skip to content</a>\n")
     out.push_str(render_header(base.clone(), "not-found"))
-    out.push_str("<main id=\"zd-main\" class=\"zd-not-found\">\n<div class=\"zd-container\">\n")
+    out.push_str("<main id=\"zd-main\" class=\"zd-not-found\" data-pagefind-ignore=\"all\">\n<div class=\"zd-container\">\n")
     out.push_str("<p class=\"zd-eyebrow\"><span class=\"zd-stamp\">404</span> · not found</p>\n")
     out.push_str("<h1 class=\"zd-not-found-title\">Page not found</h1>\n")
     out.push_str("<p>The page you requested does not exist in this documentation.</p>\n")

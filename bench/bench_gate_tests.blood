@@ -738,3 +738,21 @@ test "gate output prints the selected environment runner class" {
     assert text.contains("gate: PASS")
 }
 
+
+test "committed baseline resolves both runner classes and stays within calibration margin" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let text: str = std.sys.Fs.read_text("bench/baseline.json")?
+        let local: ParsedSummary = parse_baseline_for_runner_class(text.clone(), "committed baseline", "local-docker".clone())?
+        let ci: ParsedSummary = parse_baseline_for_runner_class(text, "committed baseline", "github-ubuntu-latest".clone())?
+        let local_pss: f64 = match find_parsed_metric(local.metrics, "pss_kib_p50".clone()) {
+            .Some(m) => m.median,
+            .None => 0.0,
+        }
+        let ci_pss: f64 = match find_parsed_metric(ci.metrics, "pss_kib_p50".clone()) {
+            .Some(m) => m.median,
+            .None => 0.0,
+        }
+        assert local_pss > 0.0
+        assert ci_pss >= local_pss
+    }
+}

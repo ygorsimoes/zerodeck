@@ -6,6 +6,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+BLOOD_VERSION="$(sed -n 's/^BLOOD_VERSION=//p' "${ROOT}/tools/blood/toolchain.env" | head -n 1)"
+[[ -n "${BLOOD_VERSION}" ]] || { printf 'dev-bootstrap: tools/blood/toolchain.env does not define BLOOD_VERSION\n' >&2; exit 1; }
 DEV="${ROOT}/scripts/dev"
 DEV_SH="${ROOT}/scripts/dev.sh"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/zd-dev-bootstrap.XXXXXX")"
@@ -99,7 +101,7 @@ write_fake_blood() {
   cat > "${path}" <<'EOF'
 #!/bin/sh
 if [ "${1:-}" = "--version" ]; then
-  echo "blood 0.0.28 (fake)"
+  echo "blood @@BLOOD_VERSION@@ (fake)"
   exit 0
 fi
 if [ "${1:-}" = "pkg" ]; then
@@ -122,6 +124,7 @@ if [ "${1:-}" = "build" ]; then
 fi
 exit 0
 EOF
+  sed -i "s/@@BLOOD_VERSION@@/${BLOOD_VERSION}/" "${path}"
   chmod +x "${path}"
 }
 
@@ -169,7 +172,7 @@ out_file="${WORK}/out-no-runtime"
 run_capture "${out_file}" base_env "${no_runtime_home}" "${BASE_PATH}" \
   "${DEV}" --home "${no_runtime_home}/devhome" setup --no-frontend --no-demo-plugin
 [[ "${RC}" -eq 1 ]] || fail "no-runtime expected exit 1, got ${RC}"
-assert_mentions "no Blood 0.0.28 on PATH" "docker CLI not found on PATH" "next:" "bootstrap"
+assert_mentions "no Blood ${BLOOD_VERSION} on PATH" "docker CLI not found on PATH" "next:" "bootstrap"
 assert_not_mentions "pass --native"
 [[ ! -e "${no_runtime_home}/devhome" ]] || fail "failed preflight created the dev home"
 
@@ -185,7 +188,7 @@ make_home "${wrong_home}"
 run_capture "${out_file}" base_env "${wrong_home}" "${wrong_dir}:${BASE_PATH}" \
   "${DEV}" --home "${wrong_home}/devhome" setup --no-frontend --no-demo-plugin
 [[ "${RC}" -eq 1 ]] || fail "wrong-version expected exit 1, got ${RC}"
-assert_mentions "host Blood is 0.0.24, need 0.0.28" "next:"
+assert_mentions "host Blood is 0.0.24, need ${BLOOD_VERSION}" "next:"
 [[ ! -e "${wrong_home}/devhome" ]] || fail "wrong-version preflight created the dev home"
 
 docker_missing_home="${WORK}/home-docker-missing"
@@ -498,9 +501,10 @@ mkdir -p "${probe_bin}"
 cat > "${probe_bin}/blood" <<'EOF'
 #!/bin/sh
 printf 'blood %s\n' "$*" >> "${PROBE_LOG:-/dev/null}"
-if [ "${1:-}" = "--version" ]; then echo "blood 0.0.28 (probe)"; exit 0; fi
+if [ "${1:-}" = "--version" ]; then echo "blood @@BLOOD_VERSION@@ (probe)"; exit 0; fi
 exit 0
 EOF
+sed -i "s/@@BLOOD_VERSION@@/${BLOOD_VERSION}/" "${probe_bin}/blood"
 cat > "${probe_bin}/clang" <<'EOF'
 #!/bin/sh
 printf 'clang %s\n' "$*" >> "${PROBE_LOG:-/dev/null}"
@@ -564,9 +568,10 @@ mkdir -p "${user_probe_home}/.local/share/zerodeck/std-store" \
 cat > "${user_probe_home}/.local/share/zerodeck/bin/blood" <<'EOF'
 #!/bin/sh
 printf 'userblood %s\n' "$*" >> "${USER_BLOOD_PROBE_LOG:-/dev/null}"
-if [ "${1:-}" = "--version" ]; then echo "blood 0.0.28 (probe)"; exit 0; fi
+if [ "${1:-}" = "--version" ]; then echo "blood @@BLOOD_VERSION@@ (probe)"; exit 0; fi
 exit 0
 EOF
+sed -i "s/@@BLOOD_VERSION@@/${BLOOD_VERSION}/" "${user_probe_home}/.local/share/zerodeck/bin/blood"
 chmod +x "${user_probe_home}/.local/share/zerodeck/bin/blood"
 user_probe_log="${WORK}/probe-user-blood.log"
 : > "${user_probe_log}"
@@ -757,7 +762,7 @@ git_dirty="$(git -C "${git_root}" status --porcelain)"
 # --- An explicit shared --home across two checkouts must still rebuild ------------------------
 plan_root="${WORK}/plan-root"
 mkdir -p "${plan_root}/apps/daemon" "${plan_root}/packages/runtime" "${plan_root}/tools/blood"
-printf 'toolchain: "0.0.28"\n' > "${plan_root}/workspace.blood"
+printf 'toolchain: "%s"\n' "${BLOOD_VERSION}" > "${plan_root}/workspace.blood"
 printf 'lock\n' > "${plan_root}/package.lock"
 printf '{"packageManager":"pnpm@12.29.0"}\n' > "${plan_root}/package.json"
 cp "${ROOT}/tools/blood/toolchain.env" "${plan_root}/tools/blood/toolchain.env"
@@ -836,9 +841,9 @@ assert_mentions "SHA-256 verification failed" "refusing to install unverified Bl
 good_home="${WORK}/home-boot-good"
 make_home "${good_home}"
 tar_root="${WORK}/tar-root"
-mkdir -p "${tar_root}/blood-0.0.28/std-store/v1"
-write_fake_blood "${tar_root}/blood-0.0.28/blood"
-printf 'store\n' > "${tar_root}/blood-0.0.28/std-store/v1/marker"
+mkdir -p "${tar_root}/blood-${BLOOD_VERSION}/std-store/v1"
+write_fake_blood "${tar_root}/blood-${BLOOD_VERSION}/blood"
+printf 'store\n' > "${tar_root}/blood-${BLOOD_VERSION}/std-store/v1/marker"
 good_tarball="${WORK}/good-blood.tar.gz"
 tar -czf "${good_tarball}" -C "${tar_root}" .
 stub_bin="${WORK}/sha-stub"
@@ -855,7 +860,7 @@ run_capture "${out_file}" cli_env "${good_home}" "${stub_bin}:${BASE_PATH}" \
   "${DEV}" --native --home "${good_home}/devhome" --port "${good_port}" \
   --no-frontend --no-demo-plugin bootstrap --yes --build-only
 [[ "${RC}" -eq 0 ]] || fail "user-space bootstrap expected exit 0, got ${RC}"
-assert_mentions "installed Blood 0.0.28" "build-only"
+assert_mentions "installed Blood ${BLOOD_VERSION}" "build-only"
 data_root="${good_home}/.local/share/zerodeck"
 [[ -x "${data_root}/bin/blood" ]] || fail "bootstrap did not install ${data_root}/bin/blood"
 [[ -d "${data_root}/std-store" && -f "${data_root}/std-store/v1/marker" ]] || fail "bootstrap did not install std-store"
@@ -868,11 +873,11 @@ if grep -q 'ZERODECK_DEV_PORT' "${good_home}/devhome/dev.env"; then fail "bootst
 
 # A successful bootstrap clears std-store.new from TEMP_DIRS so later paths are not deleted on exit.
 clear_root="${WORK}/clear-root"
-mkdir -p "${clear_root}/blood-0.0.28/std-store/v1"
-printf 'store\n' > "${clear_root}/blood-0.0.28/std-store/v1/marker"
-cat > "${clear_root}/blood-0.0.28/blood" <<'EOF'
+mkdir -p "${clear_root}/blood-${BLOOD_VERSION}/std-store/v1"
+printf 'store\n' > "${clear_root}/blood-${BLOOD_VERSION}/std-store/v1/marker"
+cat > "${clear_root}/blood-${BLOOD_VERSION}/blood" <<'EOF'
 #!/bin/sh
-if [ "${1:-}" = "--version" ]; then echo "blood 0.0.28 (fake)"; exit 0; fi
+if [ "${1:-}" = "--version" ]; then echo "blood @@BLOOD_VERSION@@ (fake)"; exit 0; fi
 if [ "${1:-}" = "pkg" ]; then
   mkdir -p "${XDG_DATA_HOME}/zerodeck/std-store.new"
   printf 'keep\n' > "${XDG_DATA_HOME}/zerodeck/std-store.new/sentinel"
@@ -893,7 +898,8 @@ if [ "${1:-}" = "build" ]; then
 fi
 exit 0
 EOF
-chmod 0755 "${clear_root}/blood-0.0.28/blood"
+sed -i "s/@@BLOOD_VERSION@@/${BLOOD_VERSION}/" "${clear_root}/blood-${BLOOD_VERSION}/blood"
+chmod 0755 "${clear_root}/blood-${BLOOD_VERSION}/blood"
 clear_tarball="${WORK}/clear-blood.tar.gz"
 tar -czf "${clear_tarball}" -C "${clear_root}" .
 clear_home="${WORK}/home-boot-clear"
@@ -909,7 +915,7 @@ run_capture "${out_file}" cli_env "${clear_home}" "${stub_bin}:${BASE_PATH}" \
 # A Blood archive with a symlink escaping the extraction tree is rejected as defense-in-depth.
 link_blood_root="${WORK}/blood-link-root"
 cp -a "${tar_root}" "${link_blood_root}"
-ln -s "../../outside" "${link_blood_root}/blood-0.0.28/escape"
+ln -s "../../outside" "${link_blood_root}/blood-${BLOOD_VERSION}/escape"
 link_blood_tarball="${WORK}/link-blood.tar.gz"
 tar -czf "${link_blood_tarball}" -C "${link_blood_root}" .
 link_blood_home="${WORK}/home-boot-link"
@@ -1339,7 +1345,7 @@ mkdir -p "${no_clobber_blood_dir}"
 cat > "${no_clobber_blood_dir}/blood" <<'EOF'
 #!/bin/sh
 if [ "${1:-}" = "--version" ]; then
-  echo "blood 0.0.28 (fake)"
+  echo "blood @@BLOOD_VERSION@@ (fake)"
   exit 0
 fi
 if [ "${1:-}" = "build" ]; then
@@ -1359,6 +1365,7 @@ if [ "${1:-}" = "build" ]; then
 fi
 exit 0
 EOF
+sed -i "s/@@BLOOD_VERSION@@/${BLOOD_VERSION}/" "${no_clobber_blood_dir}/blood"
 chmod +x "${no_clobber_blood_dir}/blood"
 run_port="$(find_free_port)"
 run_out="${WORK}/run-out.log"

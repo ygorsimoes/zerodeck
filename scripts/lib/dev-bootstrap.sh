@@ -443,6 +443,9 @@ PY
 
 bootstrap_install_user_blood() {
   local arch sha url tarball source_label actual bytes tmp blood_bin src_root version_line version_token verbose=""
+  # Resolve, validate and lock the Blood cache before any download path reads CACHE_HOST; the
+  # bootstrap caller only runs init_cache later for the shared frontend toolchain branch.
+  init_cache
   case "$(uname -m)" in
     x86_64|amd64) arch="x86_64"; sha="${BLOOD_SHA256_AMD64}" ;;
     aarch64|arm64) arch="aarch64"; sha="${BLOOD_SHA256_ARM64}" ;;

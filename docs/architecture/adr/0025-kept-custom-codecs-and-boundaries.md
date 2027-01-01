@@ -16,7 +16,7 @@ the condition under which it should be revisited.
 
 Keep the following custom implementations and narrow OS boundaries on Blood `0.0.28`:
 
-| ID | Component (HEAD line count) | Blood `0.0.28` alternative | Why it stays custom | Revisit condition |
+| ID | Component (line count at the 2026-12-31 snapshot; non-normative) | Blood `0.0.28` alternative | Why it stays custom | Revisit condition |
 |---|---|---|---|---|
 | `EXT-40` | `packages/terminal/` (4,599 lines across `*.blood`) | `pkg/terminal`, `pkg/tui`, `pkg/ansi` | `packages/terminal` must stay pure (`caps: []`, zero runtime `deps`). `pkg/terminal` and `pkg/tui` require `[Env, ffi]` capabilities, which would break the UI-leaf purity boundary. (`pkg/ansi` is locked transitively for `pkg/md` in `apps/release`; it is **not** imported by `packages/terminal`, where commit `f28c76d` instead reused the canvas buffer and encoded UTF-8 cells directly.) | A pure `caps: []` slice of `pkg/ansi` measurably removes non-trivial parsing/scanning code without pulling caps or duplicating invariants. |
 | `EXT-42` | `packages/runtime/ws_session/frame.blood` (609 lines) | `pkg/http` `ws_encode_frame` / `ws_decode_frame` | `ws_session` must stay pure (`caps: []`, depending only on `contracts`) with no `pkg/http` dependency (which pulls `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`). The `pkg/http` WebSocket helpers are also non-streaming relative to `frame.blood`'s incremental header-bounded decoder. | Blood splits a pure, streaming RFC 6455 codec out of `pkg/http` (zero caps, incremental partial-frame decode with bounded pre-allocation). |
@@ -45,7 +45,8 @@ Keep the following custom implementations and narrow OS boundaries on Blood `0.0
 - The five allowed C shims in `apps/policy/graph.blood` remain `spawn.c`, `safe_open.c`,
   `tls_native.c`, `dns_native.c`, and `sodium_ed25519.c`; `notify.blood` continues to bind raw
   libc symbols behind its private `NotifySys` extern service (no `.c` shim).
-- Line counts above are a snapshot at `e8506a0` and are not enforced by CI.
+- Line counts above are a dated snapshot at `e8506a0` (2026-12-31), not current line counts; they
+  have drifted since (for example `safe_open.c` is now 53 lines) and are not enforced by CI.
 
 ## Status
 

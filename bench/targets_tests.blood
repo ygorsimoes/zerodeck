@@ -7,6 +7,8 @@ priv fn config_with(targets: Vec<TargetId>) -> Config {
         targets: targets.clone(),
         scenario: .All,
         output: "bench/results",
+        protocol: .V1,
+        probe: .Full,
     }
 }
 

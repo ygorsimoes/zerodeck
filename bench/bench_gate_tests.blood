@@ -1,0 +1,171 @@
+/// Pure tests for schema v2 summary generation, protocol/probe selection and the gate policy.
+namespace bench
+
+priv fn bg_test_env() -> str {
+    "{\"schema_version\":1,\"created_at\":\"2026-12-31T23:59:00Z\",\"profile\":\"quick\",\"build\":{\"commit\":\"0123456789abcdef0123456789abcdef01234567\",\"binary_size_bytes\":2201320},\"host\":{\"os\":\"Test OS\",\"kernel\":\"6.1.0-test\",\"arch\":\"x86_64\",\"cpus\":2,\"mem_total_kib\":8126108},\"toolchain\":{\"zerodeck_version\":\"0.1.0\",\"blood_version\":\"blood 0.0.29\"}}"
+}
+
+priv fn bg_test_results(startup_count: u64, common_probe: bool) -> str {
+    let healthz: u64 = if common_probe { 0u64 } else { 2_000_000u64 }
+    let readyz: u64 = if common_probe { 0u64 } else { 5_000_000u64 }
+    let startup_ns: Vec<str> = []
+    let i: u64 = 0u64
+    while i < startup_count {
+        startup_ns.push("${(10_000_000u64 + i * 1_000_000u64)}")
+        i = i + 1u64
+    }
+    let startup_arr: str = std.text.join(startup_ns, ",")
+    return "{\"schema_version\":1,\"results\":[{\"target\":\"zerodeck\",\"scenario\":\"startup\",\"profile\":\"quick\",\"status\":\"ok\",\"raw\":{\"startup_ns\":[${startup_arr}],\"startup_phases\":[{\"healthz_ns\":${healthz},\"auth_ns\":1000000,\"readyz_ns\":${readyz},\"ws_open_ns\":2000000,\"ping_ns\":500000,\"plugins_ns\":400000,\"echo_ns\":0,\"daemon_python_probe_ms\":0,\"daemon_python_probe_done\":false}],\"error_counts\":[]}},{\"target\":\"zerodeck\",\"scenario\":\"idle\",\"profile\":\"quick\",\"status\":\"ok\",\"raw\":{\"idle_plugin_count\":1,\"pss_samples\":[{\"timestamp_ns\":1,\"total_kib\":25000,\"processes\":2,\"complete\":true,\"missing_pids\":[]},{\"timestamp_ns\":2,\"total_kib\":25000,\"processes\":2,\"complete\":true,\"missing_pids\":[]},{\"timestamp_ns\":3,\"total_kib\":25000,\"processes\":2,\"complete\":true,\"missing_pids\":[]}],\"error_counts\":[]}},{\"target\":\"zerodeck\",\"scenario\":\"rpc\",\"profile\":\"quick\",\"status\":\"ok\",\"raw\":{\"ping_ns\":[192000,200000,300000],\"echo_ns\":[2600000,2700000,2800000],\"pipeline_echo_ns\":[2700000,2800000,2900000],\"pipeline_window_ns\":1000000000,\"pipeline_successes\":2500,\"pipeline_errors\":0,\"error_counts\":[]}}]}"
+}
+
+priv fn bg_find_metric(metrics: Vec<SummaryMetric>, id: str) -> Option<SummaryMetric> {
+    let i: u64 = 0u64
+    while i < metrics.len() {
+        if metrics[i].id == id {
+            return .Some(metrics[i].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+test "protocol v2 applies startup warmup 1 and odd N=9 without changing v1 profiles" {
+    let quick_v1 = effective_profile_spec(.Quick, .V1)
+    assert quick_v1.startup_warmup == 0u64
+    assert quick_v1.startup_reps == 5u64
+    assert quick_v1.rpc_calls_per_op == 500u64
+    let smoke_v1 = effective_profile_spec(.Smoke, .V1)
+    assert smoke_v1.startup_reps == 2u64
+    let quick_v2 = effective_profile_spec(.Quick, .V2)
+    assert quick_v2.startup_warmup == 1u64
+    assert quick_v2.startup_reps == 9u64
+    assert quick_v2.idle_duration_ms == 15000u64
+    assert quick_v2.rpc_warmup == 50u64
+    assert quick_v2.rpc_calls_per_op == 500u64
+}
+
+test "protocol and probe labels parse strictly" {
+    assert parse_protocol("v1") == .Some(.V1)
+    assert parse_protocol("v2") == .Some(.V2)
+    assert parse_protocol("2") == .Some(.V2)
+    assert parse_protocol("v3") is .None
+    assert parse_probe("full") == .Some(.Full)
+    assert parse_probe("common") == .Some(.Common)
+    assert parse_probe("common-v1") == .Some(.Common)
+    assert parse_probe("bogus") is .None
+    assert ProbeKind.schema_label(.Common) == "common-v1"
+    assert ProbeKind.schema_label(.Full) == "full-v1"
+}
+
+test "summarize builds schema v2 metrics with unit median min max cv n and stability" {
+    match build_summary_from_raw(
+        bg_test_env(),
+        bg_test_results(3u64, true),
+        .Some(.V2),
+        .Some(.Common),
+        .Some("shared-2vcpu".clone()),
+    ) {
+        .Ok(summary) => {
+            assert summary.schema_version == 2u64
+            assert summary.protocol_version == 2u64
+            assert summary.probe == "common-v1"
+            assert summary.runner_class == "shared-2vcpu"
+            assert summary.measurement_tier == "exploratory"
+            assert summary.commit is .Some(_)
+            assert summary.date == "2026-12-31T23:59:00Z"
+            assert summary.metrics.len() == 10u64
+
+            let .Some(startup) = bg_find_metric(summary.metrics.clone(), "startup_ms_p50".clone()) else {
+                assert false
+                return
+            }
+            assert startup.unit == "ms"
+            assert startup.n == 3u64
+            assert startup.median == 11.0
+            assert startup.min == 10.0
+            assert startup.max == 12.0
+            assert startup.cv == 0.0742
+            assert startup.stability == "ok"
+
+            let .Some(pss) = bg_find_metric(summary.metrics.clone(), "pss_kib_p50".clone()) else {
+                assert false
+                return
+            }
+            assert pss.unit == "KiB"
+            assert pss.median == 25000.0
+            assert pss.cv == 0.0
+            assert pss.stability == "ok"
+
+            let .Some(rps) = bg_find_metric(summary.metrics.clone(), "throughput_rps".clone()) else {
+                assert false
+                return
+            }
+            assert rps.unit == "req/s"
+            assert rps.median == 2500.0
+            assert rps.n == 1u64
+
+            let .Some(errors) = bg_find_metric(summary.metrics.clone(), "errors_total".clone()) else {
+                assert false
+                return
+            }
+            assert errors.median == 0.0
+            let .Some(bin) = bg_find_metric(summary.metrics, "binary_bytes".clone()) else {
+                assert false
+                return
+            }
+            assert bin.median == 2201320.0
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "summarize marks CV > 20% as noisy and infers protocol/probe from raw samples" {
+    // 3 startup samples with huge spread => CV > 0.20; 9 reps inference -> protocol 2.
+    let spread: str = "{\"schema_version\":1,\"results\":[{\"target\":\"zerodeck\",\"scenario\":\"startup\",\"profile\":\"quick\",\"status\":\"ok\",\"raw\":{\"startup_ns\":[9000000,20000000,90000000,10000000,11000000,12000000,13000000,14000000,15000000],\"startup_phases\":[{\"healthz_ns\":0,\"auth_ns\":1,\"readyz_ns\":0,\"ws_open_ns\":1,\"ping_ns\":1,\"plugins_ns\":1,\"echo_ns\":0,\"daemon_python_probe_ms\":0,\"daemon_python_probe_done\":false}],\"error_counts\":[]}}]}"
+    match build_summary_from_raw(bg_test_env(), spread, .None, .None, .None) {
+        .Ok(summary) => {
+            assert summary.protocol_version == 2u64
+            assert summary.probe == "common-v1"
+            let .Some(startup) = bg_find_metric(summary.metrics, "startup_ms_p50".clone()) else {
+                assert false
+                return
+            }
+            assert startup.stability == "noisy"
+            assert startup.cv > 0.20
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "render_summary_json is deterministic with schema fields in fixed order" {
+    match build_summary_from_raw(
+        bg_test_env(),
+        bg_test_results(3u64, false),
+        .Some(.V2),
+        .Some(.Full),
+        .Some("shared-2vcpu".clone()),
+    ) {
+        .Ok(summary) => {
+            let text: str = render_summary_json(summary)
+            assert text.starts_with("{\n  \"schema_version\": 2,")
+            assert text.contains("\"protocol_version\": 2,")
+            assert text.contains("\"probe\": \"full-v1\"")
+            assert text.contains("\"rivals\": []")
+            assert text.contains("\"not_measured_in_ci\": [")
+            assert text.contains("\"stability\": \"ok\"")
+            let order_schema: u64 = text.find("\"schema_version\"") ?? 0u64
+            let order_protocol: u64 = text.find("\"protocol_version\"") ?? 0u64
+            let order_runner: u64 = text.find("\"runner\"") ?? 0u64
+            let order_toolchain: u64 = text.find("\"toolchain\"") ?? 0u64
+            let order_metrics: u64 = text.find("\"metrics\"") ?? 0u64
+            let order_not_measured: u64 = text.find("\"not_measured_in_ci\"") ?? 0u64
+            assert order_schema < order_protocol
+            assert order_protocol < order_runner
+            assert order_runner < order_toolchain
+            assert order_toolchain < order_metrics
+            assert order_metrics < order_not_measured
+            assert parse_json_text(text.clone(), "summary") is .Ok { .. }
+        }
+        .Err(_) => assert false,
+    }
+}

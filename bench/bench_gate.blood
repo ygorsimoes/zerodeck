@@ -1,0 +1,850 @@
+/// Schema v2 benchmark summaries (`summarize`) and the baseline/budget gate (`gate`).
+///
+/// `summarize` converts a raw schema v1 run directory (`environment.json` + `results.json`) into
+/// the deterministic schema_version 2 `latest.json` shape (commit, toolchain, runner, protocol,
+/// metrics with unit/median/min/max/cv/n, rivals and the honest `not_measured_in_ci` list).
+/// `gate` compares a summary (or a fresh quick run) against `bench/baseline.json` and
+/// `bench/binary-size-budget.json` with deterministic hard gates and CV-guarded timing gates.
+namespace bench
+
+/// Schema version emitted by `summarize` and consumed by `gate`.
+pub const SUMMARY_SCHEMA_VERSION: u64 = 2u64
+
+/// Measurement tier for shared Linux runners (never a bare-metal/device claim).
+pub const SUMMARY_MEASUREMENT_TIER: str = "exploratory"
+
+/// Build flags recorded for shipped binaries measured by the budget.
+pub const SUMMARY_BUILD_FLAGS: str = "--release --opt z"
+
+/// Honest list of metrics that CI cannot measure (hardware/Steam/CEF only).
+pub const NOT_MEASURED_IN_CI: [str; 3] = [
+    "Steam CEF injection & QAM latency (requires Steam Deck hardware)",
+    "Game Mode FPS / frame time / battery / thermals",
+    "Idle CPU % (when dedicated cgroup v2 is unavailable on shared runners)",
+]
+
+/// One summarized metric with the flat statistics and the R3 per-target object.
+pub struct SummaryMetric {
+    pub id: str
+    pub group: str
+    pub label: str
+    pub unit: str
+    pub direction: str
+    pub fairness_note: str
+    pub median: f64
+    pub min: f64
+    pub max: f64
+    pub cv: f64
+    pub n: u64
+    pub stability: str
+}
+
+/// Complete schema v2 summary document.
+pub struct BenchmarkSummary {
+    pub schema_version: u64
+    pub protocol_version: u64
+    pub probe: str
+    pub commit: Option<str>
+    pub date: str
+    pub measurement_tier: str
+    pub runner_class: str
+    pub runner_os: Option<str>
+    pub runner_kernel: Option<str>
+    pub runner_arch: Option<str>
+    pub runner_cpus: Option<u64>
+    pub runner_mem_total_kib: Option<u64>
+    pub zerodeck_version: Option<str>
+    pub blood_version: Option<str>
+    pub build_flags: str
+    pub metrics: Vec<SummaryMetric>
+}
+
+// ---------------------------------------------------------------------------
+// Pure numeric helpers
+// ---------------------------------------------------------------------------
+
+/// Integer power of ten as an f64 (used for decimal rounding).
+pub fn pow10_f64(exp: u64) -> f64 {
+    let out: f64 = 1.0
+    let i: u64 = 0u64
+    while i < exp {
+        out = out * 10.0
+        i = i + 1u64
+    }
+    out
+}
+
+/// Rounds `value` to `decimals` decimal places (half away from zero).
+pub fn round_decimals(value: f64, decimals: u64) -> f64 {
+    let p: f64 = pow10_f64(decimals)
+    let scaled: f64 = value * p
+    let rounded_int: i64 = if scaled >= 0.0 {
+        (scaled + 0.5).to_i64()
+    } else {
+        (scaled - 0.5).to_i64()
+    }
+    rounded_int.to_f64() / p
+}
+
+/// Newton-Raphson square root (the stdlib exposed by Blood has no f64 sqrt).
+pub fn sqrt_f64(x: f64) -> f64 {
+    if !(x > 0.0) {
+        return 0.0
+    }
+    let g: f64 = x
+    let i: u64 = 0u64
+    while i < 48u64 {
+        g = 0.5 * (g + x / g)
+        i = i + 1u64
+    }
+    g
+}
+
+/// Builds one `SummaryMetric` from raw integer samples (`samples` are in `unit_scale`-scaled
+/// units, e.g. nanoseconds with `unit_scale = 1_000_000.0` for milliseconds). Median/min/max use
+/// nearest-rank integer quantiles; CV is population stddev / mean rounded to 4 decimals.
+pub fn summarize_samples_metric(
+    id: str,
+    group: str,
+    label: str,
+    unit: str,
+    direction: str,
+    fairness_note: str,
+    samples: Vec<u64>,
+    unit_scale: f64,
+) -> Option<SummaryMetric> {
+    let .Some(q) = summarize_u64(samples.clone()) else {
+        return .None
+    }
+    let n: u64 = samples.len()
+    let scale: f64 = if unit_scale > 0.0 { unit_scale } else { 1.0 }
+    let sum: f64 = 0.0
+    let i: u64 = 0u64
+    while i < n {
+        sum = sum + (samples[i].to_f64() / scale)
+        i = i + 1u64
+    }
+    let mean_final: f64 = if n > 0u64 { sum / n.to_f64() } else { 0.0 }
+    let sq_sum: f64 = 0.0
+    let j: u64 = 0u64
+    while j < n {
+        let x: f64 = samples[j].to_f64() / scale
+        let diff: f64 = x - mean_final
+        sq_sum = sq_sum + diff * diff
+        j = j + 1u64
+    }
+    let variance: f64 = if n > 0u64 { sq_sum / n.to_f64() } else { 0.0 }
+    let stddev: f64 = sqrt_f64(variance)
+    let cv_raw: f64 = if mean_final > 0.0 && n > 1u64 { stddev / mean_final } else { 0.0 }
+    let cv: f64 = round_decimals(cv_raw, 4u64)
+    let stability: str = if cv > 0.20 { "noisy" } else { "ok" }
+    .Some(SummaryMetric {
+        id: id.clone(),
+        group: group.clone(),
+        label: label.clone(),
+        unit: unit.clone(),
+        direction: direction.clone(),
+        fairness_note: fairness_note.clone(),
+        median: round_to_unit(q.p50.to_f64() / scale, unit.clone()),
+        min: round_to_unit(q.min.to_f64() / scale, unit.clone()),
+        max: round_to_unit(q.max.to_f64() / scale, unit.clone()),
+        cv,
+        n,
+        stability,
+    })
+}
+
+/// Single-observation metric (n = 1, CV = 0), e.g. throughput window or errors_total.
+pub fn summarize_single_metric(
+    id: str,
+    group: str,
+    label: str,
+    unit: str,
+    direction: str,
+    fairness_note: str,
+    value: f64,
+) -> SummaryMetric {
+    let rounded: f64 = round_to_unit(value, unit.clone())
+    SummaryMetric {
+        id: id.clone(),
+        group: group.clone(),
+        label: label.clone(),
+        unit: unit.clone(),
+        direction: direction.clone(),
+        fairness_note: fairness_note.clone(),
+        median: rounded,
+        min: rounded,
+        max: rounded,
+        cv: 0.0,
+        n: 1u64,
+        stability: "ok".clone(),
+    }
+}
+
+/// Rounds values sensibly per unit: milliseconds/rates to 0.01, bytes/KiB/count to integers.
+pub fn round_to_unit(value: f64, unit: str) -> f64 {
+    if unit == "ms" || unit == "req/s" || unit == "percent" {
+        round_decimals(value, 2u64)
+    } else {
+        round_decimals(value, 0u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON parsing helpers
+// ---------------------------------------------------------------------------
+
+/// Parses JSON text, mapping parse failures to a `Lifecycle` BenchError.
+pub fn parse_json_text(text: str, label: str) -> Result<std.json.Value, BenchError> {
+    let parsed = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err(BenchError.new(.Lifecycle, "${label} is not valid JSON")),
+    }
+    .Ok(parsed)
+}
+
+priv fn bg_json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(field) => .Some(field.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn bg_json_obj_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match bg_json_field(v, key.clone()) {
+        .Some(f) => {
+            if f.is_object() {
+                .Some(f)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn bg_json_opt_str(v: std.json.Value, key: str) -> Option<str> {
+    match bg_json_field(v, key.clone()) {
+        .Some(f) => match f.as_str() {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn bg_json_opt_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match bg_json_field(v, key.clone()) {
+        .Some(f) => f.as_u64(),
+        .None => .None,
+    }
+}
+
+priv fn bg_json_opt_f64(v: std.json.Value, key: str) -> Option<f64> {
+    match bg_json_field(v, key.clone()) {
+        .Some(f) => f.as_f64(),
+        .None => .None,
+    }
+}
+
+priv fn bg_json_u64_field(v: std.json.Value, key: str) -> u64 {
+    bg_json_opt_u64(v, key.clone()) ?? 0u64
+}
+
+priv fn bg_json_str_field(v: std.json.Value, key: str) -> Option<str> {
+    bg_json_opt_str(v, key.clone())
+}
+
+priv fn bg_json_array(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(arr) = bg_json_field(v, key) else {
+        return out
+    }
+    let n: u64 = arr.len()
+    let i: u64 = 0u64
+    while i < n {
+        match arr.at_view(i) {
+            .Some(item) => out.push(item.to_owned()),
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn bg_json_u64_array(v: std.json.Value, key: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for item in bg_json_array(v, key) {
+        match item.as_u64() {
+            .Some(n) => out.push(n),
+            .None => {}
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Raw run -> schema v2 summary
+// ---------------------------------------------------------------------------
+
+priv fn result_scenario_matches(r: std.json.Value, scenario: str) -> bool {
+    match bg_json_str_field(r, "scenario") {
+        .Some(s) => s == scenario,
+        .None => false,
+    }
+}
+
+priv fn result_target_is_zerodeck(r: std.json.Value) -> bool {
+    match bg_json_str_field(r, "target") {
+        .Some(t) => t == "zerodeck",
+        .None => false,
+    }
+}
+
+priv fn find_scenario_result(results: std.json.Value, scenario: str) -> Option<std.json.Value> {
+    for r in bg_json_array(results, "results") {
+        if result_target_is_zerodeck(r.clone()) && result_scenario_matches(r.clone(), scenario) {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+priv fn result_raw(r: std.json.Value) -> std.json.Value {
+    match bg_json_obj_field(r, "raw") {
+        .Some(raw) => raw,
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn infer_protocol_version(results: std.json.Value) -> u64 {
+    match find_scenario_result(results.clone(), "startup") {
+        .Some(r) => {
+            let raw = result_raw(r)
+            if bg_json_u64_array(raw, "startup_ns").len() == 9u64 {
+                2u64
+            } else {
+                1u64
+            }
+        }
+        .None => 1u64,
+    }
+}
+
+priv fn infer_probe_label(results: std.json.Value) -> str {
+    match find_scenario_result(results.clone(), "startup") {
+        .Some(r) => {
+            let raw = result_raw(r)
+            let phases = bg_json_array(raw, "startup_phases")
+            if phases.len() == 0u64 {
+                return "full-v1".clone()
+            }
+            let first = phases[0u64].clone()
+            let healthz: u64 = bg_json_u64_field(first.clone(), "healthz_ns")
+            let readyz: u64 = bg_json_u64_field(first.clone(), "readyz_ns")
+            if healthz > 0u64 || readyz > 0u64 {
+                "full-v1".clone()
+            } else {
+                "common-v1".clone()
+            }
+        }
+        .None => "full-v1".clone(),
+    }
+}
+
+priv fn sum_error_counts(raw: std.json.Value) -> u64 {
+    let total: u64 = 0u64
+    for entry in bg_json_array(raw, "error_counts") {
+        total = total + bg_json_u64_field(entry, "count")
+    }
+    total
+}
+
+priv fn complete_pss_samples(idle_raw: std.json.Value) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for point in bg_json_array(idle_raw, "pss_samples") {
+        let complete: bool = match bg_json_field(point.clone(), "complete") {
+            .Some(v) => v.as_bool() ?? false,
+            .None => false,
+        }
+        if complete {
+            out.push(bg_json_u64_field(point, "total_kib"))
+        }
+    }
+    out
+}
+
+/// Pure builder for a schema v2 summary from raw `environment.json` and `results.json` text.
+/// `protocol_override`/`probe_override`/`runner_class_override` let fresh gate runs record exact
+/// metadata; when `None`, protocol/probe are inferred from the raw startup samples and the runner
+/// class defaults to the host CPU class.
+pub fn build_summary_from_raw(
+    env_text: str,
+    results_text: str,
+    protocol_override: Option<ProtocolVersion>,
+    probe_override: Option<ProbeKind>,
+    runner_class_override: Option<str>,
+) -> Result<BenchmarkSummary, BenchError> {
+    let env = parse_json_text(env_text, "environment.json")?
+    let results = parse_json_text(results_text, "results.json")?
+
+    let protocol_version: u64 = match protocol_override {
+        .Some(p) => ProtocolVersion.as_u64(p),
+        .None => infer_protocol_version(results.clone()),
+    }
+    let probe_label: str = match probe_override {
+        .Some(p) => ProbeKind.schema_label(p),
+        .None => infer_probe_label(results.clone()),
+    }
+
+    let host = match bg_json_obj_field(env.clone(), "host") {
+        .Some(h) => h,
+        .None => std.json.Value.Null,
+    }
+    let build = match bg_json_obj_field(env.clone(), "build") {
+        .Some(b) => b,
+        .None => std.json.Value.Null,
+    }
+    let toolchain = match bg_json_obj_field(env.clone(), "toolchain") {
+        .Some(t) => t,
+        .None => std.json.Value.Null,
+    }
+    let cpus: Option<u64> = bg_json_opt_u64(host.clone(), "cpus")
+    let runner_class: str = match runner_class_override {
+        .Some(rc) => rc.clone(),
+        .None => match cpus {
+            .Some(n) => "shared-${n}vcpu",
+            .None => "unknown".clone(),
+        },
+    }
+
+    let metrics: Vec<SummaryMetric> = []
+
+    // binary size from the measured daemon recorded in environment.json.
+    match bg_json_opt_u64(build.clone(), "binary_size_bytes") {
+        .Some(bytes) => {
+            metrics.push(summarize_single_metric(
+                "binary_bytes".clone(),
+                "size".clone(),
+                "daemon binary".clone(),
+                "bytes".clone(),
+                "lower_is_better".clone(),
+                "zerodeckd uses system Python for plugins; Decky PluginLoader bundles CPython via PyInstaller.".clone(),
+                bytes.to_f64(),
+            ))
+        }
+        .None => {}
+    }
+
+    // startup latency (ms).
+    let total_errors: u64 = 0u64
+    match find_scenario_result(results.clone(), "startup") {
+        .Some(r) => {
+            let raw = result_raw(r)
+            total_errors = total_errors + sum_error_counts(raw.clone())
+            let samples = bg_json_u64_array(raw, "startup_ns")
+            match summarize_samples_metric(
+                "startup_ms_p50".clone(),
+                "timing".clone(),
+                "cold start to ready (median)".clone(),
+                "ms".clone(),
+                "lower_is_better".clone(),
+                "".clone(),
+                samples,
+                1_000_000.0,
+            ) {
+                .Some(m) => metrics.push(m),
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+
+    // idle PSS (KiB) from complete samples.
+    match find_scenario_result(results.clone(), "idle") {
+        .Some(r) => {
+            let raw = result_raw(r)
+            total_errors = total_errors + sum_error_counts(raw.clone())
+            let pss = complete_pss_samples(raw)
+            match summarize_samples_metric(
+                "pss_kib_p50".clone(),
+                "memory".clone(),
+                "idle PSS (median)".clone(),
+                "KiB".clone(),
+                "lower_is_better".clone(),
+                "".clone(),
+                pss.clone(),
+                1.0,
+            ) {
+                .Some(m) => metrics.push(m),
+                .None => {}
+            }
+            match summarize_u64(pss) {
+                .Some(q) => {
+                    metrics.push(summarize_single_metric(
+                        "pss_kib_max".clone(),
+                        "memory".clone(),
+                        "idle PSS (max)".clone(),
+                        "KiB".clone(),
+                        "lower_is_better".clone(),
+                        "".clone(),
+                        q.max.to_f64(),
+                    ))
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+
+    // RPC latency and throughput.
+    match find_scenario_result(results.clone(), "rpc") {
+        .Some(r) => {
+            let raw = result_raw(r)
+            total_errors = total_errors + sum_error_counts(raw.clone())
+            let ping = bg_json_u64_array(raw.clone(), "ping_ns")
+            match summarize_samples_metric(
+                "ping_ms_p50".clone(),
+                "rpc".clone(),
+                "utilities/ping latency (median)".clone(),
+                "ms".clone(),
+                "lower_is_better".clone(),
+                "".clone(),
+                ping,
+                1_000_000.0,
+            ) {
+                .Some(m) => metrics.push(m),
+                .None => {}
+            }
+            let echo = bg_json_u64_array(raw.clone(), "echo_ns")
+            match summarize_samples_metric(
+                "echo_ms_p50".clone(),
+                "rpc".clone(),
+                "echo plugin latency (median)".clone(),
+                "ms".clone(),
+                "lower_is_better".clone(),
+                "".clone(),
+                echo,
+                1_000_000.0,
+            ) {
+                .Some(m) => metrics.push(m),
+                .None => {}
+            }
+            let pipeline = bg_json_u64_array(raw.clone(), "pipeline_echo_ns")
+            match summarize_samples_metric(
+                "pipeline_echo_ms_p50".clone(),
+                "rpc".clone(),
+                "pipelined echo latency (median)".clone(),
+                "ms".clone(),
+                "lower_is_better".clone(),
+                "".clone(),
+                pipeline,
+                1_000_000.0,
+            ) {
+                .Some(m) => metrics.push(m),
+                .None => {}
+            }
+            let window_ns: u64 = bg_json_u64_field(raw.clone(), "pipeline_window_ns")
+            let successes: u64 = bg_json_u64_field(raw.clone(), "pipeline_successes")
+            if window_ns > 0u64 {
+                let secs: f64 = window_ns.to_f64() / 1_000_000_000.0
+                let rps: f64 = successes.to_f64() / secs
+                metrics.push(summarize_single_metric(
+                    "throughput_rps".clone(),
+                    "rpc".clone(),
+                    "pipelined echo throughput".clone(),
+                    "req/s".clone(),
+                    "higher_is_better".clone(),
+                    "".clone(),
+                    rps,
+                ))
+            }
+            let pipeline_errors: u64 = bg_json_u64_field(raw, "pipeline_errors")
+            metrics.push(summarize_single_metric(
+                "pipeline_errors".clone(),
+                "errors".clone(),
+                "pipeline errors".clone(),
+                "count".clone(),
+                "lower_is_better".clone(),
+                "".clone(),
+                pipeline_errors.to_f64(),
+            ))
+        }
+        .None => {}
+    }
+
+    // errors_total is always emitted when a results document was supplied.
+    metrics.push(summarize_single_metric(
+        "errors_total".clone(),
+        "errors".clone(),
+        "total scenario errors".clone(),
+        "count".clone(),
+        "lower_is_better".clone(),
+        "".clone(),
+        total_errors.to_f64(),
+    ))
+
+    .Ok(BenchmarkSummary {
+        schema_version: SUMMARY_SCHEMA_VERSION,
+        protocol_version,
+        probe: probe_label,
+        commit: bg_json_opt_str(build.clone(), "commit"),
+        date: bg_json_str_field(env.clone(), "created_at") ?? "".clone(),
+        measurement_tier: SUMMARY_MEASUREMENT_TIER.clone(),
+        runner_class,
+        runner_os: bg_json_opt_str(host.clone(), "os"),
+        runner_kernel: bg_json_opt_str(host.clone(), "kernel"),
+        runner_arch: bg_json_opt_str(host.clone(), "arch"),
+        runner_cpus: cpus,
+        runner_mem_total_kib: bg_json_opt_u64(host, "mem_total_kib"),
+        zerodeck_version: bg_json_opt_str(toolchain.clone(), "zerodeck_version"),
+        blood_version: bg_json_opt_str(toolchain.clone(), "blood_version"),
+        build_flags: SUMMARY_BUILD_FLAGS.clone(),
+        metrics,
+    })
+}
+
+/// Resolves an explicit runner class override from environment (`ZERODECK_BENCH_RUNNER_CLASS`,
+/// then `github-ubuntu-latest` in GitHub Actions); `None` lets the caller derive `shared-<n>vcpu`.
+pub fn runner_class_env_override() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("ZERODECK_BENCH_RUNNER_CLASS") {
+        .Some(v) => return .Some(std.text.trim(v)),
+        .None => {}
+    }
+    match std.sys.Env.var("GITHUB_ACTIONS") {
+        .Some(v) => {
+            if v == "true" {
+                return .Some("github-ubuntu-latest".clone())
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Summary JSON rendering (deterministic field order)
+// ---------------------------------------------------------------------------
+
+priv fn write_metric_stat_number(mut w: std.json.Writer, value: f64, unit: str) {
+    if unit == "bytes" || unit == "KiB" || unit == "count" {
+        let n: i64 = (value + 0.5).to_i64()
+        if n < 0i64 {
+            w.i64(n)
+        } else {
+            w.u64(n.to_u64())
+        }
+    } else {
+        w.f64(value)
+    }
+}
+
+priv fn write_summary_metric(mut w: std.json.Writer, m: SummaryMetric) {
+    w.begin_object()
+    w.key("id")
+    w.str(m.id.clone())
+    w.key("group")
+    w.str(m.group.clone())
+    w.key("label")
+    w.str(m.label.clone())
+    w.key("unit")
+    w.str(m.unit.clone())
+    w.key("direction")
+    w.str(m.direction.clone())
+    w.key("fairness_note")
+    w.str(m.fairness_note.clone())
+    w.key("median")
+    write_metric_stat_number(mut w, m.median, m.unit.clone())
+    w.key("min")
+    write_metric_stat_number(mut w, m.min, m.unit.clone())
+    w.key("max")
+    write_metric_stat_number(mut w, m.max, m.unit.clone())
+    w.key("cv")
+    w.f64(m.cv)
+    w.key("n")
+    w.u64(m.n)
+    w.key("stability")
+    w.str(m.stability.clone())
+    w.key("zerodeck")
+    w.begin_object()
+    w.key("median")
+    write_metric_stat_number(mut w, m.median, m.unit.clone())
+    w.key("min")
+    write_metric_stat_number(mut w, m.min, m.unit.clone())
+    w.key("max")
+    write_metric_stat_number(mut w, m.max, m.unit.clone())
+    w.key("cv")
+    w.f64(m.cv)
+    w.key("n")
+    w.u64(m.n)
+    w.key("stability")
+    w.str(m.stability)
+    w.end_object()
+    w.end_object()
+}
+
+/// Renders a `BenchmarkSummary` as deterministic pretty JSON with a trailing newline.
+pub fn render_summary_json(s: BenchmarkSummary) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("schema_version")
+    w.u64(s.schema_version)
+    w.key("protocol_version")
+    w.u64(s.protocol_version)
+    w.key("probe")
+    w.str(s.probe)
+    w.key("commit")
+    write_opt_str(mut w, s.commit)
+    w.key("date")
+    w.str(s.date)
+    w.key("measurement_tier")
+    w.str(s.measurement_tier)
+
+    w.key("runner")
+    w.begin_object()
+    w.key("class")
+    w.str(s.runner_class)
+    w.key("os")
+    write_opt_str(mut w, s.runner_os)
+    w.key("kernel")
+    write_opt_str(mut w, s.runner_kernel)
+    w.key("arch")
+    write_opt_str(mut w, s.runner_arch)
+    w.key("cpus")
+    write_opt_u64(mut w, s.runner_cpus)
+    w.key("mem_total_kib")
+    write_opt_u64(mut w, s.runner_mem_total_kib)
+    w.key("noise_floor_cv")
+    w.null()
+    w.end_object()
+
+    w.key("toolchain")
+    w.begin_object()
+    w.key("zerodeck_version")
+    write_opt_str(mut w, s.zerodeck_version)
+    w.key("blood_version")
+    write_opt_str(mut w, s.blood_version)
+    w.key("build_flags")
+    w.str(s.build_flags)
+    w.end_object()
+
+    w.key("rivals")
+    w.begin_array()
+    w.end_array()
+
+    w.key("metrics")
+    w.begin_array()
+    let i: u64 = 0u64
+    while i < s.metrics.len() {
+        write_summary_metric(mut w, s.metrics[i].clone())
+        i = i + 1u64
+    }
+    w.end_array()
+
+    w.key("not_measured_in_ci")
+    w.begin_array()
+    let list: [str; 3] = NOT_MEASURED_IN_CI
+    let j: u64 = 0u64
+    while j < list.len() {
+        w.str(list[j].clone())
+        j = j + 1u64
+    }
+    w.end_array()
+    w.end_object()
+    let compact: str = w.finish()
+    let pretty: str = try {
+        std.json.format_pretty(compact.clone())?
+    } catch {
+        _ => compact.clone(),
+    }
+    "${pretty}\n"
+}
+
+// ---------------------------------------------------------------------------
+// File I/O for summarize
+// ---------------------------------------------------------------------------
+
+priv fn read_text_or_error(path: str, label: str) -> Result<str, BenchError> needs { std.sys.Fs } {
+    let res = try {
+        .Ok(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(BenchError.new(.Lifecycle, "cannot read ${label} ${path}: ${kind}")),
+        std.Malformed { .. } => return .Err(BenchError.new(.Lifecycle, "cannot read ${label} ${path}: not valid UTF-8")),
+    }
+    res
+}
+
+priv fn path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let meta_res = try {
+        std.sys.Fs.lstat(path.clone())?
+    } catch {
+        _ => return false,
+    }
+    meta_res.kind is .Dir
+}
+
+/// Resolves a raw input path (run directory or `results.json`) into `(env_text, results_text)`.
+pub fn read_raw_input(input: str) -> Result<(str, str), BenchError> needs { std.sys.Fs } {
+    if input.len == 0u64 || std.text.trim(input.clone()).len == 0u64 {
+        return .Err(BenchError.new(.Usage, "summarize --input must be non-empty"))
+    }
+    let env_path: str = if path_is_dir(input.clone()) {
+        path_join(input.clone(), "environment.json".clone())
+    } else {
+        let parent: str = match path_parent_str(input.clone()) {
+            .Some(p) => p,
+            .None => ".".clone(),
+        }
+        path_join(parent, "environment.json".clone())
+    }
+    let env_text: str = read_text_or_error(env_path, "environment.json")?
+    let results_path: str = if path_is_dir(input.clone()) {
+        path_join(input.clone(), "results.json".clone())
+    } else {
+        input.clone()
+    }
+    let results_text: str = read_text_or_error(results_path, "results.json")?
+    .Ok((env_text, results_text))
+}
+
+/// Summarizes a raw run path and atomically writes the schema v2 JSON to `out`.
+pub fn summarize_to_file(
+    input: str,
+    out: str,
+    protocol_override: Option<ProtocolVersion>,
+    probe_override: Option<ProbeKind>,
+    runner_class_override: Option<str>,
+) -> Result<BenchmarkSummary, BenchError> needs { std.sys.Fs, std.sys.Env } {
+    let (env_text, results_text) = read_raw_input(input)?
+    let runner_override: Option<str> = match runner_class_override {
+        .Some(v) => .Some(v.clone()),
+        .None => runner_class_env_override(),
+    }
+    let summary: BenchmarkSummary = build_summary_from_raw(env_text, results_text, protocol_override, probe_override, runner_override)?
+    let json: str = render_summary_json(summary.clone())
+    write_summary_file(out, json)?
+    .Ok(summary)
+}
+
+/// Creates the parent directory (when needed) and atomically writes `text` with mode 0644.
+pub fn write_summary_file(out: str, text: str) -> Result<(), BenchError> needs { std.sys.Fs } {
+    if out.len == 0u64 || std.text.trim(out.clone()).len == 0u64 {
+        return .Err(BenchError.new(.Usage, "output path must be non-empty"))
+    }
+    let parent_opt: Option<str> = path_parent_str(out.clone())
+    match parent_opt {
+        .Some(parent) => {
+            let parent_trim: str = std.text.trim(parent.clone())
+            if parent_trim.len > 0u64 && parent_trim != "." {
+                try {
+                    std.sys.Fs.make_dir_all(parent)?
+                } catch {
+                    err => return .Err(BenchError.new(.Lifecycle, "cannot create output directory ${parent}: ${err.kind}")),
+                }
+            }
+        }
+        .None => {}
+    }
+    write_report_file(out, text, WRITE_MODE_RESULT)
+}

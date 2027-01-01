@@ -424,6 +424,9 @@ test "search dialog markup and hashed lazy script asset are emitted" {
         assert docs_index.contains("data-zd-search-results")
         assert docs_index.contains("role=\"listbox\"")
         assert docs_index.contains("<script>(function(){var loaded=false;")
+        assert docs_index.contains("addEventListener('cancel'")
+        assert docs_index.contains("e.shiftKey")
+        assert docs_index.contains("s.onerror=function(){fail(d)}")
 
         let script_url: str = find_search_script_url(docs_index.clone()) ?? "".clone()
         assert script_url.starts_with("/zerodeck/assets/search.")
@@ -672,7 +675,7 @@ test "real docs render every meta.json page, rewritten links, sitemap, llms and 
         assert search_script.contains("baseUrl: \"/zerodeck/\"")
         assert search_script.contains("pagefind.options")
         assert search_script.contains("ArrowDown")
-        assert search_script.contains("Escape")
+        assert search_script.contains("data-zd-search-ready")
         assert index_html.contains("data-pagefind-body")
 
         // All six shared docs/assets files are copied with content hashes.

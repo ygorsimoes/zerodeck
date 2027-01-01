@@ -1,6 +1,6 @@
 # 0026 — Keep the modern web stack for `website/` (`EXT-16` / `EXT-19`)
 
-- **Status:** Superseded by 0027
+- **Status:** Superseded by [0028](0028-blood-web-docs-site.md)
 - **Date:** 2026-12-31
 - **Area:** Documentation website and CI
 

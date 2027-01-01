@@ -508,10 +508,10 @@ export class PluginLoader {
     const desired = this.summaries.get(summary.name);
     return Boolean(
       desired &&
-        isLoadable(desired) &&
-        desired.version === summary.version &&
-        desired.load_type === summary.load_type &&
-        desired.revision === summary.revision,
+      isLoadable(desired) &&
+      desired.version === summary.version &&
+      desired.load_type === summary.load_type &&
+      desired.revision === summary.revision,
     );
   }
 
@@ -602,7 +602,7 @@ export class PluginLoader {
     }
     // Legacy bundles are expressions evaluated by Decky's contract. Indirect eval preserves the
     // completion value of an IIFE ending in a semicolon or a sourceMappingURL comment.
-    // biome-ignore lint/security/noGlobalEval: legacy Decky plugin bundles are evaluated by contract.
+    // oxlint-disable-next-line no-eval -- legacy Decky plugin bundles are evaluated by contract.
     const evaluate = globalThis.eval;
     const factory = evaluate(
       `${source}\n//# sourceURL=decky://zerodeck/legacy_plugin/${encodeURIComponent(summary.name)}/index.js`,

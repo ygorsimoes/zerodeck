@@ -91,6 +91,12 @@ priv fn dir_has_asset(dir: str, prefix: str, suffix: str) -> bool needs { std.sy
     false
 }
 
+struct RawHtmlCase {
+    input: str,
+    forbidden: str,
+    present: str,
+}
+
 priv fn create_links_fixture(root: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
     test_write_file(root.clone(), "CONTRIBUTING.md", "# Contributing\n")?
     test_write_file(root.clone(), "SECURITY.md", "# Security\n")?
@@ -253,6 +259,111 @@ test "raw HTML blocks render sanitized markup and rewrite relative links" {
         assert !rendered.html.contains("data:text")
         assert !rendered.html.contains("onerror")
         assert !rendered.html.contains("onclick")
+    }
+}
+
+test "raw HTML sanitizer rejects obfuscated schemes, unsafe data images and escaping vectors" {
+    provide { std.sys.MemFs } {
+        let root: str = "/zc-raw-vectors"
+        create_links_fixture(root.clone())?
+        let manifest: Vec<ManifestEntry> = remark_manifest()
+        let cases: Vec<RawHtmlCase> = []
+        cases.push(RawHtmlCase {
+            input: "<p>SAFE_VB</p><a href=\"vbscript:msgbox(1)\">bad</a>".clone(),
+            forbidden: "vbscript:".clone(),
+            present: "<a>bad</a>".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<p>SAFE_CASE</p><a href=\"JaVaScRiPt:alert(1)\">bad</a>".clone(),
+            forbidden: "alert(1)".clone(),
+            present: "<p>SAFE_CASE</p>".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<p>SAFE_TAB</p><a href=\"java\tscript:alert(1)\">bad</a>".clone(),
+            forbidden: "alert(1)".clone(),
+            present: "<p>SAFE_TAB</p>".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<p>SAFE_NL</p><a href=\"java\nscript:alert(1)\">bad</a>".clone(),
+            forbidden: "alert(1)".clone(),
+            present: "<p>SAFE_NL</p>".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<p>SAFE_FILE</p><a href=\"file:///etc/passwd\">bad</a>".clone(),
+            forbidden: "file:".clone(),
+            present: "<p>SAFE_FILE</p>".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<p>SAFE_SVG</p><img src=\"data:image/svg+xml;base64,PHN2Zz4=\" alt=\"svg\">".clone(),
+            forbidden: "svg+xml".clone(),
+            present: "<img alt=\"svg\">".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<p>SAFE_SVG2</p><img src=\"DATA:IMAGE/SVG+XML;base64,PHN2Zz4=\" alt=\"svg2\">".clone(),
+            forbidden: "SVG+XML".clone(),
+            present: "<img alt=\"svg2\">".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<p>SAFE_UNCLOSED</p><div><span".clone(),
+            forbidden: "<span".clone(),
+            present: "&lt;span".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "SAFE_COMMENT<!-- UNTERMINATED_SECRET".clone(),
+            forbidden: "UNTERMINATED_SECRET".clone(),
+            present: "SAFE_COMMENT".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<p>SAFE_IFRAME</p><iframe src=\"x\">iframe-secret</iframe>".clone(),
+            forbidden: "iframe".clone(),
+            present: "SAFE_IFRAME".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<p>SAFE_OBJECT</p><object data=\"x\">object-secret</object>".clone(),
+            forbidden: "object".clone(),
+            present: "SAFE_OBJECT".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<p>SAFE_EMBED</p><embed src=\"x\">embed-secret</embed>".clone(),
+            forbidden: "embed".clone(),
+            present: "SAFE_EMBED".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<p>SAFE_TEMPLATE</p><template><p>template-secret</p></template>".clone(),
+            forbidden: "template".clone(),
+            present: "SAFE_TEMPLATE".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<p>SAFE_SCRIPT</p><script>script-secret".clone(),
+            forbidden: "script-secret".clone(),
+            present: "SAFE_SCRIPT".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<p>SAFE_STYLE</p><div style=\"background:url(javascript:alert(1))\">ok</div>".clone(),
+            forbidden: "style".clone(),
+            present: "<div>ok</div>".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<div title='say \"hi\" <bad> & ok'>SAFE_ATTR</div>".clone(),
+            forbidden: "<bad>".clone(),
+            present: "title=\"say &quot;hi&quot; &lt;bad&gt; &amp; ok\"".clone(),
+        })
+        cases.push(RawHtmlCase {
+            input: "<div title=\"&#x3c;script&#x3e;\">SAFE_ENTITY</div>".clone(),
+            forbidden: "<script".clone(),
+            present: "title=\"&amp;#x3c;script&amp;#x3e;\"".clone(),
+        })
+        for case in cases {
+            let html: str = rewrite_raw_html(
+                case.input.clone(),
+                "docs/README.md".clone(),
+                manifest.view_of(),
+                root.clone(),
+                "/zerodeck".clone(),
+            )?
+            assert !html.contains(case.forbidden.clone())
+            assert html.contains(case.present.clone())
+        }
     }
 }
 
@@ -426,6 +537,7 @@ test "search dialog markup and hashed lazy script asset are emitted" {
         assert docs_index.contains("<script>(function(){var loaded=false;")
         assert docs_index.contains("addEventListener('cancel'")
         assert docs_index.contains("e.shiftKey")
+        assert docs_index.contains("if(e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;")
         assert docs_index.contains("s.onerror=function(){fail(d)}")
 
         let script_url: str = find_search_script_url(docs_index.clone()) ?? "".clone()
@@ -676,6 +788,9 @@ test "real docs render every meta.json page, rewritten links, sitemap, llms and 
         assert search_script.contains("pagefind.options")
         assert search_script.contains("ArrowDown")
         assert search_script.contains("data-zd-search-ready")
+        assert search_script.contains("renderedQuery")
+        assert search_script.contains("if (renderedQuery !== input.value.trim()) return false;")
+        assert search_script.contains("requestId += 1;")
         assert index_html.contains("data-pagefind-body")
 
         // All six shared docs/assets files are copied with content hashes.
@@ -704,11 +819,11 @@ test "real docs render every meta.json page, rewritten links, sitemap, llms and 
         assert css.contains("#f2f2f2")
         assert css.contains("#e2e2e2")
         assert css.contains("#8a8a8a")
-        assert css.contains("#9a9a9a")
-        assert css.contains("--zd-muted: #9a9a9a;")
+        assert css.contains("#b3b3b3")
+        assert css.contains("--zd-muted: #b3b3b3;")
         assert css.contains(".zd-title-tag")
         assert css.contains("margin-top: auto;")
-        assert css.contains("#2c2c2c")
+        assert css.contains("#242424")
         assert css.contains("#6e6e6e")
         assert css.contains("#ff4258")
         assert css.contains("#dc1f3a")

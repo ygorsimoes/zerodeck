@@ -33,7 +33,7 @@
   --zd-font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
   --zd-code-bg: #090909;
   --zd-code-fg: #f2f2f2;
-  --zd-code-border: #2c2c2c;
+  --zd-code-border: #242424;
   --zd-content-max: 72rem;
   --zd-touch: 2.75rem;
 }
@@ -45,8 +45,8 @@ html[data-theme="dark"] {
   --zd-bg-elevated: #0c0c0c;
   --zd-fg: #f2f2f2;
   --zd-body: #e2e2e2;
-  --zd-muted: #9a9a9a;
-  --zd-border: #2c2c2c;
+  --zd-muted: #b3b3b3;
+  --zd-border: #242424;
   --zd-control-border: #6e6e6e;
   --zd-accent: #ff4258;
   --zd-deep: #dc1f3a;
@@ -57,13 +57,13 @@ html[data-theme="dark"] {
   --zd-grain-opacity: 0.55;
   --zd-wash: rgba(255, 66, 88, 0.08);
   --zd-code-inline-bg: #161616;
-  --zd-code-inline-border: #2c2c2c;
-  --zd-rule: #2c2c2c;
+  --zd-code-inline-border: #242424;
+  --zd-rule: #242424;
   --zd-quote-bg: transparent;
   --zd-bench-zero: #ff4258;
   --zd-bench-rival: #8a8a8a;
   --zd-bench-track: #161616;
-  --zd-bench-loss: #9a9a9a;
+  --zd-bench-loss: #b3b3b3;
 }
 
 html[data-theme="light"] {

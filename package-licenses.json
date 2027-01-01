@@ -90,6 +90,14 @@
       "path": "pkg/semver",
       "license": "MIT"
     },
+    "syntax": {
+      "version": "0.1.0",
+      "url": "https://github.com/anomalyco/blood.git",
+      "commit": "e81cbcb1b714fe58b5f7105029795fb684385674",
+      "hash": "blake3:f5f94c345e9f548f8c70aa8db73efaa0bb5e1e73b325fb2caafeb405cf139fde",
+      "path": "pkg/syntax",
+      "license": "MIT"
+    },
     "tar": {
       "version": "0.1.0",
       "url": "https://github.com/anomalyco/blood.git",

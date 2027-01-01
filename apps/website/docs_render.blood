@@ -1,0 +1,781 @@
+/// Markdown rendering for the documentation site using `pkg/md` and `pkg/syntax`.
+namespace website
+
+/// One table-of-contents entry extracted from a rendered heading.
+pub struct TocEntry {
+    pub level: u64,
+    pub id: str,
+    pub text: str,
+}
+
+/// One rendered documentation link carrying a fragment that must be validated after all pages render.
+pub struct PageLink {
+    pub href: str,
+    pub target_slug: str,
+    pub fragment: str,
+}
+
+/// Result of rendering one documentation page.
+pub struct RenderedDoc {
+    pub html: str,
+    pub toc: Vec<TocEntry>,
+    pub ids: Vec<str>,
+    pub links: Vec<PageLink>,
+}
+
+struct ImageFrame {
+    safe: bool,
+    title: str,
+}
+
+struct AlertInfo {
+    kind: str,
+    title: str,
+    body_start: u64,
+}
+
+struct RenderState {
+    out: std.bytes.Bytes,
+    toc: Vec<TocEntry>,
+    ids: Vec<str>,
+    used_slugs: Vec<str>,
+    slug_counts: Vec<u64>,
+    links: Vec<PageLink>,
+    link_stack: Vec<bool>,
+    image_stack: Vec<ImageFrame>,
+    quote_pending: u64,
+    quote_stack: Vec<bool>,
+    current_slug: str,
+    error_message: str,
+    has_error: bool,
+}
+
+priv fn push_escaped_bytes(mut out: std.bytes.Bytes, bs: [u8]) {
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let b: u8 = bs[i]
+        if b == 38u8 {
+            out.push_str("&amp;")
+        } else if b == 60u8 {
+            out.push_str("&lt;")
+        } else if b == 62u8 {
+            out.push_str("&gt;")
+        } else if b == 34u8 {
+            out.push_str("&quot;")
+        } else if b == 39u8 {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+}
+
+priv fn push_escaped_str(mut out: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    push_escaped_bytes(mut out, bs)
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn slugify_heading(text: str) -> str {
+    let trimmed: str = text.trim().clone()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    let i: u64 = 0u64
+    while i < trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        let lower: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        let word: bool = (lower >= 48u8 && lower <= 57u8) || (lower >= 97u8 && lower <= 122u8) || lower == 95u8 || lower == 45u8
+        let space: bool = lower == 32u8 || lower == 9u8 || lower == 10u8 || lower == 13u8
+        if word {
+            out.push_byte(lower)
+        } else if space {
+            out.push_byte(45u8)
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn unique_heading_id(mut st: RenderState, base: str) -> str {
+    let slug: str = if base.len() == 0u64 { "section".clone() } else { base }
+    let found: u64 = 0u64
+    let idx: u64 = 0u64
+    while idx < st.used_slugs.len() {
+        if st.used_slugs[idx] == slug {
+            found = 1u64
+            break
+        }
+        idx += 1u64
+    }
+    if found == 0u64 {
+        st.used_slugs.push(slug.clone())
+        st.slug_counts.push(1u64)
+        return slug
+    }
+    let count: u64 = st.slug_counts[idx]
+    st.slug_counts[idx] = count + 1u64
+    "${slug}-${count}"
+}
+
+priv fn heading_plain_text(text: [u8], mut inlines: md.Inlines) -> str {
+    let buf = std.bytes.Bytes.with_capacity(text.len())
+    inlines.parse(text, |inl| {
+        match inl {
+            .Text { text: t } | .Code { text: t } | .Autolink { text: t, .. } => {
+                buf.push_bytes(t)
+            }
+            .Break { .. } => {
+                buf.push_byte(32u8)
+            }
+            _ => {}
+        }
+    })
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn tag_name(tag: md.Tag) -> str {
+    match tag {
+        .Em => "em",
+        .Strong => "strong",
+        .Del => "del",
+    }
+}
+
+priv fn rewrite_href(
+    raw: str,
+    source_path: str,
+    manifest: [ManifestEntry],
+    repo_root: str,
+    base_path: str,
+    mut st: RenderState,
+) -> str needs { std.sys.Fs } {
+    let res: Result<str, WebsiteError> = try {
+        .Ok(resolve_relative_link(raw.clone(), source_path.clone(), manifest, repo_root.clone(), base_path.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match res {
+        .Ok(value) => value,
+        .Err(err) => {
+            st.has_error = true
+            st.error_message = WebsiteError.message(err)
+            raw.clone()
+        }
+    }
+}
+
+priv fn record_link(mut st: RenderState, href: str, base_path: str) {
+    let hash: u64 = std.bytes.find_byte(href, 0u64, href.len(), 35u8)
+    if hash >= href.len() {
+        return
+    }
+    let fragment: str = href[(hash + 1u64)..href.len()].clone()
+    if fragment.len() == 0u64 {
+        return
+    }
+    let before_hash: str = href[0u64..hash].clone()
+    let query: u64 = std.bytes.find_byte(before_hash, 0u64, before_hash.len(), 63u8)
+    let before_query: str = if query < before_hash.len() {
+        before_hash[0u64..query].clone()
+    } else {
+        before_hash
+    }
+    let base: str = normalize_base(base_path.clone())
+    let docs_prefix: str = if base.len() == 0u64 { "/docs/".clone() } else { "${base}/docs/".clone() }
+    let target_slug: str = "".clone()
+    if before_query.len() == 0u64 {
+        target_slug = st.current_slug.clone()
+    } else if before_query.starts_with(docs_prefix) {
+        let rest: str = before_query[docs_prefix.len()..before_query.len()].clone()
+        while rest.ends_with("/") {
+            rest = rest[0u64..(rest.len() - 1u64)].clone()
+        }
+        if rest.ends_with(".md") {
+            return
+        }
+        target_slug = rest
+    } else {
+        return
+    }
+    st.links.push(PageLink { href: href.clone(), target_slug, fragment })
+}
+
+priv fn emit_inline(
+    inl: md.Inline,
+    mut st: RenderState,
+    source_path: str,
+    manifest: [ManifestEntry],
+    repo_root: str,
+    base_path: str,
+) needs { std.sys.Fs } {
+    let in_image: bool = st.image_stack.len() > 0u64
+    match inl {
+        .Text { text } => {
+            push_escaped_bytes(mut st.out, text)
+        }
+        .Code { text } => {
+            if in_image {
+                push_escaped_bytes(mut st.out, text)
+            } else {
+                st.out.push_str("<code>")
+                push_escaped_bytes(mut st.out, text)
+                st.out.push_str("</code>")
+            }
+        }
+        .Html { text } => {
+            push_escaped_bytes(mut st.out, text)
+        }
+        .Autolink { kind, text, safe } => {
+            let raw: str = std.text.from_utf8_lossy(text)
+            if in_image {
+                push_escaped_bytes(mut st.out, text)
+            } else {
+                let allowed: bool = safe || kind is .Email || kind is .Www
+                if allowed {
+                    let href: str = match kind {
+                        .Email => "mailto:${raw}",
+                        .Www => "http://${raw}",
+                        .Uri | .Address => raw.clone(),
+                    }
+                    st.out.push_str("<a href=\"")
+                    push_escaped_str(mut st.out, href.clone())
+                    st.out.push_str("\">")
+                    push_escaped_str(mut st.out, raw)
+                    st.out.push_str("</a>")
+                    record_link(mut st, href, base_path.clone())
+                } else {
+                    push_escaped_bytes(mut st.out, text)
+                }
+            }
+        }
+        .Open { tag } => {
+            if !in_image {
+                let name: str = tag_name(tag)
+                st.out.push_str("<${name}>")
+            }
+        }
+        .Close { tag } => {
+            if !in_image {
+                let name: str = tag_name(tag)
+                st.out.push_str("</${name}>")
+            }
+        }
+        .Link { dest, title, safe } => {
+            if in_image {
+                st.link_stack.push(false)
+            } else if !safe {
+                st.link_stack.push(false)
+            } else {
+                let raw_dest: str = std.text.from_utf8_lossy(dest)
+                let href: str = rewrite_href(raw_dest, source_path.clone(), manifest, repo_root.clone(), base_path.clone(), mut st)
+                if st.has_error {
+                    st.link_stack.push(false)
+                } else {
+                    st.out.push_str("<a href=\"")
+                    push_escaped_str(mut st.out, href.clone())
+                    st.out.push_byte(34)
+                    match title {
+                        .Some(t) => {
+                            st.out.push_str(" title=\"")
+                            push_escaped_bytes(mut st.out, t)
+                            st.out.push_byte(34)
+                        }
+                        .None => {}
+                    }
+                    st.out.push_byte(62)
+                    st.link_stack.push(true)
+                    record_link(mut st, href, base_path.clone())
+                }
+            }
+        }
+        .EndLink => {
+            let open: bool = try { st.link_stack.pop()? } catch { std.NotFound { .. } => false }
+            if open {
+                st.out.push_str("</a>")
+            }
+        }
+        .Image { dest, title, safe } => {
+            if in_image {
+                st.image_stack.push(ImageFrame { safe: false, title: "".clone() })
+            } else {
+                let raw_dest: str = std.text.from_utf8_lossy(dest)
+                let href: str = rewrite_href(raw_dest, source_path.clone(), manifest, repo_root.clone(), base_path.clone(), mut st)
+                if !safe || st.has_error {
+                    st.image_stack.push(ImageFrame { safe: false, title: "".clone() })
+                } else {
+                    st.out.push_str("<img src=\"")
+                    push_escaped_str(mut st.out, href.clone())
+                    st.out.push_str("\" alt=\"")
+                    let title_s: str = match title {
+                        .Some(t) => std.text.from_utf8_lossy(t),
+                        .None => "".clone(),
+                    }
+                    st.image_stack.push(ImageFrame { safe: true, title: title_s })
+                    record_link(mut st, href, base_path.clone())
+                }
+            }
+        }
+        .EndImage => {
+            let frame_opt: Option<ImageFrame> = try { .Some(st.image_stack.pop()?) } catch { std.NotFound { .. } => .None }
+            match frame_opt {
+                .Some(frame) => {
+                    if frame.safe {
+                        st.out.push_byte(34)
+                        if frame.title.len() > 0u64 {
+                            st.out.push_str(" title=\"")
+                            push_escaped_str(mut st.out, frame.title)
+                            st.out.push_byte(34)
+                        }
+                        st.out.push_byte(62)
+                    }
+                }
+                .None => {}
+            }
+        }
+        .Break { kind } => {
+            if in_image {
+                st.out.push_byte(32u8)
+            } else if kind is .Hard {
+                st.out.push_str("<br>\n")
+            } else {
+                st.out.push_byte(10u8)
+            }
+        }
+    }
+}
+
+priv fn emit_inlines(
+    text: [u8],
+    mut inlines: md.Inlines,
+    mut st: RenderState,
+    source_path: str,
+    manifest: [ManifestEntry],
+    repo_root: str,
+    base_path: str,
+) needs { std.sys.Fs } {
+    inlines.parse(text, |inl| {
+        emit_inline(inl, mut st, source_path.clone(), manifest, repo_root.clone(), base_path.clone())
+    })
+}
+
+priv fn flush_pending_quotes(mut st: RenderState) {
+    while st.quote_pending > 0u64 {
+        st.out.push_str("<blockquote class=\"zd-quote\">\n")
+        st.quote_stack.push(false)
+        st.quote_pending -= 1u64
+    }
+}
+
+priv fn parse_alert(text: str) -> Option<AlertInfo> {
+    if !text.starts_with("[!") {
+        return .None
+    }
+    let close: u64 = match find_sub(text.clone(), "]", 2u64) {
+        .Some(pos) => pos,
+        .None => return .None,
+    }
+    if close + 1u64 < text.len() && text.byte(close + 1u64) != 10u8 && text.byte(close + 1u64) != 13u8 {
+        return .None
+    }
+    let raw_kind: str = text[2u64..close].trim().clone()
+    let lower: str = ascii_lower_str(raw_kind)
+    let title: str = "".clone()
+    if lower == "note" {
+        title = "Note".clone()
+    } else if lower == "tip" {
+        title = "Tip".clone()
+    } else if lower == "important" {
+        title = "Important".clone()
+    } else if lower == "warning" {
+        title = "Warning".clone()
+    } else if lower == "caution" {
+        title = "Caution".clone()
+    } else {
+        return .None
+    }
+    let body_start: u64 = if close + 1u64 >= text.len() {
+        close + 1u64
+    } else if text.byte(close + 1u64) == 13u8 && close + 2u64 < text.len() && text.byte(close + 2u64) == 10u8 {
+        close + 3u64
+    } else {
+        close + 2u64
+    }
+    .Some(AlertInfo { kind: lower, title, body_start })
+}
+
+priv fn emit_paragraph(
+    batch: md.Batch,
+    text: md.Span,
+    tight: bool,
+    mut inlines: md.Inlines,
+    mut st: RenderState,
+    source_path: str,
+    manifest: [ManifestEntry],
+    repo_root: str,
+    base_path: str,
+) needs { std.sys.Fs } {
+    let raw: [u8] = text.slice(batch.text)
+    if st.quote_pending > 0u64 {
+        if st.quote_pending == 1u64 {
+            let as_str: str = std.text.from_utf8_lossy(raw)
+            match parse_alert(as_str) {
+                .Some(info) => {
+                    st.quote_pending = 0u64
+                    st.quote_stack.push(true)
+                    st.out.push_str("<div class=\"zd-alert zd-alert-${info.kind}\" role=\"note\">\n")
+                    st.out.push_str("<p class=\"zd-alert-title\">${info.title}</p>\n")
+                    if info.body_start < raw.len() {
+                        let rest: [u8] = raw[info.body_start..raw.len()]
+                        st.out.push_str("<p class=\"zd-alert-body\">")
+                        emit_inlines(rest, mut inlines, mut st, source_path.clone(), manifest, repo_root.clone(), base_path.clone())
+                        st.out.push_str("</p>\n")
+                    }
+                    return
+                }
+                .None => {}
+            }
+        }
+        flush_pending_quotes(mut st)
+    }
+    if !tight {
+        st.out.push_str("<p>")
+    }
+    emit_inlines(raw, mut inlines, mut st, source_path, manifest, repo_root, base_path)
+    if !tight {
+        st.out.push_str("</p>\n")
+    } else {
+        st.out.push_byte(10u8)
+    }
+}
+
+priv fn tone_name(tone: syntax.Tone) -> str {
+    match tone {
+        .Plain => "plain",
+        .Space => "space",
+        .Keyword => "keyword",
+        .StringLit => "string",
+        .Comment => "comment",
+        .Number => "number",
+        .Type => "type",
+        .Function => "function",
+        .Property => "property",
+        .Parameter => "parameter",
+        .Variable => "variable",
+        .Constant => "constant",
+        .Operator => "operator",
+        .Punctuation => "punctuation",
+        .Addition => "addition",
+        .Deletion => "deletion",
+        .Info => "info",
+    }
+}
+
+priv fn first_word_lower(info: str) -> str {
+    let trimmed: str = info.trim().clone()
+    let end: u64 = 0u64
+    while end < trimmed.len() {
+        let b: u8 = trimmed.byte(end)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            break
+        }
+        end += 1u64
+    }
+    ascii_lower_str(trimmed[0u64..end].clone())
+}
+
+priv fn syntax_language(lang: str) -> str {
+    let lower: str = ascii_lower_str(lang.clone())
+    if lower == "bash" || lower == "sh" || lower == "shell" {
+        "shell".clone()
+    } else if lower == "json" {
+        "json".clone()
+    } else if lower == "text" || lower == "txt" || lower == "plain" {
+        "plain".clone()
+    } else if lower.len() == 0u64 {
+        "plain".clone()
+    } else {
+        lower
+    }
+}
+
+priv fn emit_code_block(
+    info: str,
+    code: str,
+    mut st: RenderState,
+) {
+    let lang: str = first_word_lower(info.clone())
+    let text_end: u64 = if code.len() > 0u64 && code.byte(code.len() - 1u64) == 10u8 {
+        code.len() - 1u64
+    } else {
+        code.len()
+    }
+    let code_text: str = code[0u64..text_end].clone()
+    if lang == "mermaid" {
+        st.out.push_str("<pre class=\"zd-mermaid\"><code>")
+        let bs: [u8] = code_text
+        push_escaped_bytes(mut st.out, bs)
+        st.out.push_str("</code></pre>\n")
+        return
+    }
+    st.out.push_str("<pre class=\"zd-code\"")
+    if lang.len() > 0u64 {
+        st.out.push_str(" data-lang=\"")
+        push_escaped_str(mut st.out, lang.clone())
+        st.out.push_byte(34)
+    }
+    st.out.push_str("><code>")
+    let lang_name: str = syntax_language(lang.clone())
+    let lexer = syntax.start(lang_name)
+    let spans: Vec<syntax.Span> = []
+    let bs: [u8] = code_text
+    let at: u64 = 0u64
+    let first_line: bool = true
+    while true {
+        if !first_line {
+            st.out.push_byte(10u8)
+        }
+        first_line = false
+        let nl: u64 = std.bytes.find_byte(code_text, at, bs.len(), 10u8)
+        let line: str = code_text[at..nl].clone()
+        syntax.lex_line(mut lexer, line.clone(), mut spans)
+        let line_bs: [u8] = line
+        for sp in spans {
+            let seg: [u8] = line_bs[sp.start..sp.end]
+            let tone: syntax.Tone = sp.tone
+            if tone is .Plain || tone is .Space {
+                push_escaped_bytes(mut st.out, seg)
+            } else {
+                st.out.push_str("<span class=\"zd-tok zd-tok-${tone_name(tone)}\">")
+                push_escaped_bytes(mut st.out, seg)
+                st.out.push_str("</span>")
+            }
+        }
+        if nl >= bs.len() {
+            break
+        }
+        at = nl + 1u64
+        if at > bs.len() {
+            break
+        }
+    }
+    st.out.push_str("</code></pre>\n")
+}
+
+priv fn align_class(align: md.Align) -> str {
+    match align {
+        .None => "",
+        .Left => " zd-align-left",
+        .Right => " zd-align-right",
+        .Center => " zd-align-center",
+    }
+}
+
+priv fn emit_table(
+    batch: md.Batch,
+    text: md.Span,
+    layout: md.TableLayout,
+    mut inlines: md.Inlines,
+    mut st: RenderState,
+    source_path: str,
+    manifest: [ManifestEntry],
+    repo_root: str,
+    base_path: str,
+) needs { std.sys.Fs } {
+    let tbl: [u8] = text.slice(batch.text)
+    st.out.push_str("<div class=\"zd-table-wrap\"><table class=\"zd-table\">\n<thead>\n<tr>\n")
+    let c: u64 = layout.start
+    while c < layout.end {
+        let col: md.TableColumn = batch.columns[c]
+        st.out.push_str("<th class=\"zd-th${align_class(col.align)}\">")
+        inlines.parse_cell(col.cell.slice(tbl), |inl| {
+            emit_inline(inl, mut st, source_path.clone(), manifest, repo_root.clone(), base_path.clone())
+        })
+        st.out.push_str("</th>\n")
+        c += 1u64
+    }
+    st.out.push_str("</tr>\n</thead>\n<tbody>\n")
+    let at: u64 = layout.body
+    while at < tbl.len() {
+        let nl: u64 = std.bytes.find_byte(tbl, at, tbl.len(), 10u8)
+        let row: [u8] = tbl[at..nl]
+        let cells: Vec<md.Span> = []
+        md.split_table_row(row, mut cells)
+        st.out.push_str("<tr>\n")
+        let col_count: u64 = layout.end - layout.start
+        let k: u64 = 0u64
+        while k < col_count {
+            let col: md.TableColumn = batch.columns[layout.start + k]
+            st.out.push_str("<td class=\"zd-td${align_class(col.align)}\">")
+            if k < cells.len() {
+                let cell_span: md.Span = cells[k]
+                inlines.parse_cell(cell_span.slice(row), |inl| {
+                    emit_inline(inl, mut st, source_path.clone(), manifest, repo_root.clone(), base_path.clone())
+                })
+            }
+            st.out.push_str("</td>\n")
+            k += 1u64
+        }
+        st.out.push_str("</tr>\n")
+        at = if nl < tbl.len() { nl + 1u64 } else { tbl.len() }
+    }
+    st.out.push_str("</tbody>\n</table></div>\n")
+}
+
+priv fn render_batch(
+    batch: md.Batch,
+    mut inlines: md.Inlines,
+    mut st: RenderState,
+    source_path: str,
+    manifest: [ManifestEntry],
+    repo_root: str,
+    base_path: str,
+) needs { std.sys.Fs } {
+    let idx: u64 = 0u64
+    while idx < batch.events.len() {
+        let ev: md.Block = batch.events[idx]
+        match ev {
+            .Quote { count } => {
+                st.quote_pending += count
+            }
+            .EndQuote { count } => {
+                flush_pending_quotes(mut st)
+                let closed: u64 = 0u64
+                while closed < count {
+                    let is_alert: bool = try { st.quote_stack.pop()? } catch { std.NotFound { .. } => false }
+                    if is_alert {
+                        st.out.push_str("</div>\n")
+                    } else {
+                        st.out.push_str("</blockquote>\n")
+                    }
+                    closed += 1u64
+                }
+            }
+            .Heading { level, text } => {
+                flush_pending_quotes(mut st)
+                let text_bytes: [u8] = text.slice(batch.text)
+                let plain: str = heading_plain_text(text_bytes, mut inlines)
+                let id: str = unique_heading_id(mut st, slugify_heading(plain.clone()))
+                st.ids.push(id.clone())
+                if level >= 2u64 && level <= 3u64 {
+                    st.toc.push(TocEntry { level, id: id.clone(), text: plain })
+                }
+                st.out.push_str("<h${level} id=\"")
+                push_escaped_str(mut st.out, id)
+                st.out.push_str("\" class=\"zd-heading\">")
+                emit_inlines(text_bytes, mut inlines, mut st, source_path.clone(), manifest, repo_root.clone(), base_path.clone())
+                st.out.push_str("</h${level}>\n")
+            }
+            .Para { text, .. } => {
+                let tight: bool = md.is_tight_para(batch.events, idx)
+                emit_paragraph(batch, text, tight, mut inlines, mut st, source_path.clone(), manifest, repo_root.clone(), base_path.clone())
+            }
+            .Item { kind, position, task } => {
+                flush_pending_quotes(mut st)
+                match position {
+                    .First { .. } => {
+                        match kind {
+                            .Bullet => st.out.push_str("<ul class=\"zd-list\">\n"),
+                            .Ordered { start } => {
+                                if start != 1u64 {
+                                    st.out.push_str("<ol class=\"zd-list\" start=\"${start}\">\n")
+                                } else {
+                                    st.out.push_str("<ol class=\"zd-list\">\n")
+                                }
+                            }
+                        }
+                    }
+                    .Next => {}
+                }
+                st.out.push_str("<li class=\"zd-list-item\">")
+                if task is .Checked {
+                    st.out.push_str("<input class=\"zd-task\" type=\"checkbox\" disabled checked> ")
+                } else if task is .Unchecked {
+                    st.out.push_str("<input class=\"zd-task\" type=\"checkbox\" disabled> ")
+                }
+            }
+            .EndItem => {
+                st.out.push_str("</li>\n")
+            }
+            .EndList { kind, count } => {
+                let open_tag: str = if kind is .Bullet { "ul" } else { "ol" }
+                let closed: u64 = 0u64
+                while closed < count {
+                    st.out.push_str("</li>\n</${open_tag}>\n")
+                    closed += 1u64
+                }
+            }
+            .Rule => {
+                flush_pending_quotes(mut st)
+                st.out.push_str("<hr class=\"zd-rule\">\n")
+            }
+            .Code { info, text } => {
+                flush_pending_quotes(mut st)
+                let info_s: str = std.text.from_utf8_lossy(info.slice(batch.text))
+                let code_s: str = std.text.from_utf8_lossy(text.slice(batch.text))
+                emit_code_block(info_s, code_s, mut st)
+            }
+            .Raw { text } => {
+                // Raw HTML blocks are dropped like the Astro/MDX docs pipeline; doc markdown stays safe.
+                flush_pending_quotes(mut st)
+                let _ = text
+            }
+            .Table { text, layout } => {
+                flush_pending_quotes(mut st)
+                emit_table(batch, text, layout, mut inlines, mut st, source_path.clone(), manifest, repo_root.clone(), base_path.clone())
+            }
+        }
+        idx += 1u64
+    }
+}
+
+/// Renders one page's Markdown body to HTML with link rewriting, heading ids, TOC and GFM alerts.
+pub fn render_markdown(
+    markdown: str,
+    source_path: str,
+    slug: str,
+    manifest: [ManifestEntry],
+    repo_root: str,
+    base_path: str = "/zerodeck",
+) -> RenderedDoc needs { std.sys.Fs } fails { WebsiteError } {
+    let state = RenderState {
+        out: std.bytes.Bytes.with_capacity(markdown.len() * 2u64 + 128u64),
+        toc: [],
+        ids: [],
+        used_slugs: [],
+        slug_counts: [],
+        links: [],
+        link_stack: [],
+        image_stack: [],
+        quote_pending: 0u64,
+        quote_stack: [],
+        current_slug: slug.clone(),
+        error_message: "",
+        has_error: false,
+    }
+    md.parse_events(markdown, .Gfm, |batch, mut inlines| {
+        render_batch(batch, mut inlines, mut state, source_path.clone(), manifest, repo_root.clone(), base_path.clone())
+    })
+    if state.has_error {
+        fail WebsiteError.Invalid { message: state.error_message }
+    }
+    RenderedDoc {
+        html: state.out.into_str_lossy(),
+        toc: state.toc.clone(),
+        ids: state.ids.clone(),
+        links: state.links.clone(),
+    }
+}

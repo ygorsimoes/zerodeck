@@ -68,6 +68,24 @@ test "test-gate classifies skip categories" {
     assert classify_skip("missing optional frobnitz daemon") == "other"
 }
 
+test "test-gate allows only the exact optional decky bench skip reason" {
+    let allowed: std.Vec<str> = tg_defaults()
+    let sample: str = "query-v2 test scope=reaching\ndecky comparator integration launches pinned binary and probes common contract (depth 0, Direct) native\n  pass cases=1\nbench/decky_tests.blood:235: BLOOD_TEST_SKIP_V1 missing optional pinned Decky Loader v4.0.0 binary\n\nok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0\n"
+    let res: ProcessResult = tg_run_sample(sample, 0i32, false, allowed.view_of(), true)
+    assert res.exit_code == 0i32
+    assert res.unexpected.len() == 0u64
+    assert res.category_counts.other == 1u64
+    assert res.skipped[0u64].test_name == "decky comparator integration launches pinned binary and probes common contract"
+    assert res.skipped[0u64].category == "other"
+    assert tg_has_line(res.lines.view_of(), "skipped [other] decky comparator integration launches pinned binary and probes common contract: missing optional pinned Decky Loader v4.0.0 binary")
+    assert tg_has_line(res.lines.view_of(), "skip categories: other=1")
+
+    let near_miss: str = "query-v2 test scope=reaching\nbench.mystery test (depth 0, Direct) native\n  pass cases=1\nbench/decky_tests.blood:10: BLOOD_TEST_SKIP_V1 missing optional pinned Decky Loader v4.0.1 binary\n\nok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0\n"
+    let rejected: ProcessResult = tg_run_sample(near_miss, 0i32, false, allowed.view_of(), true)
+    assert rejected.exit_code == 1i32
+    assert rejected.unexpected.len() == 1u64
+}
+
 test "test-gate handles non-ASCII output around literal matches" {
     assert gg_lit_at("caf€", 0u64, "caf")
     assert gg_lit_at("caf€", 3u64, "€")

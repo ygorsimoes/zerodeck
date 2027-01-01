@@ -182,9 +182,11 @@ pub enum HelpTarget {
     Token,
 }
 
-/// Maps a help topic name (including the `tui` alias for `dashboard`) to its `HelpTarget`.
+/// Maps a help topic name (including the `tui` alias for `dashboard` and `help` itself) to its
+/// `HelpTarget`. Keep in sync with `zerodeck_spec`; `parity_tests.blood` enforces the mapping.
 pub fn HelpTarget.parse(raw: str) -> Option<HelpTarget> {
     match raw {
+        "help" => .Some(.Root),
         "qam" => .Some(.Qam),
         "status" => .Some(.Status),
         "restart" => .Some(.Restart),

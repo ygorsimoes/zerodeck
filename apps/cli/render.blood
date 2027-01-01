@@ -63,6 +63,8 @@ priv fn dynamic_delegation_options(env: EnvDefaults) -> str {
 }
 
 /// Renders help text with the resolved path defaults and the shipped defaults for other options.
+/// The root command rows and per-command `Usage:` lines are pinned copy; `parity_tests.blood`
+/// asserts every `zerodeck_spec` subcommand appears.
 priv fn help_text_with_defaults(target: HelpTarget, env: EnvDefaults) -> str {
     let common = delegation_options(env.clone())
     let common_no_sudo = dynamic_delegation_options(env.clone())

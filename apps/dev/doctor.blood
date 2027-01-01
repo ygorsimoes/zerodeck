@@ -88,11 +88,11 @@ pub fn choose_doctor_next_step(f: DoctorFacts) -> NextStep {
                 "First start the Docker daemon (or use rootless Docker)."
             }
         } else {
-            ""
+            "Then run ./scripts/dev --docker${home_arg}."
         }
         return NextStep {
-            reason: "use the pinned Docker toolchain instead of the missing host prerequisites.",
-            cmd: "./scripts/dev bootstrap --docker${home_arg}",
+            reason: "use the pinned Docker toolchain instead of the missing host prerequisites (just setup builds the pinned images once).",
+            cmd: "just setup",
             text: "",
             note,
         }
@@ -113,11 +113,11 @@ pub fn choose_doctor_next_step(f: DoctorFacts) -> NextStep {
                 "First start the Docker daemon (or use rootless Docker)."
             }
         } else {
-            ""
+            "Then run ./scripts/dev --docker${home_arg}."
         }
         return NextStep {
-            reason: "use the pinned Docker toolchain instead of the missing native host tools.",
-            cmd: "./scripts/dev bootstrap --docker${home_arg}",
+            reason: "use the pinned Docker toolchain instead of the missing native host tools (just setup builds the pinned images once).",
+            cmd: "just setup",
             text: "",
             note,
         }
@@ -367,7 +367,7 @@ pub fn run_doctor(
         } else {
             facts.images_missing = true
             warn_count = warn_count + 1u64
-            ui_row(style, "warn", "blood image", "${pins.blood_image} not built yet", "run ./scripts/dev setup or ./scripts/dev bootstrap --docker")
+            ui_row(style, "warn", "blood image", "${pins.blood_image} not built yet", "build the pinned images with just setup (or: docker build -t ${pins.blood_image} -f tools/blood/Dockerfile tools/blood)")
         }
     }
 

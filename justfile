@@ -156,9 +156,9 @@ shell:
 
 # ─── CI and maintainer lanes ─────────────────────────────────────────────────────────────────────
 
-# Run the full local CI gate: check + docs links + Python matrix + infra lint + smoke + root-only tests
+# Run the full local CI gate: check + Python matrix + infra lint + smoke + root-only tests
 [group('ci')]
-ci: check py-matrix lint-infra smoke test-privileged _docs-links
+ci: check py-matrix lint-infra smoke test-privileged
 
 # Lifecycle: installer, host transaction, recovery journal and activation Blood suites
 [group('ci')]
@@ -247,11 +247,6 @@ website: website-blood-build website-blood-serve
 [group('website')]
 website-build:
     {{ dev_web }} just _website-blood-build _website-blood-search _website-blood-check-dist
-
-# Preview the built Blood website at http://127.0.0.1:4322/zerodeck/
-[group('website')]
-website-preview:
-    just website-blood-serve
 
 # Run website unit and Playwright tests against the Blood static build
 [group('website')]

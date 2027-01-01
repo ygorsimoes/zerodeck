@@ -203,10 +203,25 @@ class RepoRulesTest(unittest.TestCase):
         result = self._run()
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_orphan_doc_rejected_and_meta_wildcard_allowed(self) -> None:
+    def test_orphan_doc_rejected_and_meta_explicit_allowed(self) -> None:
         self._write("docs/guides/orphan.md", "# Orphan\n")
         self.assert_rule(self._run(), "orphan-doc", "docs/guides/orphan.md")
+        self._write("docs/guides/meta.json", '{"title":"Guides","pages":["orphan"]}\n')
+        result = self._run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_meta_wildcard_requires_directory_readme_link(self) -> None:
         self._write("docs/guides/meta.json", '{"title":"Guides","pages":["..."]}\n')
+        self._write("docs/guides/orphan.md", "# Orphan\n")
+        self.assert_rule(self._run(), "orphan-doc", "docs/guides/orphan.md")
+        self._write("docs/guides/README.md", "# Guides\n\n[Orphan](orphan.md)\n")
+        self._write("docs/README.md", "# Docs\n\n[Guides](guides/README.md)\n")
+        result = self._run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self._write("docs/guides/meta.json", '{"title":"Guides","pages":["*"]}\n')
+        self._write("docs/guides/other.md", "# Other\n")
+        self.assert_rule(self._run(), "orphan-doc", "docs/guides/other.md")
+        self._write("docs/guides/README.md", "# Guides\n\n[Orphan](orphan.md) and [Other](other.md).\n")
         result = self._run()
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -218,11 +233,15 @@ class RepoRulesTest(unittest.TestCase):
 
     def test_debt_marker_ratchet(self) -> None:
         marker = "TO" + "DO"
-        self._write("apps/example.blood", "\n".join(f"// {marker}(x) line {i}" for i in range(3)) + "\n")
+        self._write("apps/example.blood", f"// {marker}(x) line\n")
         result = self._run()
         self.assert_rule(result, "todo-ratchet")
         self.assertIn("apps/example.blood:1", result.stderr)
-        self._write("apps/example.blood", "\n".join(f"// {marker}(x) line {i}" for i in range(2)) + "\n")
+        self._write(
+            "apps/example.blood",
+            f"// {marker}(tls_native) retired literal in a regression test\n"
+            f'assert !contains(x, "{marker}(tls_native)")\n',
+        )
         clean = self._run()
         self.assertEqual(clean.returncode, 0, clean.stderr)
 
@@ -262,6 +281,19 @@ class RepoRulesTest(unittest.TestCase):
         self._write("docs/README.md", "# Docs\n\n[Safety](guides/safety.md)\n")
         result = self._run()
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_unrelated_negation_does_not_exempt_positive_hit(self) -> None:
+        lines = [
+            "echo 'do not use' && sudo apt " + "install pkg",
+            "true; sudo pacman " + "-S pkg",
+            "Never do that. sudo apt " + "install pkg",
+            "chmod 07" + "77 script.sh # never mind",
+        ]
+        for index, line in enumerate(lines, 1):
+            with self.subTest(line=line):
+                path = self._write(f"scripts/positive-{index}.sh", line + "\n")
+                self.assert_rule(self._run(), "banned-command", f"scripts/positive-{index}.sh:1")
+                path.unlink()
 
 
 if __name__ == "__main__":

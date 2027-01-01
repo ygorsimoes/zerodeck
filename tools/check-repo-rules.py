@@ -23,18 +23,22 @@ Rules:
    `just --summary`; private `_` recipes are hidden from `--summary` and are accepted when
    `just --show <name>` succeeds.
 5. `orphan-doc`: every `docs/**/*.md` (excluding `docs/superpowers/` and `docs/README.md` itself)
-   must be linked from `docs/README.md` or listed in the `meta.json` of its own directory. A
-   `"..."` or `"*"` entry in `meta.json` lists every Markdown file in that directory.
+   must be linked from `docs/README.md`, listed explicitly in the `meta.json` of its own
+   directory, or, in a directory whose `meta.json` uses the `"..."`/`"*"` auto-include wildcard,
+   linked from that directory's `README.md`.
 6. `todo-ratchet`: the total number of debt-marker occurrences (the four marker tokens defined in
    `DEBT_MARKERS`, matched on word boundaries) under `apps/`, `packages/`, `hosts/`, `tools/`,
-   `scripts/`, `bench/` and `frontend/src/` must not exceed `TODO_CEILING`. The ceiling is a
-   ratchet: lower it when markers are removed, and never raise it without a reviewed reason.
+   `scripts/`, `bench/` and `frontend/src/` must not exceed `TODO_CEILING`. Occurrences of the
+   retired `TODO(tls_native)` literal kept in regression-test comments/strings are ignored. The
+   ceiling is a ratchet: lower it when markers are removed, and never raise it without a reviewed
+   reason.
 7. `banned-command`: contributor scripts and guides must not contain world-writable file modes or
-   system package-manager / immutable-root commands. Forbidden lines are exempted when they are
-   explicit prohibitions or warnings: `NEGATIVE_CONTEXT` matches `never`, `do not`, `don't`,
-   `does not`, `not run`, `must not`, `cannot`, `avoid`, `forbid`, `prohibit`, `warning`,
-   `assert_not_mentions`, or `not install|run|use|disable`. Matching ignores Markdown emphasis
-   (`*` and backticks) so `Do **not** run ...` is recognized.
+   system package-manager / immutable-root commands. Forbidden hits are exempted only when the
+   same sentence or shell clause is an explicit prohibition or warning: `NEGATIVE_CONTEXT`
+   matches `never`, `do not`, `don't`, `does not`, `not run`, `must not`, `cannot`, `avoid`,
+   `forbid`, `prohibit`, `warning`, `assert_not_mentions`, or `not install|run|use|disable`.
+   Matching ignores Markdown emphasis (`*` and backticks) so `Do **not** run ...` is recognized;
+   an unrelated negation in another clause or a trailing comment does not exempt a positive hit.
 
 Violations are printed as `path:line: rule: message` and exit status 1; a clean tree prints
 `check-repo-rules: ok` and exits 0.
@@ -70,7 +74,9 @@ PRUNE_DIRS = {".git", "node_modules", "__pycache__", ".blood"}
 # Broken up so this file never contains the marker tokens as standalone text.
 DEBT_MARKERS = tuple(a + b for a, b in (("TO", "DO"), ("FIX", "ME"), ("HA", "CK"), ("XX", "X")))
 DEBT_RE = re.compile(r"\b(?:" + "|".join(DEBT_MARKERS) + r")\b")
-TODO_CEILING = 2
+# Retired marker literals that remain only in regression tests and comments.
+RETIRED_DEBT_LITERALS = ("TO" + "DO(tls_native)",)
+TODO_CEILING = 0
 
 # Broken up so this file never contains the banned literal strings as source text.
 BANNED_PATTERNS: Sequence[Tuple[re.Pattern[str], str]] = (
@@ -85,6 +91,7 @@ NEGATIVE_CONTEXT = re.compile(
     r"\bwarning\b|\bassert_not_mentions\b|\bnot\s+(?:install|run|use|disable)\b)",
     re.IGNORECASE,
 )
+CLAUSE_BOUNDARY_RE = re.compile(r"&&|\|\||[;!?]|(?<!\S)#|\.(?=\s|$)")
 
 INLINE_FORBIDDEN: Sequence[Tuple[re.Pattern[str], str]] = (
     (re.compile(r"(?<![\w-])blood\s+(?:check|test|build)(?![\w-])"), "blood check/test/build"),
@@ -534,25 +541,26 @@ def _doc_links(readme: Path) -> set[Path]:
     return links
 
 
-def _listed_in_directory_meta(path: Path) -> bool:
+def _directory_meta_match(path: Path) -> str:
     meta = path.parent / "meta.json"
     if not meta.is_file():
-        return False
+        return "none"
     try:
         data = json.loads(meta.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
+        return "none"
     pages = data.get("pages") if isinstance(data, dict) else None
     if not isinstance(pages, list):
-        return False
+        return "none"
+    wildcard = False
     for entry in pages:
         if not isinstance(entry, str):
             continue
         if entry in ("...", "*"):
-            return True
-        if entry == path.stem or entry == path.name:
-            return True
-    return False
+            wildcard = True
+        elif entry == path.stem or entry == path.name:
+            return "explicit"
+    return "wildcard" if wildcard else "none"
 
 
 def check_orphan_docs(root: Path) -> List[Violation]:
@@ -563,6 +571,7 @@ def check_orphan_docs(root: Path) -> List[Violation]:
     if not readme.is_file():
         return [Violation("docs/README.md", 1, "orphan-doc", "documentation index is missing")]
     linked = _doc_links(readme)
+    directory_links: dict[Path, set[Path]] = {}
     violations: List[Violation] = []
     for path in sorted(docs.rglob("*.md")):
         if not path.is_file():
@@ -572,8 +581,20 @@ def check_orphan_docs(root: Path) -> List[Violation]:
             continue
         if path.resolve() == readme.resolve():
             continue
-        if path.resolve() in linked or _listed_in_directory_meta(path):
+        resolved = path.resolve()
+        if resolved in linked:
             continue
+        meta_match = _directory_meta_match(path)
+        if meta_match == "explicit":
+            continue
+        if meta_match == "wildcard":
+            directory_readme = path.parent / "README.md"
+            if directory_readme.is_file():
+                key = directory_readme.resolve()
+                if key not in directory_links:
+                    directory_links[key] = _doc_links(directory_readme)
+                if resolved in directory_links[key]:
+                    continue
         violations.append(
             Violation(
                 _rel(root, path),
@@ -597,7 +618,10 @@ def check_todo_ratchet(root: Path) -> List[Violation]:
                 continue
             relative = _rel(root, path)
             for number, line in enumerate(text.splitlines(), 1):
-                for match in DEBT_RE.finditer(line):
+                scan_line = line
+                for retired in RETIRED_DEBT_LITERALS:
+                    scan_line = scan_line.replace(retired, "")
+                for match in DEBT_RE.finditer(scan_line):
                     matches.append((relative, number, match.group(0)))
     if len(matches) <= TODO_CEILING:
         return []
@@ -619,6 +643,23 @@ def _normalize_for_negation(line: str) -> str:
     return line.replace("*", "").replace("`", "")
 
 
+def _clause_for_span(line: str, start: int, end: int) -> str:
+    clause_start = 0
+    for match in CLAUSE_BOUNDARY_RE.finditer(line, 0, start):
+        clause_start = match.end()
+    clause_end = len(line)
+    trailing = CLAUSE_BOUNDARY_RE.search(line, end)
+    if trailing is not None:
+        clause_end = trailing.start()
+    return line[clause_start:clause_end]
+
+
+def _has_negative_context(line: str, start: int, end: int) -> bool:
+    clause = _clause_for_span(line, start, end)
+    normalized = _normalize_for_negation(clause)
+    return bool(NEGATIVE_CONTEXT.search(clause) or NEGATIVE_CONTEXT.search(normalized))
+
+
 def check_banned_patterns(root: Path) -> List[Violation]:
     violations: List[Violation] = []
     for directory in BANNED_DIRS:
@@ -631,13 +672,14 @@ def check_banned_patterns(root: Path) -> List[Violation]:
                 continue
             relative = _rel(root, path)
             for number, line in enumerate(text.splitlines(), 1):
-                hits = [label for pattern, label in BANNED_PATTERNS if pattern.search(line)]
-                if not hits:
-                    continue
-                normalized = _normalize_for_negation(line)
-                if NEGATIVE_CONTEXT.search(line) or NEGATIVE_CONTEXT.search(normalized):
-                    continue
-                for label in hits:
+                hit_labels: List[str] = []
+                for pattern, label in BANNED_PATTERNS:
+                    for match in pattern.finditer(line):
+                        if _has_negative_context(line, match.start(), match.end()):
+                            continue
+                        hit_labels.append(label)
+                        break
+                for label in hit_labels:
                     violations.append(
                         Violation(
                             relative,

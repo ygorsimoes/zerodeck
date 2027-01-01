@@ -12,8 +12,8 @@ By default, `just` runs recipes inside pinned containers; `./scripts/dev` auto-d
 
 | Mode | How to select | Toolchain / image | Typical use |
 |---|---|---|---|
-| Docker dev (full) | Default for `just <recipe>` | `zerodeck-dev:local` (root `Dockerfile` `dev` stage, ~4.03 GB before build cache/volumes) | Full local checks (`just check`, including `docs-links`) |
-| Docker Blood-only | Default for `just check-blood` / `./scripts/dev --docker` | `zerodeck-blood-dev:0.0.30` (`tools/blood/Dockerfile`, ~1.51 GB before build cache/volumes) | Fast Blood checks, tests, builds, policy tools, release helpers |
+| Docker dev (full) | Default for `just <recipe>` | `zerodeck-dev:local` (root `Dockerfile` `dev` stage; see `docker image ls` for the current size) | Full local checks (`just check`, including `docs-links`) |
+| Docker Blood-only | Default for `just check-blood` / `./scripts/dev --docker` | `zerodeck-blood-dev:0.0.30` (`tools/blood/Dockerfile`; see `docker image ls` for the current size) | Fast Blood checks, tests, builds, policy tools, release helpers |
 | Native | `ZERODECK_NATIVE=1 just <recipe>` or `./scripts/dev --native` | Host Blood `0.0.30`, Clang >= 16, `lld`, `python3` >= 3.10, `pnpm@12.29.0` | Fastest loop when tools are installed locally |
 | Inside container | `just shell` (sets `ZERODECK_IN_CONTAINER=1`) | `zerodeck-dev:local` | Interactive shell where `just` runs natively automatically |
 | Privileged tests | `just test-privileged` (always Docker outside a container) | Compose `privileged-test` service (isolated cache volume) | Root-only privilege-drop and cwd-probe tests |
@@ -159,7 +159,7 @@ Note the difference between local workflows:
    `tools/node-toolchain.env` (`26.15.1`) and installs `pnpm@12.29.0` via its npm into user space
    (requires `--yes` non-interactively; never invokes Docker).
 4. Otherwise (Docker mode), it builds or reuses the lightweight `zerodeck-frontend-build:local`
-   image (`Dockerfile` target `frontend-build`, `~456 MB` displayed / `~115 MB` content), stages
+   image (`Dockerfile` target `frontend-build`; see `docker image ls` for its size), stages
    frontend sources into `<home>/frontend-src`, runs `/usr/local/bin/frontend-build`
    (`tools/frontend-build.sh`) with a persistent pnpm store mounted at
    `${XDG_CACHE_HOME:-$HOME/.cache}/pnpm`, copies `dist/` to the output directory, and removes the
@@ -177,6 +177,8 @@ To rebuild manually or run frontend checks:
 ```bash
 pnpm --dir frontend build   # inside `just shell` or with host pnpm@12.29.0
 just check-frontend         # knip, depcruise, oxlint, oxfmt, tsc, build, build:e2e, vitest
+just fe-knip                # Knip unused files, exports, types and dependencies only
+just fe-arch                # dependency-cruiser architecture boundaries only
 just browser-smoke          # runs in the dev container (exits 77 when Chrome is absent)
 just browser-e2e            # Playwright suite in the dev container
 ```
@@ -216,6 +218,7 @@ docker build --target runtime -t zerodeck:runtime \
   --build-arg ZERODECK_REQUIRE_BUILD_ID=1 .
 ZERODECK_EXPECTED_BUILD_ID="${ZERODECK_BUILD_ID}" just check-runtime v0.1.0  # smoke + both release archives
 just dist v0.1.0                  # release tarballs + SHA256SUMS into dist/
+just dist-managed v0.1.0          # managed generation archive + SHA256SUMS only into dist/
 ```
 
 Note that `blood lint` is advisory only on Blood `0.0.30` (exits non-zero on style advisories) and
@@ -337,6 +340,7 @@ and plugin RPCs (`loader/*`) are WebSocket routes. Direct `zerodeckd` flags (see
 ```bash
 just docs-links          # zerodeck-release docs-links check . --require README.md --require docs/README.md --require docs/guides/steamdeck.md
 just check-website       # Biome, Blood static build, Pagefind index, dist checks, unit & Playwright tests
+just test-website        # Blood static build, dist checks and tests without Biome lint
 just website-blood-build # build website/dist-blood and its Pagefind index
 just website-blood-serve # serve website/dist-blood at http://127.0.0.1:4322/zerodeck/
 just website-smoke       # Docker preview smoke: host serve binding, /zerodeck/ and /zerodeck/docs/

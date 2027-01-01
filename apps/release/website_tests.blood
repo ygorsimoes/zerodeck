@@ -1,4 +1,4 @@
-/// Unit tests for `apps/release/website.blood` (`badge`, `sync-docs`, `check-dist`) (EXT-16).
+/// Unit tests for `apps/release/website.blood` (`badge`, `check-dist`) (EXT-16).
 namespace release
 
 priv fn ws_test_write(root: str, rel: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -59,41 +59,6 @@ test "website_update_badge detects stale badge in check mode and rewrites otherw
     }
 }
 
-test "website_sync_docs mirrors allowlist, strips wrapped H1, skips blockquotes and writes manifest" {
-    provide { std.sys.MemFs } {
-        let root: str = "/zc-website-sync"
-        ws_test_write(root.clone(), "docs/README.md", "# Docs\n\n[Guide](guides/steamdeck.md)\n")?
-        ws_test_write(root.clone(), "docs/meta.json", "{\"title\":\"Documentation\"}\n")?
-        ws_test_write(root.clone(), "docs/guides/quickstart.md", "# Quickstart\n\nStart here.\n")?
-        ws_test_write(root.clone(), "docs/guides/development.md", "# Development\n\nContributor guide.\n")?
-        ws_test_write(root.clone(), "docs/guides/troubleshooting.md", "# Troubleshooting\n\nFixes.\n")?
-        ws_test_write(root.clone(), "docs/guides/steamdeck.md", "# Steam Deck\n\nBody.\n")?
-        ws_test_write(root.clone(), "docs/guides/meta.json", "{\"title\":\"Guides\"}\n")?
-        ws_test_write(root.clone(), "docs/architecture/adr/README.md", "# ADRs\n\n> **Note:** skip me.\n\nReal summary.\n")?
-        ws_test_write(root.clone(), "docs/architecture/wrapped.md", "<div align=\"center\">\n\n# Wrapped title\n\n**Pick a path.**\n\n</div>\n")?
-        ws_test_write(root.clone(), "docs/assets/logo.svg", "<svg>logo</svg>")?
-        ws_test_write(root.clone(), "SECURITY.md", "# Security\n\nSec.\n")?
-        ws_test_write(root.clone(), "CONTRIBUTING.md", "# Contributing\n\nContrib.\n")?
-        ws_test_write(root.clone(), "deploy/update/RELEASE.md", "# Release\n\nRel.\n")?
-        ws_test_write(root.clone(), "website/.generated/content/docs/stale.md", "stale")?
-
-        let res = match website_sync_docs(root.clone(), .None, .None, .None, .None) {
-            .Ok(r) => r,
-            .Err(_) => { assert false; return }
-        }
-        assert !(std.sys.Fs.exists("${root}/website/.generated/content/docs/stale.md")? is true)
-        let adr: str = std.sys.Fs.read_text("${root}/website/.generated/content/docs/architecture/adr/index.md")?
-        assert adr.starts_with("---\ntitle: \"ADRs\"\ndescription: \"Real summary.\"\n---\n\n")
-        let wrapped: str = std.sys.Fs.read_text("${root}/website/.generated/content/docs/architecture/wrapped.md")?
-        assert wrapped.starts_with("---\ntitle: \"Wrapped title\"\ndescription: \"Pick a path.\"\n---\n\n")
-        assert !wrapped.contains("# Wrapped title")
-        assert std.sys.Fs.read_text("${root}/website/public/docs/assets/logo.svg")? == "<svg>logo</svg>"
-        let manifest: str = std.sys.Fs.read_text(res.manifest_path)?
-        assert manifest.contains("\"docs/architecture/adr/README.md\"")
-        assert manifest.contains("\"generated\": \"architecture/adr/index.md\"")
-    }
-}
-
 test "website_collect_dist_issues checks prefixes, resolution and HTML fragments" {
     provide { std.sys.MemFs } {
         let dist: str = "/zc-website-dist"
@@ -113,4 +78,9 @@ test "website_collect_dist_issues checks prefixes, resolution and HTML fragments
         }
         assert bad_issues.len() == 5u64
     }
+}
+
+test "website_default_dist_dir points at website/dist-blood" {
+    assert website_default_dist_dir("/repo") == "/repo/website/dist-blood"
+    assert website_default_dist_dir(".") == "website/dist-blood"
 }

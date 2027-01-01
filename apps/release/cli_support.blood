@@ -245,7 +245,7 @@ priv const RELEASE_COMMAND_FLAGS: [[str; 2]; 31] = [
     ["cut", "--channel --operation --sha --version --tag --offline"],
     ["promote-image-aliases", "--tag --digest --image-version"],
     ["docs-links", "--require"],
-    ["website", "--repo-root --check --out-dir --manifest --public-assets --assets-src --quiet --dist"],
+    ["website", "--repo-root --check --dist"],
     ["qualify", "--dist --tag --profile --source-sha --source-ref --release-id --run-id --run-attempt --harness-sha --expected-manual-sha256 --expected-managed-sha256 --scenarios-file --scenario --completed-at --output"],
     ["verify-predicate", "--input"],
     ["provenance", "--file --tag --source-sha --source-ref --profile"],

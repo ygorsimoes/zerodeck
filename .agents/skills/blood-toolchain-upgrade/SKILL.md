@@ -26,8 +26,8 @@ step by step. This skill is a checklist and pitfall summary, not a second proced
 4. In the new image run `blood pkg update`, then `blood pkg fetch` (verify `BLOOD_OFFLINE=1
    blood pkg fetch`), and review the `package.lock` diff, including promoted direct dep pins.
 5. Run `blood rewrite --to <version> --from <old> --apply --allow-dirty` only after a dry run.
-   Rewrite notes are advisory — the 0.0.29 rehearsal had 195/200 false positives — so validate
-   against `blood check` errors instead of applying every note site.
+   Rewrite notes are advisory and include false positives, so validate against `blood check`
+   errors instead of applying every note site.
 6. Update `package-licenses.json` with `just release pin sync-licenses --force-hashes` (without
    `--force-hashes` it fails closed on changed `blake3:` hashes). Inspect every changed entry,
    its pinned origin and the `license_source` sentence.

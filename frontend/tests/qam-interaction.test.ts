@@ -445,7 +445,8 @@ test('QamApp keeps concurrent plugin busy and error state independent', async ()
     await app.selectPlugin('Alpha');
     await app.run(() => app.findButton('Enable').click());
     assert.ok(app.document.body.textContent?.includes('Working…'));
-    assert.equal(app.findButton('Enable').disabled, true);
+    assert.equal(app.findButton('Enable').disabled, false);
+    assert.equal(app.findButton('Enable').getAttribute('aria-disabled'), 'true');
     await app.run(() => {
       app.document.querySelector<HTMLButtonElement>('[aria-label="Back to plugins"]')?.click();
     });

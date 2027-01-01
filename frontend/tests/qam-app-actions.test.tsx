@@ -194,7 +194,8 @@ test('concurrent enable A and reload B keep busy and error state independent', a
       buttonByText(app.document, 'Enable').click();
     });
     assert.ok(buttonByText(app.document, 'Working…'), 'Alpha shows its pending action');
-    assert.equal(buttonByText(app.document, 'Enable').disabled, true);
+    assert.equal(buttonByText(app.document, 'Enable').disabled, false);
+    assert.equal(buttonByText(app.document, 'Enable').getAttribute('aria-disabled'), 'true');
 
     await app.run(() => {
       app.document.querySelector<HTMLButtonElement>('[aria-label="Back to plugins"]')?.click();

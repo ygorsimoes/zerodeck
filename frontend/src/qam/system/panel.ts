@@ -175,6 +175,9 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
   const warning = remoteWarning(state);
   const showAdminControls = status !== null && status.admin_authorization !== 'unavailable';
   const interactive = !props.busy && !access.operationActive && access.fresh && access.adminCapable;
+  // In-flight "Check for updates" stays focusable through `busy`; only an invalid policy disables it.
+  const checkPolicyValid =
+    access.fresh && access.compatible && access.adminCapable && !access.operationActive;
   const [exactVersion, setExactVersion] = useState('');
   const [previewPr, setPreviewPr] = useState('');
   const [previewFull, setPreviewFull] = useState(false);
@@ -184,7 +187,7 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
   // left. The preview-return control stays available.
   const channelDisabled = !interactive || previewActive;
   const disabled = !interactive;
-  const checkDisabled = !interactive || !access.canCheck;
+  const checkDisabled = !checkPolicyValid;
   // The single plan slot rejects a second plan. Keep the current plan and its command intact.
   const planDisabled = channelDisabled || planPending;
   const exactValid = /^v?[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$/.test(exactVersion.trim());
@@ -209,7 +212,7 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
   return createElement(
     'div',
     { className: 'zerodeck-qam-system', 'data-testid': 'zerodeck-system-panel' },
-    createElement('h3', null, 'ZeroDeck'),
+    createElement('h3', { id: 'zerodeck-tab-heading-system', tabIndex: -1 }, 'ZeroDeck'),
     warning
       ? createElement(
           'p',

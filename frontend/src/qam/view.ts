@@ -6,11 +6,12 @@
  * and the floating toggle.
  */
 
-import { createElement, type ReactNode } from 'react';
+import { createElement, Fragment, type ReactNode, useEffect, useRef } from 'react';
 
 import { Button, UiStyles } from '../ui/index.ts';
 import { PanelBoundary } from './boundary.ts';
 import { DiagnosticsPanel } from './diagnostics/panel.ts';
+import { focusElement } from './focus.ts';
 import type { QamSurface } from './native.ts';
 import { renderPlugins } from './plugins/panel.ts';
 import { SystemPanel } from './system/panel.ts';
@@ -276,7 +277,7 @@ function describeUpdate(update: QamUpdateStatus | null | undefined, nowMs: numbe
 
 const QAM_CSS = `
 .zerodeck-qam-toggle{position:fixed;right:16px;bottom:16px;z-index:10002;min-height:var(--zd-control-min-height,44px);background:var(--zd-color-accent,#1b6fa8);color:var(--zd-color-on-accent,#fff);border:0;border-radius:16px;padding:8px 14px;font:inherit;cursor:pointer}
-.zerodeck-qam-panel{position:fixed;right:0;top:0;bottom:0;width:360px;z-index:10001;background:#1b2838;color:#c6d4df;box-shadow:-4px 0 12px rgba(0,0,0,.5);display:flex;flex-direction:column;font:14px/1.35 sans-serif}
+.zerodeck-qam-panel{position:fixed;right:0;top:0;bottom:0;width:min(360px,100vw);max-width:100vw;z-index:10001;background:#1b2838;color:#c6d4df;box-shadow:-4px 0 12px rgba(0,0,0,.5);display:flex;flex-direction:column;font:14px/1.35 sans-serif}
 .zerodeck-qam-native .zerodeck-qam-panel{position:static;width:100%;height:100%;box-shadow:none}
 .zerodeck-qam-native-landing{display:flex;flex-direction:column;align-items:flex-start;gap:8px;padding:12px;color:#c6d4df}
 .zerodeck-qam-native-landing button{background:var(--zd-color-accent,#1b6fa8);color:var(--zd-color-on-accent,#fff);border:0;border-radius:4px;padding:6px 10px;cursor:pointer}
@@ -289,7 +290,9 @@ const QAM_CSS = `
 .zerodeck-qam-plugin-list button{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;background:#2a475e;color:#c6d4df;border:0;border-radius:4px;padding:8px;cursor:pointer;text-align:left}
 .zerodeck-qam-plugin-list button:hover{background:#32516a}
 .zerodeck-qam-plugin-state{font-size:12px;opacity:.8}
-.zerodeck-qam-content{flex:1;overflow:auto;padding:12px}
+.zerodeck-qam-content{flex:1;min-width:0;overflow:auto;padding:12px}
+.zerodeck-qam-content>*{min-width:0}
+.zerodeck-qam-heading{margin:0 0 8px;font-size:13px;text-transform:uppercase;letter-spacing:.04em;font-weight:600;opacity:.8}
 .zerodeck-qam-footer{padding:8px 12px;border-top:1px solid #2a475e;font-size:12px;opacity:.8}
 .zerodeck-qam-error{color:#ffb3b3;margin-bottom:8px}
 .zerodeck-qam-actions{display:flex;gap:8px;margin-bottom:8px;align-items:center;flex-wrap:wrap}
@@ -305,6 +308,7 @@ const QAM_CSS = `
 .zerodeck-qam-update-error{color:#ffb3b3}
 .zerodeck-qam-hint{margin:0 0 8px;opacity:.75;font-size:12px}
 .zerodeck-qam-fact{margin:2px 0;font-size:13px}
+.zerodeck-qam-command{white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%}
 `;
 
 function renderUiRoot(rootClass: string, content: ReactNode): ReactNode {
@@ -370,6 +374,44 @@ function renderSystem(props: QamViewProps): ReactNode {
   );
 }
 
+/** Finds a plugin row button by its stable `data-plugin-name` attribute. */
+function findPluginRow(panel: HTMLElement, name: string): HTMLElement | null {
+  for (const row of panel.querySelectorAll<HTMLElement>('[data-plugin-name]')) {
+    if (row.getAttribute('data-plugin-name') !== name) continue;
+    return row.querySelector<HTMLElement>('button') ?? row;
+  }
+  return null;
+}
+
+/** Focusable plugin row buttons in rendered order. */
+function pluginRowButtons(panel: HTMLElement): HTMLElement[] {
+  return [...panel.querySelectorAll<HTMLElement>('[data-plugin-name]')]
+    .map((row) => row.querySelector<HTMLElement>('button') ?? row)
+    .filter((button): button is HTMLElement => button !== null);
+}
+
+function renderTabButton(
+  id: string,
+  controls: string,
+  label: string,
+  selected: boolean,
+  onClick: () => void,
+): ReactNode {
+  return createElement(
+    'button',
+    {
+      type: 'button',
+      id,
+      className: 'zd-button zd-button--secondary',
+      role: 'tab',
+      'aria-selected': selected,
+      'aria-controls': controls,
+      onClick,
+    },
+    label,
+  );
+}
+
 /**
  * Renders the QAM panel. A closed native tab shows its landing button, while a closed overlay
  * shows the floating toggle. Plugin details and system content are isolated behind error panels.
@@ -378,10 +420,81 @@ export function QamView(props: QamViewProps): ReactNode {
   const selected = props.selected
     ? props.plugins.find((plugin) => plugin.name === props.selected)
     : undefined;
+  const selectedName = selected?.name;
   const tab: QamTab = props.tab ?? 'plugins';
   const variant: QamVariant = props.variant ?? (props.surface === 'native' ? 'native' : 'overlay');
   const rootClass =
     variant === 'native' ? 'zerodeck-qam-root zerodeck-qam-native' : 'zerodeck-qam-root';
+  const panelRef = useRef<HTMLElement | null>(null);
+  const previousOpen = useRef(props.open);
+  const previousSelected = useRef<string | undefined>(selectedName);
+  const previousTab = useRef<QamTab>(tab);
+  const previousOrder = useRef<string[]>(props.plugins.map((plugin) => plugin.name));
+
+  useEffect(() => {
+    const wasOpen = previousOpen.current;
+    const wasSelected = previousSelected.current;
+    const previousNames = previousOrder.current;
+    const nextNames = props.plugins.map((plugin) => plugin.name);
+    previousSelected.current = selectedName;
+    previousOrder.current = nextNames;
+    if (!props.open || !wasOpen || tab !== 'plugins') return;
+    const panel = panelRef.current;
+    if (!panel) return;
+    const doc = panel.ownerDocument;
+    const active = doc.activeElement as HTMLElement | null;
+    // Never pull focus away from an unrelated surface; only react when focus was in the panel or
+    // was dropped to the document body by the previous view unmounting.
+    const focusIsLocal = !active || active === doc.body || panel.contains(active);
+    if (!focusIsLocal) return;
+    if (wasSelected !== selectedName) {
+      if (selectedName !== undefined) {
+        focusElement(panel.querySelector<HTMLElement>('[aria-label="Back to plugins"]'));
+        return;
+      }
+      if (wasSelected !== undefined) {
+        const sameRow = findPluginRow(panel, wasSelected);
+        if (sameRow) {
+          focusElement(sameRow);
+          return;
+        }
+        const rows = pluginRowButtons(panel);
+        if (rows.length === 0) {
+          const empty = panel.querySelector<HTMLElement>('[data-testid="zerodeck-plugin-empty"]');
+          focusElement(empty ?? panel.querySelector<HTMLElement>('#zerodeck-plugins-heading'));
+          return;
+        }
+        const oldIndex = previousNames.indexOf(wasSelected);
+        const targetIndex = oldIndex >= 0 ? Math.min(oldIndex, rows.length - 1) : rows.length - 1;
+        focusElement(rows[targetIndex]);
+      }
+      return;
+    }
+    if (previousNames.length > 0 && nextNames.length === 0) {
+      const empty = panel.querySelector<HTMLElement>('[data-testid="zerodeck-plugin-empty"]');
+      focusElement(empty ?? panel.querySelector<HTMLElement>('#zerodeck-plugins-heading'));
+    }
+  }, [props.open, props.plugins, selectedName, tab]);
+
+  useEffect(() => {
+    const wasOpen = previousOpen.current;
+    const wasTab = previousTab.current;
+    previousTab.current = tab;
+    previousOpen.current = props.open;
+    if (!props.open || !wasOpen || wasTab === tab) return;
+    const panel = panelRef.current;
+    if (!panel) return;
+    const doc = panel.ownerDocument;
+    const active = doc.activeElement as HTMLElement | null;
+    // Explicit tab activation keeps focus on the tab control (Steam spatial navigation uses it).
+    if (active && panel.contains(active) && active.getAttribute('role') === 'tab') return;
+    const focusIsLocal = !active || active === doc.body || panel.contains(active);
+    if (!focusIsLocal) return;
+    const tabpanel = panel.querySelector<HTMLElement>(`#zerodeck-tabpanel-${tab}`);
+    const heading = tabpanel?.querySelector<HTMLElement>('h2, h3') ?? null;
+    focusElement(heading ?? tabpanel);
+  }, [props.open, tab]);
+
   if (!props.open && variant === 'native') {
     return renderUiRoot(
       rootClass,
@@ -403,6 +516,7 @@ export function QamView(props: QamViewProps): ReactNode {
       ? createElement(
           'section',
           {
+            ref: panelRef,
             id: 'zerodeck-qam-panel',
             className: 'zerodeck-qam-panel',
             'data-testid': 'zerodeck-qam-panel',
@@ -427,33 +541,30 @@ export function QamView(props: QamViewProps): ReactNode {
           createElement(
             'nav',
             { className: 'zerodeck-qam-tabs', role: 'tablist', 'aria-label': 'ZeroDeck areas' },
-            createElement(
-              Button,
-              {
-                variant: 'secondary',
-                role: 'tab',
-                'aria-selected': tab === 'plugins',
-                onClick: () => props.onOpenTab?.('plugins'),
-              },
+            renderTabButton(
+              'zerodeck-tab-plugins',
+              'zerodeck-tabpanel-plugins',
               'Plugins',
+              tab === 'plugins',
+              () => props.onOpenTab?.('plugins'),
             ),
-            createElement(
-              Button,
-              {
-                variant: 'secondary',
-                role: 'tab',
-                'aria-selected': tab === 'system',
-                onClick: () => props.onOpenTab?.('system'),
-              },
+            renderTabButton(
+              'zerodeck-tab-system',
+              'zerodeck-tabpanel-system',
               'ZeroDeck',
+              tab === 'system',
+              () => props.onOpenTab?.('system'),
             ),
           ),
           createElement(
             'div',
             {
+              id: `zerodeck-tabpanel-${tab}`,
               className: 'zerodeck-qam-content',
               role: 'tabpanel',
+              'aria-labelledby': `zerodeck-tab-${tab}`,
               'aria-label': tab === 'system' ? 'ZeroDeck' : 'Plugins',
+              tabIndex: -1,
             },
             tab === 'system'
               ? createElement(
@@ -465,7 +576,20 @@ export function QamView(props: QamViewProps): ReactNode {
                   },
                   renderSystem(props),
                 )
-              : renderPlugins(props, selected),
+              : createElement(
+                  Fragment,
+                  null,
+                  createElement(
+                    'h3',
+                    {
+                      id: 'zerodeck-plugins-heading',
+                      className: 'zerodeck-qam-heading',
+                      tabIndex: -1,
+                    },
+                    'Plugins',
+                  ),
+                  renderPlugins(props, selected),
+                ),
           ),
           props.errors.length > 0
             ? createElement(

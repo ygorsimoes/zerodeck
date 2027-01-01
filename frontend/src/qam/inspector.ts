@@ -2,7 +2,9 @@
  * Polling store for the QAM system-tab diagnostics: CEF status, health, update and installed info.
  *
  * Polls only between `start()` and `stop()` (the caller passes `open && tab === 'system'`), never
- * stacks overlapping polls, and drops late replies by generation and abort signal.
+ * stacks overlapping polls, and drops late replies by generation and abort signal. `stop()` aborts
+ * the CEF fetch immediately, while an already-started health/update RPC is allowed to settle before
+ * the next generation issues its own RPCs so the router never sees two polls overlap.
  */
 
 import { parsePluginHealthEntries, parseUpdateStatusReply } from '../protocol/validation.ts';
@@ -74,6 +76,8 @@ export class Inspector {
   private running = false;
   private generation = 0;
   private inFlight: Promise<void> | null = null;
+  private inFlightGeneration = -1;
+  private waiting: { generation: number; promise: Promise<void> } | null = null;
   private activeAbort: AbortController | null = null;
 
   constructor(options: InspectorOptions) {
@@ -98,7 +102,10 @@ export class Inspector {
     (this.timer as unknown as { unref?: () => void }).unref?.();
   }
 
-  /** Stops polling, aborts the active request and invalidates its reply; idempotent. */
+  /**
+   * Stops polling, aborts the active CEF fetch and invalidates the poll's reply; idempotent. The
+   * in-flight promise is retained until its RPCs settle so a quick restart cannot overlap them.
+   */
   stop(): void {
     this.running = false;
     if (this.timer !== null) {
@@ -108,22 +115,46 @@ export class Inspector {
     this.generation += 1;
     this.activeAbort?.abort();
     this.activeAbort = null;
-    this.inFlight = null;
   }
 
-  /** Runs one poll, sharing the active promise instead of overlapping another request. */
+  /**
+   * Runs one poll, sharing the active promise for the current generation. A poll invalidated by
+   * `stop()` is awaited until it settles before the next generation starts its own RPCs.
+   */
   refresh(): Promise<void> {
     if (!this.canPoll()) return Promise.resolve();
-    if (this.inFlight) return this.inFlight;
     const generation = this.generation;
+    if (this.inFlight) {
+      if (this.inFlightGeneration === generation) return this.inFlight;
+      if (this.waiting?.generation === generation) return this.waiting.promise;
+      const previous = this.inFlight;
+      const promise = previous
+        .catch(() => undefined)
+        .then(() => {
+          if (this.waiting?.promise === promise) this.waiting = null;
+          if (this.generation !== generation || !this.canPoll()) return;
+          return this.refresh();
+        });
+      this.waiting = { generation, promise };
+      return promise;
+    }
+    return this.startPoll(generation);
+  }
+
+  private startPoll(generation: number): Promise<void> {
+    if (generation !== this.generation || !this.canPoll()) return Promise.resolve();
     const abort = new AbortController();
     this.activeAbort = abort;
     let run: Promise<void>;
     run = this.poll(generation, abort).finally(() => {
       if (this.activeAbort === abort) this.activeAbort = null;
-      if (this.inFlight === run) this.inFlight = null;
+      if (this.inFlight === run) {
+        this.inFlight = null;
+        this.inFlightGeneration = -1;
+      }
     });
     this.inFlight = run;
+    this.inFlightGeneration = generation;
     return run;
   }
 

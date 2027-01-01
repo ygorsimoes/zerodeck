@@ -563,7 +563,6 @@ export function QamView(props: QamViewProps): ReactNode {
               className: 'zerodeck-qam-content',
               role: 'tabpanel',
               'aria-labelledby': `zerodeck-tab-${tab}`,
-              'aria-label': tab === 'system' ? 'ZeroDeck' : 'Plugins',
               tabIndex: -1,
             },
             tab === 'system'

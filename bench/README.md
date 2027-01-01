@@ -413,6 +413,8 @@ Committed on `main` are two small reviewable files:
   Any metric with CV > 20% keeps its honest median but is marked `"stability": "noisy"` so the
   gate skips its tight `+15%` comparison (the catastrophe backstop still applies).
 
+`bench/latest.json` is the committed measured comparison snapshot rendered by the static website (not a gate input): a real `quick` protocol v2 `common`-probe run of `zerodeck,decky` against the pinned Decky Loader `v4.0.0` comparator, `runner.class = local-docker`, with `commit`/`date` recording when it was measured. The website build resolves its benchmark input as `ZERODECK_BENCH_RESULTS` → `bench/latest.json` → `bench/baseline.json`; `gate` and the committed baselines/budgets keep using `bench/baseline.json` unchanged, and a build without `latest.json` (or with a `rivals: []` snapshot) still renders an honest ZeroDeck-only page without fabricating rival ratios.
+
 Deliberate update procedure (never auto-commit generated `latest.json` to `main`):
 
 1. Build release binaries and `zerodeck-bench` with the pinned toolchain (`blood build --release
@@ -669,6 +671,7 @@ targets are refused at preflight.
 | `bench/bench_gate.blood` | Schema v2 `summarize` builder/renderer (including `rivals[]` and per-metric `decky` stats) and `gate` evaluation/CLI (size, PSS, errors, CV-guarded timing) |
 | `bench/binary-size-budget.json` | Committed per-binary and total `--release --opt z` ceilings with `measured_with` |
 | `bench/baseline.json` | Committed schema v2 baseline summary (`quick` v2 common probe, `local-docker`) plus memory-only `runner_classes` baselines (`local-docker`, `github-ubuntu-latest`) |
+| `bench/latest.json` | Committed measured comparison snapshot (`quick` v2 common probe, `zerodeck,decky`, pinned Decky Loader v4.0.0, `local-docker`) rendered by the static website; not used by `gate` |
 | `bench/run.sh` | Thin bootstrap locating `.blood/bin/zerodeck-bench` or `$ZERODECK_BENCH_BIN` |
 | `bench/fixtures/echo/` | Cross-loader echo plugin fixture template |
 | `bench/*_tests.blood` | Native tests for CLI, defaults, registry, lifecycle, RPC, metrics, scenarios and reports |

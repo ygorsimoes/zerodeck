@@ -6,18 +6,33 @@ priv fn version_text() -> str {
     "zerodeck-website ${contracts.version.DECLARED_VERSION}"
 }
 
+/// Resolves the documentation revision from `GITHUB_SHA`, falling back to `unknown`.
+priv fn build_revision() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("GITHUB_SHA") {
+        .Some(value) => {
+            let trimmed: str = value.trim().clone()
+            if trimmed.len() > 0u64 { trimmed } else { "unknown".clone() }
+        }
+        .None => "unknown".clone(),
+    }
+}
+
 /// Builds the site into `out_dir` and writes the build report to stdout.
-priv fn run_build(out_dir: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let rep = build_site(out_dir)?
+priv fn run_build(out_dir: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { WebsiteError } {
+    let rep = build_site_at(".", out_dir, build_revision())?
     let text = rep.format_table()
-    let bytes = std.bytes.of_str(text)
-    std.sys.Stdio.write_out(bytes)?
+    let summary = "  pages=${rep.pages.len()}\n"
+    let bytes = std.bytes.of_str("${text}${summary}")
+    try {
+        std.sys.Stdio.write_out(bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail WebsiteError.Io { message: "failed to write build report: ${kind}" },
+    }
     true
 }
 
 /// Entry point for `zerodeck-website`: handles `--version`, parses the optional output directory
-/// argument, builds the static site, prints the build report, and exits 0 on success or 1 on an
-/// I/O failure.
+/// argument, builds the static site, prints the build report, and exits 0 on success or 1 on error.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args: Vec<str> = std.os.args()
@@ -38,7 +53,7 @@ pub fn main() -> u8 {
             let out_dir: str = if args.len() > 0u64 { args[0].clone() } else { DEFAULT_OUT_DIR.clone() }
             let ok = try { run_build(out_dir)? } catch {
                 e => {
-                    std.sys.Stdio.eprintln("zerodeck-website: ${e}")
+                    std.sys.Stdio.eprintln("zerodeck-website: ${WebsiteError.message(e)}")
                     false
                 }
             }

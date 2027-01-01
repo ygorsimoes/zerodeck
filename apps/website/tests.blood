@@ -226,6 +226,36 @@ test "remark links rewrite link, image and raw HTML destinations" {
     }
 }
 
+test "raw HTML blocks render sanitized markup and rewrite relative links" {
+    provide { std.sys.MemFs } {
+        let root: str = "/zc-raw-html"
+        create_links_fixture(root.clone())?
+        let manifest: Vec<ManifestEntry> = remark_manifest()
+        let markdown: str = "<div align=\"center\">\n\n<img src=\"assets/logo.svg\" alt=\"ZeroDeck\" width=\"88\" onerror=\"alert(1)\" />\n\n<script>alert(1)</script>\n\n<a href=\"javascript:alert(1)\">bad</a>\n\n<a href=\"../AGENTS.md\" onclick=\"alert(1)\">Agents</a>\n\n<img src=\"data:text/html;base64,AAAA\" alt=\"bad\">\n\n<img src=\"data:image/png;base64,AAAA\" alt=\"ok\">\n\nPress <kbd>Ctrl</kbd> now.\n\n</div>\n"
+        let rendered: RenderedDoc = render_markdown(
+            markdown,
+            "docs/README.md",
+            "",
+            manifest.view_of(),
+            root.clone(),
+            "/zerodeck",
+        )?
+        assert rendered.html.contains("<div align=\"center\">")
+        assert rendered.html.contains("<img src=\"/zerodeck/docs/assets/logo.svg\" alt=\"ZeroDeck\" width=\"88\">")
+        assert rendered.html.contains("<a>bad</a>")
+        assert rendered.html.contains("<a href=\"https://github.com/ygorsimoes/zerodeck/blob/main/AGENTS.md\">Agents</a>")
+        assert rendered.html.contains("<img src=\"data:image/png;base64,AAAA\" alt=\"ok\">")
+        assert rendered.html.contains("<kbd>Ctrl</kbd>")
+        assert rendered.html.contains("</div>")
+        assert !rendered.html.contains("<script")
+        assert !rendered.html.contains("alert(1)")
+        assert !rendered.html.contains("javascript:")
+        assert !rendered.html.contains("data:text")
+        assert !rendered.html.contains("onerror")
+        assert !rendered.html.contains("onclick")
+    }
+}
+
 test "build-from-main command clones main and runs the checked-in dev script" {
     provide { std.sys.SystemFs } {
         let cmd: str = build_from_main_command()
@@ -253,7 +283,7 @@ priv fn write_build_fixture(root: str, quickstart_heading: bool) -> () needs { s
     test_write_file(root.clone(), "apps/website/assets/fonts/ibm-plex-mono-700-latin.woff2", "mono700")?
     test_write_file(root.clone(), "apps/website/assets/site.css", ":root { --zd-fixture: 1; }\nbody::before { background-image: url(\"data:image/svg+xml,fixture\"); }\n")?
     test_write_file(root.clone(), "apps/website/assets/search.js", "const PAGEFIND_CONFIG = { bundlePath: \"/zerodeck/pagefind/\", baseUrl: \"/zerodeck/\", script: \"/zerodeck/pagefind/pagefind.js\" };\nasync function init() { const pagefind = await import(PAGEFIND_CONFIG.script); await pagefind.options({ basePath: PAGEFIND_CONFIG.bundlePath, baseUrl: PAGEFIND_CONFIG.baseUrl }); }\n// zd-search-result\n")?
-    test_write_file(root.clone(), "docs/README.md", "# Docs\n\n[Steam Deck guide](guides/steamdeck.md)\n")?
+    test_write_file(root.clone(), "docs/README.md", "<div align=\"center\">\n\n<img src=\"assets/logo.svg\" alt=\"ZeroDeck\" width=\"88\" />\n\n# Docs\n\n[Steam Deck guide](guides/steamdeck.md)\n\n</div>\n")?
     test_write_file(root.clone(), "docs/meta.json", "{\n  \"title\": \"Documentation\",\n  \"pages\": [\"guides\", \"architecture\", \"contributing\", \"security\", \"release\", \"...\"],\n  \"pagesIndex\": \"index\",\n  \"defaultOpen\": true\n}\n")?
     test_write_file(root.clone(), "docs/guides/meta.json", "{\n  \"title\": \"Guides\",\n  \"icon\": \"book-open\",\n  \"defaultOpen\": true,\n  \"pages\": [\"quickstart\", \"development\", \"troubleshooting\", \"steamdeck\", \"...\"]\n}\n")?
     test_write_file(root.clone(), "docs/guides/quickstart.md", if quickstart_heading {
@@ -317,6 +347,10 @@ test "fixture build renders every page, sidebar order, links, sitemap, llms, rob
         assert docs_index.contains("data-testid=\"site-revision\">rev-test</code>")
         assert !docs_index.contains("blood-tap")
         assert !docs_index.contains(" style=")
+        assert docs_index.contains("<div align=\"center\">")
+        assert docs_index.contains("alt=\"ZeroDeck\" width=\"88\"")
+        assert docs_index.contains("/zerodeck/assets/logo.")
+        assert check_emitted_asset_links(docs_index.clone(), out_dir.clone()) >= 1u64
 
         let steam: str = std.sys.Fs.read_text("${out_dir}/docs/guides/steamdeck/index.html")?
         assert steam.contains("<title>Steam Deck — ZeroDeck</title>")
@@ -533,6 +567,9 @@ test "real docs render every meta.json page, rewritten links, sitemap, llms and 
         assert index_html.contains("data-testid=\"site-revision\">testrev</code>")
         assert index_html.contains("class=\"zd-theme-toggle\"")
         assert index_html.contains("<details class=\"zd-sidebar-mobile\"")
+        assert index_html.contains("<div align=\"center\">")
+        assert index_html.contains("alt=\"ZeroDeck\" width=\"88\"")
+        assert check_emitted_asset_links(index_html.clone(), out_dir.clone()) >= 1u64
         assert !index_html.contains(" style=")
         assert !index_html.contains("blood-tap")
 

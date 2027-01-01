@@ -394,6 +394,17 @@ priv fn add_site_page(
     site.add_html(route, patched, web.build.PageOptions { in_sitemap: in_sitemap })
 }
 
+priv fn rewrite_docs_asset_urls(html: str, assets: SiteAssets) -> str {
+    let out: str = html.clone()
+    out = out.replace("${SITE_BASE_PATH}/docs/assets/logo.svg", assets.logo_url.clone())
+    out = out.replace("${SITE_BASE_PATH}/docs/assets/favicon-32x32.png", assets.favicon_url.clone())
+    out = out.replace("${SITE_BASE_PATH}/docs/assets/apple-touch-icon.png", assets.apple_url.clone())
+    out = out.replace("${SITE_BASE_PATH}/docs/assets/og-image.png", assets.og_url.clone())
+    out = out.replace("${SITE_BASE_PATH}/docs/assets/banner-dark.svg", assets.banner_dark_url.clone())
+    out = out.replace("${SITE_BASE_PATH}/docs/assets/banner-light.svg", assets.banner_light_url.clone())
+    out.clone()
+}
+
 struct PageOrder {
     key: str,
     idx: u64,
@@ -637,7 +648,7 @@ pub fn build_site_at_with_bench(
         let doc_body: str = render_doc_page_html(
             page.title.clone(),
             page.description.clone(),
-            rendered[di].html.clone(),
+            rewrite_docs_asset_urls(rendered[di].html.clone(), assets.clone()),
             sidebar_html,
             toc_html,
             markdown_href,

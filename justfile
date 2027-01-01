@@ -377,7 +377,7 @@ _qualify-release dist tag profile source_sha source_ref release_id run_id run_at
         --scenarios-file "{{ scenarios_file }}" \
         --output "{{ dist }}/release-qualification.json"
 
-# Lint the infrastructure: version pins, sysroot sync, compose, workflows (actionlint, zizmor), Dockerfile (hadolint)
+# Lint the infrastructure: version pins, sysroot sync, compose, workflows (actionlint, zizmor), Dockerfile (hadolint) and repo rules
 [group('ci')]
 lint-infra: _toolchain-sync _check-sysroot-sync
     docker compose config --quiet
@@ -387,6 +387,7 @@ lint-infra: _toolchain-sync _check-sysroot-sync
     docker run --rm -v "$PWD:/repo:ro" -w /repo {{ zizmor_image }} --offline --no-progress .
     docker run --rm -i -v "$PWD/.hadolint.yaml:/hadolint.yaml:ro" {{ hadolint_image }} \
         hadolint --config /hadolint.yaml - < Dockerfile
+    just _check-repo-rules
 
 # Clean-host diagnostics smoke: bare non-root Debian container, minimal PATH, no Blood/Docker
 [group('ci')]
@@ -922,6 +923,10 @@ _check: _blood-lint _blood-test _dto-check _blood-build _release-security-check 
 [private]
 _fmt: _deps
     pnpm exec biome format --write frontend website
+
+[private]
+_check-repo-rules:
+    {{ dev }} bash -c 'python3 tools/check-repo-rules.py && python3 tools/test-check-repo-rules.py'
 
 [private]
 _dev-smoke:

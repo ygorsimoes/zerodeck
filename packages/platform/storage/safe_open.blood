@@ -55,6 +55,11 @@ priv extern service SafeFsSys {
     fn set_umask(mask: u32) -> u32 = "zc_storage_umask";
 }
 
+/// True when an errno code is `EINTR` and the libc call should be retried.
+priv fn retry_on_eintr(code: i32) -> bool {
+    code == std.os.EINTR
+}
+
 /// Matches the C shim's rejection of empty, overlong and NUL-bearing paths with `-EINVAL`, and
 /// the libc wrappers' negative-errno convention.
 priv fn invalid_path(path: str) -> bool {
@@ -232,31 +237,59 @@ pub layer SafeFs.Live: SafeFs needs { SafeFsSys } {
 }
 
 priv fn fstat_raw_native(fd: i32, mut st: std.sys.CStat) -> i32 needs { SafeFsSys } {
-    let attempt: Result<i32, std.os.Errno> = try {
-        .Ok(SafeFsSys.fstat(fd, mut st)?)
-    } catch {
-        err => .Err(err),
+    let done: bool = false
+    let result: i32 = 0i32
+    while !done {
+        let attempt: Result<i32, std.os.Errno> = try {
+            .Ok(SafeFsSys.fstat(fd, mut st)?)
+        } catch {
+            err => .Err(err),
+        }
+        match attempt {
+            .Ok(_) => {
+                result = 0i32
+                done = true
+            }
+            .Err(err) => match err {
+                std.os.Errno { code } => {
+                    if retry_on_eintr(code) {
+                        continue
+                    }
+                    result = if code > 0i32 { 0i32 - code } else { 0i32 - std.os.EIO }
+                    done = true
+                }
+            },
+        }
     }
-    match attempt {
-        .Ok(_) => 0i32,
-        .Err(err) => match err {
-            std.os.Errno { code } => if code > 0i32 { 0i32 - code } else { 0i32 - std.os.EIO },
-        },
-    }
+    result
 }
 
 priv fn pread_raw_native(fd: i32, mut buf: [u8], offset: i64) -> i64 needs { SafeFsSys } {
-    let attempt: Result<i64, std.os.Errno> = try {
-        .Ok(SafeFsSys.pread(fd, mut buf, offset)?)
-    } catch {
-        err => .Err(err),
+    let done: bool = false
+    let result: i64 = 0i64
+    while !done {
+        let attempt: Result<i64, std.os.Errno> = try {
+            .Ok(SafeFsSys.pread(fd, mut buf, offset)?)
+        } catch {
+            err => .Err(err),
+        }
+        match attempt {
+            .Ok(n) => {
+                result = n
+                done = true
+            }
+            .Err(err) => match err {
+                std.os.Errno { code } => {
+                    if retry_on_eintr(code) {
+                        continue
+                    }
+                    result = if code > 0i32 { 0i64 - code.to_i64() } else { 0i64 - std.os.EIO.to_i64() }
+                    done = true
+                }
+            },
+        }
     }
-    match attempt {
-        .Ok(n) => n,
-        .Err(err) => match err {
-            std.os.Errno { code } => if code > 0i32 { 0i64 - code.to_i64() } else { 0i64 - std.os.EIO.to_i64() },
-        },
-    }
+    result
 }
 
 priv fn close_fd_native(fd: i32) needs { SafeFsSys } {

@@ -304,7 +304,6 @@ RUN test "${#PNPM_SHA256}" -eq 64 \
     && pnpm --version
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
 COPY frontend/package.json frontend/
-COPY website/package.json website/
 RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
     pnpm install --frozen-lockfile --filter @zerodeck/frontend...
 COPY frontend/ frontend/

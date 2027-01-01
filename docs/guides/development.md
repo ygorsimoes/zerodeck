@@ -32,7 +32,7 @@ Key environment variables:
 | `ZERODECK_DEV_PORT` | Fallback port read by `zerodeck url`/`token`/`reset-cef` when `ZERODECK_READY_URL` is unset | unset (`1337`) |
 | `SERVER_PORT` | Default loopback port for `./scripts/dev` and `zerodeckd` | `1337` |
 | `ZERODECK_PORT` | Port override for `just smoke` and `just check-runtime` | `1337` |
-| `ZERODECK_WEBSITE_PORT` | Host port for `just website` | `4321` |
+| `ZERODECK_WEBSITE_BLOOD_PORT` | Host port for `just website-blood-serve` and `just website` | `4322` |
 
 Important notes:
 
@@ -325,13 +325,16 @@ and plugin RPCs (`loader/*`) are WebSocket routes. Direct `zerodeckd` flags (see
 ## Documentation and website checks
 
 ```bash
-just docs-links      # zerodeck-release docs-links check . --require README.md --require docs/README.md --require docs/guides/steamdeck.md
-just check-website   # lint, sync-docs, Astro check, tsc, static build, unit & Playwright tests
-just website         # live Astro/Fumadocs preview at http://127.0.0.1:4321
+just docs-links          # zerodeck-release docs-links check . --require README.md --require docs/README.md --require docs/guides/steamdeck.md
+just check-website       # Biome, Blood static build, Pagefind index, dist checks, unit & Playwright tests
+just website-blood-build # build website/dist-blood and its Pagefind index
+just website-blood-serve # serve website/dist-blood at http://127.0.0.1:4322/zerodeck/
 ```
 
-`website/scripts/sync-docs.mjs` defines the explicit allowlist of canonical Markdown files copied
-into the website build (`docs/guides/quickstart.md`, `development.md`, `troubleshooting.md`, and
-`steamdeck.md` are all synced). Sidebar order is controlled by `docs/guides/meta.json` and sibling
-`meta.json` files. See [Troubleshooting: `docs-links`](troubleshooting.md#docs-links-failures-or-ignored-paths)
-for what the link checker skips.
+`apps/website/meta.blood` defines the explicit allowlist of canonical Markdown files read into the
+Blood Web build (`docs/guides/quickstart.md`, `development.md`, `troubleshooting.md`, and
+`steamdeck.md` are all included). Sidebar order is controlled by `docs/guides/meta.json` and
+sibling `meta.json` files. The pinned Pagefind binary lives in `tools/website-assets/pagefind.env`
+and is resolved by `tools/website-assets/pagefind.sh`. See
+[Troubleshooting: `docs-links`](troubleshooting.md#docs-links-failures-or-ignored-paths) for what
+the link checker skips.

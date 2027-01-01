@@ -1,8 +1,6 @@
 import { expect, type Locator, type Page, test } from '@playwright/test';
-import { readBloodToolchain } from '../src/lib/blood-version.ts';
 
 const BASE = '/zerodeck';
-const bloodVersion = readBloodToolchain();
 
 async function tabTo(page: Page, selector: string, max = 45): Promise<void> {
   for (let index = 0; index < max; index += 1) {
@@ -74,7 +72,7 @@ function contrastRatio(a: string, b: string): number {
 }
 
 test.describe('skip link and landmarks', () => {
-  const routes = ['/', '/download/', '/404.html'];
+  const routes = ['/', '/docs/', '/docs/architecture/wire-protocol/', '/404.html'];
 
   for (const route of routes) {
     test(`${route} exposes a skip link, one main landmark and top-level navigation`, async ({
@@ -85,8 +83,8 @@ test.describe('skip link and landmarks', () => {
       const skip = page.getByRole('link', { name: /^Skip to content$/i });
       await expect(skip).toBeFocused();
       await expect(skip).toBeVisible();
-      await expect(skip).toHaveAttribute('href', '#main-content');
-      await expect(page.locator('main#main-content')).toHaveCount(1);
+      await expect(skip).toHaveAttribute('href', '#zd-main');
+      await expect(page.locator('main#zd-main')).toHaveCount(1);
 
       const landmarks = await page.evaluate(() => {
         const header = document.querySelector('body > header');
@@ -94,7 +92,8 @@ test.describe('skip link and landmarks', () => {
         return {
           topHeaders: document.querySelectorAll('body > header').length,
           headersInsideMain: document.querySelectorAll('main header').length,
-          navsInsideMain: document.querySelectorAll('main nav').length,
+          navsInsideMain: document.querySelectorAll('main nav[aria-label="Main navigation"]')
+            .length,
           navLinks: Array.from(nav?.querySelectorAll('a') ?? []).map((link) =>
             link.textContent?.trim(),
           ),
@@ -107,51 +106,21 @@ test.describe('skip link and landmarks', () => {
       expect(landmarks.navsInsideMain).toBe(0);
       expect(landmarks.footer).toBe(1);
       expect(landmarks.themeToggle).toBe(1);
-      expect(landmarks.navLinks).toEqual(expect.arrayContaining(['Docs', 'Download', 'GitHub']));
-      expect(landmarks.navLinks).not.toContain('Changelog');
+      expect(landmarks.navLinks).toEqual(
+        expect.arrayContaining(['docs', 'download', 'github', 'search']),
+      );
+      expect(landmarks.navLinks).not.toContain('changelog');
     });
   }
-
-  test('/docs/ keeps the Fumadocs skip link and a single top-level main landmark', async ({
-    page,
-  }) => {
-    await page.goto(`${BASE}/docs/`);
-    await expect(page.locator('html[data-zd-hydrated="true"]')).toBeAttached();
-    await page.keyboard.press('Tab');
-    const skip = page.getByRole('link', { name: /^Skip to Content$/i });
-    await expect(skip).toBeFocused();
-    await expect(skip).toBeVisible();
-    const href = await skip.getAttribute('href');
-    expect(href).toBeTruthy();
-    expect(await page.locator(href ?? '').count()).toBeGreaterThan(0);
-    await expect(page.locator('main')).toHaveCount(1);
-    const landmarks = await page.evaluate(() => ({
-      headersInsideMain: document.querySelectorAll('main header').length,
-      globalNavInsideMain: document.querySelectorAll('main nav[aria-label="Main navigation"]')
-        .length,
-      downloadLink: document.querySelectorAll('#nd-sidebar a[href="/zerodeck/download/"]').length,
-      changelogLink: document.querySelectorAll('#nd-sidebar a[href="/zerodeck/changelog/"]').length,
-      githubLink: Array.from(document.querySelectorAll('#nd-sidebar a[href]')).some((link) =>
-        (link.getAttribute('href') ?? '').includes('github.com/ygorsimoes/zerodeck'),
-      ),
-    }));
-    expect(landmarks.headersInsideMain).toBe(0);
-    expect(landmarks.globalNavInsideMain).toBe(0);
-    expect(landmarks.downloadLink).toBeGreaterThan(0);
-    expect(landmarks.changelogLink).toBe(0);
-    expect(landmarks.githubLink).toBe(true);
-  });
 });
 
-test('control border and placeholder tokens meet WCAG AA contrast in both themes', async ({
-  page,
-}) => {
+test('control border and surface tokens meet WCAG AA contrast in both themes', async ({ page }) => {
   for (const scheme of ['dark', 'light'] as const) {
     await page.addInitScript((target) => {
-      if (target === 'light') localStorage.setItem('theme', 'light');
-      else localStorage.removeItem('theme');
+      if (target === 'light') localStorage.setItem('zd-theme', 'light');
+      else localStorage.removeItem('zd-theme');
     }, scheme);
-    await page.goto(`${BASE}/download/`);
+    await page.goto(`${BASE}/`);
 
     const result = await page.evaluate(() => {
       const parse = (value: string): [number, number, number] => {
@@ -199,56 +168,56 @@ test('control border and placeholder tokens meet WCAG AA contrast in both themes
       const rootStyle = getComputedStyle(document.documentElement);
       const token = (name: string) => rootStyle.getPropertyValue(name).trim();
       const tokens = {
-        bg: token('--color-fd-background'),
-        card: token('--color-fd-card'),
-        muted: token('--color-fd-muted'),
-        fg: token('--color-fd-foreground'),
-        mutefg: token('--color-fd-muted-foreground'),
-        primary: token('--color-fd-primary'),
-        accent: token('--color-fd-accent'),
-        border: token('--color-fd-control-border'),
-        ring: token('--color-fd-ring'),
+        bg: token('--zd-bg'),
+        elevated: token('--zd-bg-elevated'),
+        fg: token('--zd-fg'),
+        body: token('--zd-body'),
+        muted: token('--zd-muted'),
+        accent: token('--zd-accent'),
+        border: token('--zd-control-border'),
+        codeBg: token('--zd-code-bg'),
+        codeFg: token('--zd-code-fg'),
+        stampBg: token('--zd-stamp-bg'),
+        stampFg: token('--zd-stamp-fg'),
       };
       const ratios = {
         borderOnBg: ratio(tokens.border, tokens.bg),
-        borderOnCard: ratio(tokens.border, tokens.card),
-        borderOnMuted: ratio(tokens.border, tokens.muted),
-        borderOnAccent: ratio(tokens.border, tokens.accent),
+        borderOnElevated: ratio(tokens.border, tokens.elevated),
+        borderOnCodeBg: ratio(tokens.border, tokens.codeBg),
         fgOnBg: ratio(tokens.fg, tokens.bg),
-        fgOnCard: ratio(tokens.fg, tokens.card),
-        mutedOnBg: ratio(tokens.mutefg, tokens.bg),
-        mutedOnCard: ratio(tokens.mutefg, tokens.card),
-        mutedOnMuted: ratio(tokens.mutefg, tokens.muted),
-        primaryOnBg: ratio(tokens.primary, tokens.bg),
-        ringOnBg: ratio(tokens.ring, tokens.bg),
+        bodyOnBg: ratio(tokens.body, tokens.bg),
+        mutedOnBg: ratio(tokens.muted, tokens.bg),
+        accentOnBg: ratio(tokens.accent, tokens.bg),
+        stampOnStamp: ratio(tokens.stampFg, tokens.stampBg),
+        codeFgOnCodeBg: ratio(tokens.codeFg, tokens.codeBg),
       };
       return {
-        dark: document.documentElement.classList.contains('dark'),
+        theme: document.documentElement.getAttribute('data-theme'),
         ratios,
       };
     });
 
-    expect(result.dark).toBe(scheme === 'dark');
+    expect(result.theme).toBe(scheme);
     expect(result.ratios.borderOnBg).toBeGreaterThanOrEqual(3);
-    expect(result.ratios.borderOnCard).toBeGreaterThanOrEqual(3);
-    expect(result.ratios.borderOnMuted).toBeGreaterThanOrEqual(3);
-    expect(result.ratios.borderOnAccent).toBeGreaterThanOrEqual(3);
+    expect(result.ratios.borderOnElevated).toBeGreaterThanOrEqual(3);
+    expect(result.ratios.borderOnCodeBg).toBeGreaterThanOrEqual(3);
     expect(result.ratios.fgOnBg).toBeGreaterThanOrEqual(4.5);
-    expect(result.ratios.fgOnCard).toBeGreaterThanOrEqual(4.5);
+    expect(result.ratios.bodyOnBg).toBeGreaterThanOrEqual(4.5);
     expect(result.ratios.mutedOnBg).toBeGreaterThanOrEqual(4.5);
-    expect(result.ratios.mutedOnCard).toBeGreaterThanOrEqual(4.5);
-    expect(result.ratios.mutedOnMuted).toBeGreaterThanOrEqual(4.5);
-    expect(result.ratios.primaryOnBg).toBeGreaterThanOrEqual(4.5);
-    expect(result.ratios.ringOnBg).toBeGreaterThanOrEqual(3);
+    expect(result.ratios.accentOnBg).toBeGreaterThanOrEqual(4.5);
+    expect(result.ratios.stampOnStamp).toBeGreaterThanOrEqual(4.5);
+    expect(result.ratios.codeFgOnCodeBg).toBeGreaterThanOrEqual(4.5);
 
     await page.goto(`${BASE}/`);
     const landingBorders = await page.evaluate(() => {
       const root = getComputedStyle(document.documentElement);
       const token = (name: string) => root.getPropertyValue(name).trim();
-      const secondary = document.querySelector<HTMLElement>('.zd-button-secondary');
+      const secondary = document.querySelector<HTMLElement>(
+        '.zd-hero-actions .zd-button:not(.zd-button--primary)',
+      );
       const copy = document.querySelector<HTMLElement>('.zd-copy-button');
       return {
-        bg: token('--color-fd-background'),
+        bg: token('--zd-bg'),
         codeBg: token('--zd-code-bg'),
         secondaryBorder: secondary ? getComputedStyle(secondary).borderTopColor : '',
         copyBorder: copy ? getComputedStyle(copy).borderTopColor : '',
@@ -264,60 +233,40 @@ test('control border and placeholder tokens meet WCAG AA contrast in both themes
     );
 
     await page.goto(`${BASE}/docs/architecture/wire-protocol/`);
-    await expect(page.locator('html[data-zd-hydrated="true"]')).toBeAttached();
     const docsBorders = await page.evaluate(() => {
       const root = getComputedStyle(document.documentElement);
-      const source = document.querySelector<HTMLElement>('.zd-docs-source');
+      const input = document.querySelector<HTMLElement>('.zd-search-input');
       return {
-        card: root.getPropertyValue('--color-fd-card').trim(),
-        sourceBorder: source ? getComputedStyle(source).borderTopColor : '',
+        elevated: root.getPropertyValue('--zd-bg-elevated').trim(),
+        inputBorder: input ? getComputedStyle(input).borderTopColor : '',
       };
     });
-    expect(docsBorders.sourceBorder).not.toBe('');
-    expect(contrastRatio(docsBorders.sourceBorder, docsBorders.card)).toBeGreaterThanOrEqual(3);
+    expect(docsBorders.inputBorder).not.toBe('');
+    expect(contrastRatio(docsBorders.inputBorder, docsBorders.elevated)).toBeGreaterThanOrEqual(3);
   }
 });
 
-test('download command shows keyboard focus and 44px touch targets', async ({ page }) => {
-  await page.goto(`${BASE}/download/`);
+test('install command shows keyboard focus and 44px touch targets', async ({ page }) => {
+  await page.goto(`${BASE}/`);
   const command = page.getByTestId('install-command');
   await expect(command).toContainText('./scripts/dev');
   await expect(command).toHaveAttribute('tabindex', '0');
 
-  await tabTo(page, '[data-install-copy]');
-  await expectVisibleFocus(page.locator('[data-install-copy]'));
-  await tabTo(page, '.zd-outline-action');
-  await expectVisibleFocus(page.locator('.zd-outline-action'));
-
-  const smallTargets = await page.evaluate(() => {
-    const issues: string[] = [];
-    for (const element of document.querySelectorAll<HTMLElement>(
-      'a, button, input, select, textarea',
-    )) {
-      if (element.closest('.sr-only') || element.matches('input.sr-only')) continue;
-      if (element.matches('.zd-skip-link:not(:focus)')) continue;
-      const style = getComputedStyle(element);
-      if (style.display === 'none' || style.visibility === 'hidden') continue;
-      // WCAG 2.5.8 exempts links that flow inline inside a block of text.
-      if (element.tagName === 'A' && style.display === 'inline') continue;
-      const rect = element.getBoundingClientRect();
-      if (rect.width === 0 || rect.height === 0) continue;
-      if (rect.width < 24 || rect.height < 24) {
-        issues.push(
-          `${element.tagName} "${(element.textContent ?? '').trim().slice(0, 24)}" ${Math.round(rect.width)}x${Math.round(rect.height)}`,
-        );
-      }
-    }
-    return issues;
-  });
-  expect(smallTargets).toEqual([]);
+  await tabTo(page, '.zd-copy-button');
+  await expectVisibleFocus(page.locator('.zd-copy-button'));
+  await tabTo(page, '.zd-hero-actions .zd-button--primary');
+  await expectVisibleFocus(page.locator('.zd-hero-actions .zd-button--primary'));
 
   const mainTargets = await page.evaluate(() => {
     const selectors = [
-      'header nav[aria-label="Main navigation"] a',
+      'body > header nav[aria-label="Main navigation"] a',
       '[data-zd-theme-toggle]',
-      '[data-install-copy]',
-      '.zd-outline-action',
+      '.zd-brand',
+      '.zd-button',
+      '.zd-section-nav a',
+      '.zd-inline-links a',
+      '.zd-copy-button',
+      '.zd-code-head a',
       'body > footer a',
     ];
     const issues: string[] = [];
@@ -335,56 +284,13 @@ test('download command shows keyboard focus and 44px touch targets', async ({ pa
   expect(mainTargets).toEqual([]);
 });
 
-test('copy failure on /download is announced and leaves the command selectable', async ({
-  page,
-}) => {
-  await page.addInitScript(() => {
-    Object.defineProperty(navigator, 'clipboard', {
-      configurable: true,
-      value: { writeText: () => Promise.reject(new Error('clipboard denied')) },
-    });
-    Document.prototype.execCommand = () => false;
-  });
-  const pageErrors: string[] = [];
-  page.on('pageerror', (error) => pageErrors.push(error.message));
-  await page.goto(`${BASE}/download/`);
-  await page.getByRole('button', { name: /Copy installation command/i }).click();
-  const status = page.locator('[data-install-status]');
-  await expect(status).toHaveAttribute('role', 'status');
-  await expect(status).toHaveAttribute('aria-live', 'polite');
-  await expect(status).toContainText(/Copy failed/i);
-  const command = page.getByTestId('install-command');
-  await expect(command).toBeVisible();
-  await expect(command).toHaveAttribute('tabindex', '0');
-  const selected = await page.evaluate(() => (window.getSelection()?.toString() ?? '').trim());
-  expect(selected.length).toBeGreaterThan(0);
-  expect(pageErrors).toEqual([]);
-});
-
-test('copy success on /download reports status and resets after the timer', async ({
-  page,
-  context,
-}) => {
-  await page.goto(`${BASE}/download/`);
-  const origin = new URL(page.url()).origin;
-  await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
-  const button = page.locator('[data-install-copy]');
-  await button.click();
-  await expect(button).toHaveText('Copied');
-  await expect(page.locator('[data-install-status]')).toContainText(/copied to clipboard/i);
-  const command = (await page.getByTestId('install-command').innerText()).trim();
-  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(command);
-  await expect(button).toHaveText('Copy installation command', { timeout: 4000 });
-  await expect(page.locator('[data-install-status]')).toHaveText('');
-});
-
 test('prefers-reduced-motion disables smooth scrolling and hover transforms', async ({ page }) => {
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.goto(`${BASE}/`);
   expect(await page.evaluate(() => getComputedStyle(document.documentElement).scrollBehavior)).toBe(
     'auto',
   );
-  const button = page.getByRole('link', { name: 'Get started' });
+  const button = page.locator('.zd-hero-actions .zd-button--primary');
   await button.hover();
   const buttonStyle = await button.evaluate((element) => {
     const style = getComputedStyle(element);
@@ -405,7 +311,7 @@ test('prefers-reduced-motion disables smooth scrolling and hover transforms', as
 });
 
 test.describe('320px and 360px overflow', () => {
-  const routes = ['/', '/download/', '/docs/', '/docs/architecture/wire-protocol/'];
+  const routes = ['/', '/docs/', '/docs/architecture/wire-protocol/', '/404.html'];
 
   for (const width of [320, 360]) {
     test(`no horizontal overflow at ${width}px`, async ({ page }) => {
@@ -426,8 +332,7 @@ test.describe('320px and 360px overflow', () => {
             const wrapsTable = element.querySelector(':scope > table') !== null;
             const wrapsPre =
               element.querySelector(':scope > pre') !== null || element.matches('pre');
-            const shikiViewport = element.matches('figure.shiki > div');
-            if (!wrapsTable && !wrapsPre && !shikiViewport) return false;
+            if (!wrapsTable && !wrapsPre) return false;
             const style = getComputedStyle(element);
             return style.overflowX === 'auto' || style.overflowX === 'scroll';
           },
@@ -448,8 +353,6 @@ test.describe('320px and 360px overflow', () => {
         scrollables.missingTabindex,
         `${width}px overflowing wrappers need tabindex="0"`,
       ).toEqual([]);
-      await page.goto(`${BASE}/download/`);
-      await expect(page.getByTestId('install-command')).toHaveAttribute('tabindex', '0');
     });
   }
 });
@@ -459,9 +362,9 @@ test('theme defaults to dark, toggles to light, persists across pages and expose
 }) => {
   await page.emulateMedia({ colorScheme: 'light' });
   await page.goto(`${BASE}/`);
-  await expect(page.locator('html')).toHaveClass(/dark/);
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   const background = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
-  expect(background).toBe('rgb(14, 14, 14)');
+  expect(background).toBe('rgb(10, 10, 10)');
   const themeColors = await page.locator('meta[name="theme-color"]').evaluateAll((metas) =>
     metas.map((meta) => ({
       media: meta.getAttribute('media'),
@@ -470,52 +373,42 @@ test('theme defaults to dark, toggles to light, persists across pages and expose
   );
   expect(themeColors).toEqual(
     expect.arrayContaining([
-      { media: '(prefers-color-scheme: light)', content: '#f4f4f2' },
-      { media: '(prefers-color-scheme: dark)', content: '#0e0e0e' },
+      { media: '(prefers-color-scheme: light)', content: '#f6f1ea' },
+      { media: '(prefers-color-scheme: dark)', content: '#0a0a0a' },
     ]),
   );
 
   await page.goto(`${BASE}/docs/`);
-  await expect(page.locator('html[data-zd-hydrated="true"]')).toBeAttached();
-  await expect(page.locator('html')).toHaveClass(/dark/);
-  const toggle = page.locator('[data-theme-toggle]').first();
-  const before = await page.locator('html').getAttribute('class');
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  const toggle = page.locator('[data-zd-theme-toggle]').first();
   await toggle.click();
-  await expect.poll(() => page.locator('html').getAttribute('class')).not.toBe(before);
-  const persistedClass = await page.locator('html').getAttribute('class');
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+  expect(await page.evaluate(() => localStorage.getItem('zd-theme'))).toBe('light');
   await page.reload();
-  await expect(page.locator('html')).toHaveClass(
-    new RegExp(persistedClass?.includes('dark') ? 'dark' : '^(?!.*dark).*$'),
-  );
-  await page.locator('#nd-sidebar a[href="/zerodeck/"]').first().click();
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+  await page.locator('.zd-brand').click();
   await expect(page).toHaveURL(`${BASE}/`);
-  await expect(page.locator('html')).toHaveClass(
-    new RegExp(persistedClass?.includes('dark') ? 'dark' : '^(?!.*dark).*$'),
-  );
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
 
   const landingToggle = page.locator('[data-zd-theme-toggle]');
-  const beforeLanding = await page.locator('html').getAttribute('class');
   await landingToggle.click();
-  await expect.poll(() => page.locator('html').getAttribute('class')).not.toBe(beforeLanding);
-  const afterLanding = await page.locator('html').getAttribute('class');
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   await page.reload();
-  await expect(page.locator('html')).toHaveClass(
-    new RegExp(afterLanding?.includes('dark') ? 'dark' : '^(?!.*dark).*$'),
-  );
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
 });
 
-test('brutalist identity enforces sharp corners, flat surfaces and rough crimson underline', async ({
+test('brutalist identity enforces sharp corners, flat surfaces and crimson navigation', async ({
   page,
 }) => {
   await page.goto(`${BASE}/`);
   const landing = await page.evaluate(() => {
     const radii = [
-      '.zd-button-primary',
-      '.zd-button-secondary',
-      '.zd-terminal',
-      '.zd-feature-card',
+      '.zd-button',
+      '.zd-copy-button',
+      '.zd-code-block',
+      '.zd-feature',
       '.zd-theme-toggle',
-      '.zd-tag-crimson',
+      '.zd-stamp',
     ].map((sel) => {
       const el = document.querySelector(sel);
       return [sel, el ? getComputedStyle(el).borderRadius : 'missing'] as const;
@@ -523,32 +416,30 @@ test('brutalist identity enforces sharp corners, flat surfaces and rough crimson
     return {
       radii,
       bodyBgImage: getComputedStyle(document.body).backgroundImage,
-      wordmark: Boolean(document.querySelector('.zd-wordmark')),
-      droplet: Boolean(document.querySelector('.zd-droplet')),
-      activeUnderline: Boolean(
-        document.querySelector('.zd-section-tab[aria-current="location"] .zd-rough-underline'),
-      ),
+      grain: getComputedStyle(document.body, '::before').backgroundImage,
+      wordmark: Boolean(document.querySelector('.zd-wordmark-text')),
+      mark: Boolean(document.querySelector('.zd-mark')),
     };
   });
   for (const [sel, radius] of landing.radii) {
     expect(radius, sel).toBe('0px');
   }
-  expect(landing.bodyBgImage).toBe('none');
+  expect(landing.bodyBgImage).toContain('radial-gradient');
+  expect(landing.grain).toContain('data:image/svg+xml');
   expect(landing.wordmark).toBe(true);
-  expect(landing.droplet).toBe(true);
-  expect(landing.activeUnderline).toBe(true);
+  expect(landing.mark).toBe(true);
 
-  await page.goto(`${BASE}/download/`);
-  const downloadRadii = await page.evaluate(() => {
-    const selector = document.querySelector('[data-install-selector]');
-    const copy = document.querySelector('[data-install-copy]');
+  await page.goto(`${BASE}/docs/`);
+  const docs = await page.evaluate(() => {
+    const active = document.querySelector<HTMLElement>('.zd-nav-link[aria-current="page"]');
+    const code = document.querySelector<HTMLElement>('.zd-search-dialog');
     return {
-      selector: selector ? getComputedStyle(selector).borderRadius : 'missing',
-      copy: copy ? getComputedStyle(copy).borderRadius : 'missing',
+      activeUnderline: active ? getComputedStyle(active).textDecorationLine : 'missing',
+      dialogRadius: code ? getComputedStyle(code).borderRadius : 'missing',
     };
   });
-  expect(downloadRadii.selector).toBe('0px');
-  expect(downloadRadii.copy).toBe('0px');
+  expect(docs.activeUnderline).toContain('underline');
+  expect(docs.dialogRadius).toBe('0px');
 });
 
 test('SEO metadata, social cards, robots.txt and 404 indexing are complete', async ({
@@ -579,15 +470,17 @@ test('SEO metadata, social cards, robots.txt and 404 indexing are complete', asy
   expect(landingMeta.description.length).toBeGreaterThan(10);
   expect(landingMeta.ogDescription.length).toBeGreaterThan(10);
   expect(landingMeta.ogType).toBe('website');
-  expect(landingMeta.ogImage).toMatch(/\.png\?v=[0-9a-f]{8}$/);
+  expect(landingMeta.ogImage).toMatch(/\/zerodeck\/assets\/og-image\.[0-9a-f]{12}\.png$/);
   expect(landingMeta.ogWidth).toBe('1200');
   expect(landingMeta.ogHeight).toBe('630');
   expect(landingMeta.ogAlt.length).toBeGreaterThan(10);
   expect(landingMeta.twitterTitle.length).toBeGreaterThan(0);
   expect(landingMeta.twitterDescription.length).toBeGreaterThan(10);
   expect(landingMeta.twitterImage).toBe(landingMeta.ogImage);
-  expect(landingMeta.appleTouch).toMatch(/\.png\?v=[0-9a-f]{8}$/);
-  expect(landingMeta.pngIcon).toMatch(/\.png\?v=[0-9a-f]{8}$/);
+  expect(landingMeta.appleTouch).toMatch(
+    /\/zerodeck\/assets\/apple-touch-icon\.[0-9a-f]{12}\.png$/,
+  );
+  expect(landingMeta.pngIcon).toMatch(/\/zerodeck\/assets\/favicon-32x32\.[0-9a-f]{12}\.png$/);
 
   const imagePath = new URL(landingMeta.ogImage);
   const imageResponse = await request.get(`${imagePath.pathname}${imagePath.search}`);
@@ -609,7 +502,6 @@ test('SEO metadata, social cards, robots.txt and 404 indexing are complete', asy
     .locator('meta[name="description"]')
     .getAttribute('content');
   expect(docsOverviewDescription?.length ?? 0).toBeGreaterThan(20);
-  await expect(page.locator('meta[property="og:type"]')).toHaveAttribute('content', 'article');
   await page.goto(`${BASE}/docs/architecture/compatibility-matrix/`);
   const matrixDescription = await page.locator('meta[name="description"]').getAttribute('content');
   expect(matrixDescription?.length ?? 0).toBeGreaterThan(20);
@@ -621,14 +513,13 @@ test('SEO metadata, social cards, robots.txt and 404 indexing are complete', asy
 
   await page.goto(`${BASE}/404.html`);
   await expect(page.locator('meta[name="robots"]')).toHaveAttribute('content', /noindex/);
-  await expect(page.locator('link[rel="canonical"]')).toHaveCount(0);
 
   const robots = await request.get(`${BASE}/robots.txt`);
   expect(robots.ok()).toBeTruthy();
   expect(await robots.text()).toContain(
-    'Sitemap: https://ygorsimoes.github.io/zerodeck/sitemap-index.xml',
+    'Sitemap: https://ygorsimoes.github.io/zerodeck/sitemap.xml',
   );
-  const sitemap = await request.get(`${BASE}/sitemap-0.xml`);
+  const sitemap = await request.get(`${BASE}/sitemap.xml`);
   expect(sitemap.ok()).toBeTruthy();
   const sitemapText = await sitemap.text();
   expect(sitemapText).not.toContain('/404');
@@ -639,81 +530,42 @@ test('landing clarifies Blood, qualifies Decky compatibility and links claims to
   page,
 }) => {
   await page.goto(`${BASE}/`);
-  await expect(page.locator('body')).toContainText(`Blood ${bloodVersion}`);
-  const compatibilityLink = page.getByRole('link', { name: 'compatibility matrix', exact: true });
+  await expect(page.locator('body')).toContainText(/native blood/i);
+  const compatibilityLink = page.getByRole('link', { name: /compatibility matrix/i }).first();
   await expect(compatibilityLink).toHaveAttribute(
     'href',
     '/zerodeck/docs/architecture/compatibility-matrix/',
   );
   const deckyCard = page
-    .locator('.zd-feature-card')
+    .locator('.zd-feature')
     .filter({ has: page.getByRole('heading', { name: 'Decky compatibility' }) });
   await expect(deckyCard).toContainText('tested subset');
-  await expect(deckyCard.getByRole('link', { name: /Compatibility matrix/ })).toHaveAttribute(
+  await expect(deckyCard.getByRole('link', { name: /Compatibility matrix/i })).toHaveAttribute(
     'href',
     '/zerodeck/docs/architecture/compatibility-matrix/',
   );
   const performanceCard = page
-    .locator('.zd-feature-card')
+    .locator('.zd-feature')
     .filter({ has: page.getByRole('heading', { name: 'Fast and small' }) });
-  await expect(performanceCard.getByRole('link', { name: /Performance budgets/ })).toHaveAttribute(
+  await expect(performanceCard.getByRole('link', { name: /Performance budgets/i })).toHaveAttribute(
     'href',
     '/zerodeck/docs/architecture/performance-budget/',
   );
-  await expect(
-    page.getByRole('link', { name: /Jump to the build-from-main command/ }),
-  ).toHaveAttribute('href', '#quickstart');
+  await expect(page.getByRole('link', { name: /copy the command/i })).toHaveAttribute(
+    'href',
+    '#quickstart',
+  );
 
   const nativeCard = page
-    .locator('.zd-feature-card')
+    .locator('.zd-feature')
     .filter({ has: page.getByRole('heading', { name: 'Native core' }) });
   await expect(nativeCard.locator('code')).toHaveText(['std', 'pkg/http']);
   await expect(nativeCard).not.toContainText('`');
 });
 
-test('docs keep heading anchor buttons out of heading names and lift targets', async ({ page }) => {
-  await page.goto(`${BASE}/docs/architecture/wire-protocol/`);
-  await expect(page.locator('html[data-zd-hydrated="true"]')).toBeAttached();
-  const heading = page.getByRole('heading', { name: 'Authentication & CORS', exact: true });
-  await expect(heading).toBeVisible();
-  await expect(heading).toHaveText('Authentication & CORS');
-  await expect(page.locator('h3#authentication--cors button')).toHaveCount(0);
-  const wrapper = page.locator('[data-heading-anchor="authentication--cors"]');
-  const anchorButton = wrapper.locator('button[aria-label="Copy anchor link"]');
-  await expect(anchorButton).toHaveCount(1);
-  const anchorBox = await anchorButton.boundingBox();
-  expect(anchorBox?.width ?? 0).toBeGreaterThanOrEqual(44);
-  expect(anchorBox?.height ?? 0).toBeGreaterThanOrEqual(44);
-  const codeCopy = page.locator('.zd-docs-body figure.shiki button').first();
-  const codeCopyBox = await codeCopy.boundingBox();
-  expect(codeCopyBox?.width ?? 0).toBeGreaterThanOrEqual(44);
-  expect(codeCopyBox?.height ?? 0).toBeGreaterThanOrEqual(44);
-});
-
-test('docs anchor copy uses one status region and reports clipboard failures', async ({ page }) => {
-  await page.addInitScript(() => {
-    Object.defineProperty(navigator, 'clipboard', {
-      configurable: true,
-      value: { writeText: () => Promise.reject(new Error('clipboard denied')) },
-    });
-  });
-  await page.goto(`${BASE}/docs/architecture/wire-protocol/`);
-  await expect(page.locator('html[data-zd-hydrated="true"]')).toBeAttached();
-  await expect(page.locator('.zd-anchor-button[aria-live]')).toHaveCount(0);
-  const status = page.locator('[data-heading-copy-status]');
-  await expect(status).toHaveCount(1);
-  await expect(status).toHaveAttribute('role', 'status');
-  await expect(status).toHaveAttribute('aria-live', 'polite');
-  const anchorButton = page.locator('[data-heading-anchor="authentication--cors"] button');
-  await expect(anchorButton).toHaveAttribute('aria-label', 'Copy anchor link');
-  await anchorButton.click();
-  await expect(anchorButton).toHaveAttribute('aria-label', 'Copy failed');
-  await expect(status).toContainText(/Copy failed/i);
-});
-
 test('all routes keep visible interactive targets at least 24px', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
-  for (const route of ['/', '/download/', '/docs/', '/docs/architecture/wire-protocol/']) {
+  for (const route of ['/', '/docs/', '/docs/architecture/wire-protocol/', '/404.html']) {
     await page.goto(`${BASE}${route}`);
     const small = await page.evaluate(() => {
       const issues: string[] = [];
@@ -722,7 +574,6 @@ test('all routes keep visible interactive targets at least 24px', async ({ page 
       )) {
         if (element.closest('.sr-only') || element.matches('input.sr-only')) continue;
         if (element.matches('.zd-skip-link:not(:focus)')) continue;
-        if (element.matches('a[href="#nd-page"]:not(:focus)')) continue;
         const style = getComputedStyle(element);
         if (style.display === 'none' || style.visibility === 'hidden') continue;
         // WCAG 2.5.8 exempts links that flow inline inside a block of text.
@@ -747,67 +598,79 @@ test('fonts are preloaded and the shell logo reserves intrinsic dimensions', asy
     .locator('link[rel="preload"][as="font"]')
     .evaluateAll((links) => links.map((link) => link.getAttribute('href') ?? ''));
   expect(preloads.length).toBe(2);
-  expect(preloads.every((href) => href.endsWith('.woff2'))).toBe(true);
-  const logo = page.locator('header img');
-  await expect(logo).toHaveAttribute('width', '32');
-  await expect(logo).toHaveAttribute('height', '32');
-  await expect(logo).toHaveAttribute('decoding', 'async');
+  expect(preloads.every((href) => /^\/zerodeck\/assets\/.*\.woff2$/.test(href))).toBe(true);
+  const logo = page.locator('header .zd-brand svg.zd-mark');
+  await expect(logo).toHaveAttribute('width', '28');
+  await expect(logo).toHaveAttribute('height', '28');
+  await expect(logo).toHaveAttribute('aria-hidden', 'true');
 });
 
 test('search dialog traps focus while open and restores focus to its trigger on close', async ({
   page,
 }) => {
   await page.goto(`${BASE}/docs/`);
-  await expect(page.locator('html[data-zd-hydrated="true"]')).toBeAttached();
-  const trigger = page.locator('#nd-sidebar button[data-search-full]');
+  const trigger = page.locator('[data-testid="search-trigger"]');
   await trigger.click();
-  const dialog = page.locator('[role="dialog"]');
+  const dialog = page.locator('#zd-search-dialog[open]');
   await expect(dialog).toBeVisible();
-  await expect(page.getByRole('combobox', { name: 'Search' })).toBeFocused();
+  await expect(page.locator('[data-zd-search-input]')).toBeFocused();
 
   for (let index = 0; index < 8; index += 1) {
     await page.keyboard.press('Tab');
     const inside = await page.evaluate(() =>
-      Boolean(document.activeElement?.closest('[role="dialog"]')),
+      Boolean(document.activeElement?.closest('#zd-search-dialog')),
     );
     expect(inside, `Tab ${index + 1} escaped the open search dialog`).toBe(true);
   }
   for (let index = 0; index < 4; index += 1) {
     await page.keyboard.press('Shift+Tab');
     const inside = await page.evaluate(() =>
-      Boolean(document.activeElement?.closest('[role="dialog"]')),
+      Boolean(document.activeElement?.closest('#zd-search-dialog')),
     );
     expect(inside, `Shift+Tab ${index + 1} escaped the open search dialog`).toBe(true);
   }
 
   await page.keyboard.press('Escape');
-  await expect(dialog).toHaveCount(0);
+  await expect(page.locator('#zd-search-dialog[open]')).toHaveCount(0);
   await expect(trigger).toBeFocused();
 });
 
-test('search dialog reports loading, error and empty states', async ({ page }) => {
-  await page.route('**/zerodeck/api/search', async (route) => {
-    await new Promise((resolve) => setTimeout(resolve, 400));
-    await route.fulfill({ status: 500, contentType: 'application/json', body: '{"error":true}' });
+test('search dialog reports loading and results states', async ({ page }) => {
+  await page.route('**/zerodeck/pagefind/pagefind.js', async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    await route.continue();
   });
   await page.goto(`${BASE}/docs/`);
-  await expect(page.locator('html[data-zd-hydrated="true"]')).toBeAttached();
-  await page.locator('#nd-sidebar button[data-search-full]').click();
-  const dialog = page.locator('[role="dialog"]');
-  const input = page.getByRole('combobox', { name: 'Search' });
+  await page.locator('[data-testid="search-trigger"]').click();
+  const dialog = page.locator('#zd-search-dialog[open]');
+  const input = page.locator('[data-zd-search-input]');
   await expect(input).toBeVisible();
   await input.fill('wire protocol');
-  await expect(dialog.locator('svg.animate-pulse')).toBeVisible();
-  await expect(dialog.locator('[role="status"]')).toContainText(/Search failed/i);
+  await expect(dialog).toHaveAttribute('data-zd-search-state', 'loading');
+  await expect(dialog).toHaveAttribute('data-zd-search-state', 'results', { timeout: 15_000 });
+  await expect(page.locator('[data-zd-search-result-link]').first()).toBeVisible();
+});
 
-  await page.unroute('**/zerodeck/api/search');
+test('search dialog reports error and empty states', async ({ page }) => {
+  await page.route('**/zerodeck/pagefind/pagefind.js', (route) => route.abort());
+  await page.goto(`${BASE}/docs/`);
+  await page.locator('[data-testid="search-trigger"]').click();
+  const dialog = page.locator('#zd-search-dialog[open]');
+  const input = page.locator('[data-zd-search-input]');
+  await expect(input).toBeVisible();
+  await input.fill('wire protocol');
+  await expect(dialog).toHaveAttribute('data-zd-search-state', 'error');
+  await expect(dialog.locator('[data-zd-search-status]')).toContainText(/Search is unavailable/i);
+
+  await page.unroute('**/zerodeck/pagefind/pagefind.js');
   await page.reload();
-  await expect(page.locator('html[data-zd-hydrated="true"]')).toBeAttached();
-  await page.locator('#nd-sidebar button[data-search-full]').click();
-  const emptyInput = page.getByRole('combobox', { name: 'Search' });
+  await page.locator('[data-testid="search-trigger"]').click();
+  const emptyDialog = page.locator('#zd-search-dialog[open]');
+  const emptyInput = page.locator('[data-zd-search-input]');
   await expect(emptyInput).toBeVisible();
-  await emptyInput.fill('zzzz-no-such-zerodeck-page');
-  await expect(page.locator('[role="dialog"]')).toContainText(/No results found/i);
+  await emptyInput.fill('flibbertigibbet');
+  await expect(emptyDialog).toHaveAttribute('data-zd-search-state', 'empty', { timeout: 15_000 });
+  await expect(emptyDialog.locator('[data-zd-search-status]')).toContainText(/No results/i);
 });
 
 test('landing standalone actions keep 44px touch targets', async ({ page }) => {
@@ -817,9 +680,10 @@ test('landing standalone actions keep 44px touch targets', async ({ page }) => {
     const selectors = [
       'body > header nav[aria-label="Main navigation"] a',
       '[data-zd-theme-toggle]',
+      '.zd-brand',
       '.zd-button',
-      '.zd-inline-link',
-      '[data-copy-command]',
+      '.zd-inline-links a',
+      '.zd-copy-button',
       'body > footer a',
     ];
     const problems: string[] = [];

@@ -5,7 +5,7 @@ description: >-
 
 inputs:
   deps:
-    description: Dependency scope to install (`website`, `frontend` or `all`).
+    description: Dependency scope to install (`frontend` or `all`).
     default: all
 
 runs:
@@ -36,7 +36,7 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.store.outputs.path }}
-        key: pnpm-store-native-${{ runner.os }}-${{ runner.arch }}-pnpm-${{ steps.store.outputs.version }}-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml', 'package.json', 'frontend/package.json', 'website/package.json') }}
+        key: pnpm-store-native-${{ runner.os }}-${{ runner.arch }}-pnpm-${{ steps.store.outputs.version }}-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml', 'package.json', 'frontend/package.json') }}
         restore-keys: |
           pnpm-store-native-${{ runner.os }}-${{ runner.arch }}-pnpm-${{ steps.store.outputs.version }}-
 
@@ -47,10 +47,6 @@ runs:
       run: |
         set -euo pipefail
         case "${DEPS}" in
-          website)
-            pnpm install --frozen-lockfile --filter @zerodeck/website... \
-              --filter ".>@biomejs/biome" --config.confirmModulesPurge=false
-            ;;
           frontend)
             pnpm install --frozen-lockfile --filter @zerodeck/frontend... \
               --filter ".>@biomejs/biome" --config.confirmModulesPurge=false
@@ -73,5 +69,5 @@ runs:
         if [[ "${DEPS}" == "frontend" ]]; then
           pnpm --dir frontend exec playwright install --with-deps chromium
         else
-          pnpm --dir website exec playwright install --with-deps chromium
+          pnpm exec playwright install --with-deps chromium
         fi

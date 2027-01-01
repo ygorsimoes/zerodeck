@@ -10,7 +10,6 @@ frontend/.vite
 frontend/test-results
 frontend/playwright-report
 website/*
-!website/package.json
 docs
 .github
 .venv

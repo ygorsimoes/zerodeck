@@ -1,0 +1,96 @@
+{
+  "schema_version": 2,
+  "protocol_version": 2,
+  "probe": "common-v1",
+  "commit": "fedcba9876543210fedcba9876543210fedcba98",
+  "date": "2027-01-03T00:00:00Z",
+  "measurement_tier": "exploratory",
+  "runner": {
+    "class": "local-docker",
+    "os": "Ubuntu 26.04.1 LTS",
+    "kernel": "7.0.0-test",
+    "arch": "x86_64",
+    "cpus": 2,
+    "mem_total_kib": 8126108,
+    "noise_floor_cv": null
+  },
+  "toolchain": {
+    "zerodeck_version": "0.1.0",
+    "blood_version": "blood 0.0.30",
+    "build_flags": "--release --opt z"
+  },
+  "rivals": [],
+  "metrics": [
+    {
+      "id": "binary_bytes",
+      "group": "size",
+      "label": "daemon binary",
+      "unit": "bytes",
+      "direction": "lower_is_better",
+      "fairness_note": "",
+      "median": 2097152,
+      "min": 2097152,
+      "max": 2097152,
+      "cv": 0.0,
+      "n": 1,
+      "stability": "ok",
+      "zerodeck": {
+        "median": 2097152,
+        "min": 2097152,
+        "max": 2097152,
+        "cv": 0.0,
+        "n": 1,
+        "stability": "ok"
+      }
+    },
+    {
+      "id": "startup_ms_p50",
+      "group": "timing",
+      "label": "cold start to ready (median)",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "fairness_note": "",
+      "median": 25.0,
+      "min": 20.0,
+      "max": 30.0,
+      "cv": 0.1,
+      "n": 9,
+      "stability": "ok",
+      "zerodeck": {
+        "median": 25.0,
+        "min": 20.0,
+        "max": 30.0,
+        "cv": 0.1,
+        "n": 9,
+        "stability": "ok"
+      }
+    },
+    {
+      "id": "pss_kib_p50",
+      "group": "memory",
+      "label": "idle PSS (median)",
+      "unit": "KiB",
+      "direction": "lower_is_better",
+      "fairness_note": "",
+      "median": 8192,
+      "min": 8000,
+      "max": 8400,
+      "cv": 0.02,
+      "n": 16,
+      "stability": "ok",
+      "zerodeck": {
+        "median": 8192,
+        "min": 8000,
+        "max": 8400,
+        "cv": 0.02,
+        "n": 16,
+        "stability": "ok"
+      }
+    }
+  ],
+  "not_measured_in_ci": [
+    "Steam CEF injection & QAM latency (requires Steam Deck hardware)",
+    "Game Mode FPS / frame time / battery / thermals",
+    "Idle CPU % (when dedicated cgroup v2 is unavailable on shared runners)"
+  ]
+}

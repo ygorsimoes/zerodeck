@@ -238,7 +238,7 @@ pub fn render_header(base: str, current: str, search_js_url: str) -> str {
     out.push_str("<a class=\"zd-nav-link\" href=\"https://github.com/ygorsimoes/zerodeck\" rel=\"noopener noreferrer\">github</a><span class=\"zd-sep\" aria-hidden=\"true\">|</span>\n")
     out.push_str("<a class=\"zd-nav-link zd-search-trigger\" href=\"")
     push_html_escaped(mut out, docs_route("", base.clone()))
-    out.push_str("\" data-zd-search-open data-testid=\"search-trigger\" aria-haspopup=\"dialog\" aria-controls=\"zd-search-dialog\">search</a><span class=\"zd-sep\" aria-hidden=\"true\">|</span>\n")
+    out.push_str("\" data-zd-search-open data-testid=\"search-trigger\" aria-haspopup=\"dialog\" aria-controls=\"zd-search-dialog\">search</a>\n")
     out.push_str("<button type=\"button\" class=\"zd-theme-toggle\" data-zd-theme-toggle aria-label=\"Switch to light theme\" aria-pressed=\"true\" title=\"Toggle color theme\">")
     out.push_str(theme_sun_svg())
     out.push_str(theme_moon_svg())

@@ -1,0 +1,353 @@
+{
+  "schema_version": 2,
+  "protocol_version": 2,
+  "probe": "common-v1",
+  "commit": "cc10544f029d038bd053e8ed4c55bc2f8664b00f",
+  "date": "2027-01-01T18:48:09Z",
+  "measurement_tier": "exploratory",
+  "runner": {
+    "class": "local-docker",
+    "os": "Ubuntu 26.04.1 LTS",
+    "kernel": "7.0.0-48-generic",
+    "arch": "x86_64",
+    "cpus": 2,
+    "mem_total_kib": 8126108,
+    "noise_floor_cv": null
+  },
+  "toolchain": {
+    "zerodeck_version": "0.1.0",
+    "blood_version": "blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)",
+    "build_flags": "--release --opt z"
+  },
+  "rivals": [
+    {
+      "id": "decky-loader",
+      "target": "decky",
+      "display_name": "Decky Loader",
+      "version": "v4.0.0",
+      "license": "GPL-2.0",
+      "packaging": "pyinstaller-bundled-cpython",
+      "artifact_sha256": "e8f10df8b2f7e213c70edf64567575bcffffe361518b03b5b023f1e9688560b5",
+      "binary_bytes": 35324064,
+      "source_url": "https://github.com/SteamDeckHomebrew/decky-loader/releases/tag/v4.0.0",
+      "asset_url": "https://github.com/SteamDeckHomebrew/decky-loader/releases/download/v4.0.0/PluginLoader",
+      "published_at": "2026-12-16T23:48:52Z",
+      "measured_date": null
+    }
+  ],
+  "metrics": [
+    {
+      "id": "binary_bytes",
+      "group": "size",
+      "label": "daemon binary",
+      "unit": "bytes",
+      "direction": "lower_is_better",
+      "fairness_note": "zerodeckd uses system Python for plugins; Decky PluginLoader bundles CPython via PyInstaller.",
+      "median": 1995112,
+      "min": 1995112,
+      "max": 1995112,
+      "cv": 0.0,
+      "n": 1,
+      "stability": "ok",
+      "zerodeck": {
+        "median": 1995112,
+        "min": 1995112,
+        "max": 1995112,
+        "cv": 0.0,
+        "n": 1,
+        "stability": "ok"
+      },
+      "decky": {
+        "median": 35324064,
+        "min": 35324064,
+        "max": 35324064,
+        "cv": 0.0,
+        "n": 1,
+        "stability": "ok"
+      },
+      "ratio": 17.71
+    },
+    {
+      "id": "startup_ms_p50",
+      "group": "timing",
+      "label": "cold start to ready (median)",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "fairness_note": "",
+      "median": 17.72,
+      "min": 13.23,
+      "max": 21.43,
+      "cv": 0.1344,
+      "n": 9,
+      "stability": "ok",
+      "zerodeck": {
+        "median": 17.72,
+        "min": 13.23,
+        "max": 21.43,
+        "cv": 0.1344,
+        "n": 9,
+        "stability": "ok"
+      },
+      "decky": {
+        "median": 941.51,
+        "min": 874.83,
+        "max": 997.51,
+        "cv": 0.0382,
+        "n": 9,
+        "stability": "ok"
+      },
+      "ratio": 53.13
+    },
+    {
+      "id": "pss_kib_p50",
+      "group": "memory",
+      "label": "idle PSS (median)",
+      "unit": "KiB",
+      "direction": "lower_is_better",
+      "fairness_note": "",
+      "median": 25808,
+      "min": 25808,
+      "max": 25808,
+      "cv": 0.0,
+      "n": 16,
+      "stability": "ok",
+      "zerodeck": {
+        "median": 25808,
+        "min": 25808,
+        "max": 25808,
+        "cv": 0.0,
+        "n": 16,
+        "stability": "ok"
+      },
+      "decky": {
+        "median": 105500,
+        "min": 105476,
+        "max": 105540,
+        "cv": 0.0002,
+        "n": 16,
+        "stability": "ok"
+      },
+      "ratio": 4.09
+    },
+    {
+      "id": "pss_kib_max",
+      "group": "memory",
+      "label": "idle PSS (max)",
+      "unit": "KiB",
+      "direction": "lower_is_better",
+      "fairness_note": "",
+      "median": 25808,
+      "min": 25808,
+      "max": 25808,
+      "cv": 0.0,
+      "n": 1,
+      "stability": "ok",
+      "zerodeck": {
+        "median": 25808,
+        "min": 25808,
+        "max": 25808,
+        "cv": 0.0,
+        "n": 1,
+        "stability": "ok"
+      },
+      "decky": {
+        "median": 105540,
+        "min": 105540,
+        "max": 105540,
+        "cv": 0.0,
+        "n": 1,
+        "stability": "ok"
+      },
+      "ratio": 4.09
+    },
+    {
+      "id": "ping_ms_p50",
+      "group": "rpc",
+      "label": "utilities/ping latency (median)",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "fairness_note": "",
+      "median": 0.09,
+      "min": 0.05,
+      "max": 1.22,
+      "cv": 1.0573,
+      "n": 500,
+      "stability": "noisy",
+      "zerodeck": {
+        "median": 0.09,
+        "min": 0.05,
+        "max": 1.22,
+        "cv": 1.0573,
+        "n": 500,
+        "stability": "noisy"
+      },
+      "decky": {
+        "median": 0.14,
+        "min": 0.08,
+        "max": 2.21,
+        "cv": 0.9791,
+        "n": 500,
+        "stability": "noisy"
+      },
+      "ratio": 1.56
+    },
+    {
+      "id": "echo_ms_p50",
+      "group": "rpc",
+      "label": "echo plugin latency (median)",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "fairness_note": "",
+      "median": 2.32,
+      "min": 1.32,
+      "max": 4.52,
+      "cv": 0.2627,
+      "n": 500,
+      "stability": "noisy",
+      "zerodeck": {
+        "median": 2.32,
+        "min": 1.32,
+        "max": 4.52,
+        "cv": 0.2627,
+        "n": 500,
+        "stability": "noisy"
+      },
+      "decky": {
+        "median": 0.41,
+        "min": 0.22,
+        "max": 1.89,
+        "cv": 0.5703,
+        "n": 500,
+        "stability": "noisy"
+      },
+      "ratio": 0.18
+    },
+    {
+      "id": "pipeline_echo_ms_p50",
+      "group": "rpc",
+      "label": "pipelined echo latency (median)",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "fairness_note": "",
+      "median": 2.76,
+      "min": 1.04,
+      "max": 4.91,
+      "cv": 0.1515,
+      "n": 500,
+      "stability": "ok",
+      "zerodeck": {
+        "median": 2.76,
+        "min": 1.04,
+        "max": 4.91,
+        "cv": 0.1515,
+        "n": 500,
+        "stability": "ok"
+      },
+      "decky": {
+        "median": 1.22,
+        "min": 0.59,
+        "max": 3.74,
+        "cv": 0.421,
+        "n": 500,
+        "stability": "noisy"
+      },
+      "ratio": 0.44
+    },
+    {
+      "id": "throughput_rps",
+      "group": "rpc",
+      "label": "pipelined echo throughput",
+      "unit": "req/s",
+      "direction": "higher_is_better",
+      "fairness_note": "",
+      "median": 2778.39,
+      "min": 2778.39,
+      "max": 2778.39,
+      "cv": 0.0,
+      "n": 1,
+      "stability": "ok",
+      "zerodeck": {
+        "median": 2778.39,
+        "min": 2778.39,
+        "max": 2778.39,
+        "cv": 0.0,
+        "n": 1,
+        "stability": "ok"
+      },
+      "decky": {
+        "median": 5906.65,
+        "min": 5906.65,
+        "max": 5906.65,
+        "cv": 0.0,
+        "n": 1,
+        "stability": "ok"
+      },
+      "ratio": 2.13
+    },
+    {
+      "id": "pipeline_errors",
+      "group": "errors",
+      "label": "pipeline errors",
+      "unit": "count",
+      "direction": "lower_is_better",
+      "fairness_note": "",
+      "median": 0,
+      "min": 0,
+      "max": 0,
+      "cv": 0.0,
+      "n": 1,
+      "stability": "ok",
+      "zerodeck": {
+        "median": 0,
+        "min": 0,
+        "max": 0,
+        "cv": 0.0,
+        "n": 1,
+        "stability": "ok"
+      },
+      "decky": {
+        "median": 0,
+        "min": 0,
+        "max": 0,
+        "cv": 0.0,
+        "n": 1,
+        "stability": "ok"
+      }
+    },
+    {
+      "id": "errors_total",
+      "group": "errors",
+      "label": "total scenario errors",
+      "unit": "count",
+      "direction": "lower_is_better",
+      "fairness_note": "",
+      "median": 0,
+      "min": 0,
+      "max": 0,
+      "cv": 0.0,
+      "n": 1,
+      "stability": "ok",
+      "zerodeck": {
+        "median": 0,
+        "min": 0,
+        "max": 0,
+        "cv": 0.0,
+        "n": 1,
+        "stability": "ok"
+      },
+      "decky": {
+        "median": 0,
+        "min": 0,
+        "max": 0,
+        "cv": 0.0,
+        "n": 1,
+        "stability": "ok"
+      }
+    }
+  ],
+  "not_measured_in_ci": [
+    "Steam CEF injection & QAM latency (requires Steam Deck hardware)",
+    "Game Mode FPS / frame time / battery / thermals",
+    "Idle CPU % (when dedicated cgroup v2 is unavailable on shared runners)"
+  ]
+}

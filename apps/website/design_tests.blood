@@ -113,6 +113,10 @@ test "design tokens meet WCAG AA contrast in dark and light themes" {
     assert dt_contrast("#5a544f", "#f0e9df") >= 4.5f64
     assert dt_contrast("#c1121f", "#f0e9df") >= 4.5f64
     assert dt_contrast("#6e6e6e", "#f0e9df") >= 3.0f64
+
+    // Inline code chips keep AA text contrast in both themes.
+    assert dt_contrast("#f2f2f2", "#161616") >= 4.5f64
+    assert dt_contrast("#141013", "#ece4d9") >= 4.5f64
 }
 
 test "stylesheet exposes the checked tokens and no microcopy below 0.72rem" {
@@ -123,6 +127,8 @@ test "stylesheet exposes the checked tokens and no microcopy below 0.72rem" {
         assert css.contains("--zd-body: #e2e2e2;")
         assert css.contains("--zd-muted: #b3b3b3;")
         assert css.contains("--zd-border: #242424;")
+        assert css.contains("--zd-rule-strong: #3a3a3a;")
+        assert css.contains("--zd-rule-strong: #c9bfb1;")
         assert !css.contains("#9a9a9a")
         assert !css.contains("#2c2c2c")
         assert css.contains("--zd-control-border: #6e6e6e;")
@@ -144,6 +150,9 @@ test "stylesheet exposes the checked tokens and no microcopy below 0.72rem" {
         assert css.contains(".zd-bench-bar--rival")
         assert css.contains("repeating-linear-gradient")
         assert css.contains(".zd-bench-teaser")
+        assert css.contains(".zd-bench-stat-head")
+        assert css.contains(".zd-bench-stat-tag")
+        assert css.contains(".zd-nowrap")
         assert css.contains("font-variant-numeric: tabular-nums")
         assert css.contains("border-radius: 0;")
         match dt_min_rem_font_size(css.clone()) {

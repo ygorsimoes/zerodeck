@@ -496,7 +496,8 @@ pub fn build_site_at(
 }
 
 /// Builds the ZeroDeck static site, reading benchmark summary JSON from `bench_path` when set
-/// (for example `ZERODECK_BENCH_RESULTS`) or the committed `bench/baseline.json` otherwise.
+/// (for example `ZERODECK_BENCH_RESULTS`), otherwise from committed `bench/latest.json` and
+/// finally `bench/baseline.json`.
 pub fn build_site_at_with_bench(
     repo_root: str,
     out_dir: str,

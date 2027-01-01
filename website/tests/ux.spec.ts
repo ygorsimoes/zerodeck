@@ -72,7 +72,7 @@ function contrastRatio(a: string, b: string): number {
 }
 
 test.describe('skip link and landmarks', () => {
-  const routes = ['/', '/docs/', '/docs/architecture/wire-protocol/', '/404.html'];
+  const routes = ['/', '/benchmarks/', '/docs/', '/docs/architecture/wire-protocol/', '/404.html'];
 
   for (const route of routes) {
     test(`${route} exposes a skip link, one main landmark and top-level navigation`, async ({
@@ -243,6 +243,107 @@ test('control border and surface tokens meet WCAG AA contrast in both themes', a
     });
     expect(docsBorders.inputBorder).not.toBe('');
     expect(contrastRatio(docsBorders.inputBorder, docsBorders.elevated)).toBeGreaterThanOrEqual(3);
+
+    await page.goto(`${BASE}/benchmarks/`);
+    const benchBorders = await page.evaluate(() => {
+      const root = getComputedStyle(document.documentElement);
+      const secondary = document.querySelector<HTMLElement>(
+        '.zd-bench-hero-actions .zd-button:not(.zd-button--primary)',
+      );
+      return {
+        bg: root.getPropertyValue('--zd-bg').trim(),
+        border: secondary ? getComputedStyle(secondary).borderTopColor : '',
+      };
+    });
+    expect(benchBorders.border).not.toBe('');
+    expect(contrastRatio(benchBorders.border, benchBorders.bg)).toBeGreaterThanOrEqual(3);
+  }
+});
+
+test('mobile header navigation keeps 44px tap height at 390 and 320', async ({ page }) => {
+  for (const width of [390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto(`${BASE}/`);
+    const targets = await page
+      .locator('body > header .zd-site-nav a, body > header [data-zd-theme-toggle]')
+      .evaluateAll((elements) =>
+        elements.map((element) => {
+          const rect = element.getBoundingClientRect();
+          return {
+            label: (element.textContent ?? '').trim(),
+            height: rect.height,
+            width: rect.width,
+          };
+        }),
+      );
+    expect(targets.length).toBeGreaterThanOrEqual(5);
+    for (const target of targets) {
+      expect(target.height, `${width}px ${target.label} height`).toBeGreaterThanOrEqual(44);
+      expect(target.width, `${width}px ${target.label} width`).toBeGreaterThanOrEqual(24);
+    }
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    );
+    expect(overflow, `${width}px header overflow`).toBeLessThanOrEqual(0);
+  }
+});
+
+test('desktop header omits the pipe before a compact theme toggle', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(`${BASE}/`);
+  const header = await page.evaluate(() => {
+    const toggle = document.querySelector<HTMLElement>('body > header [data-zd-theme-toggle]');
+    const previous = toggle?.previousElementSibling;
+    const box = toggle?.getBoundingClientRect();
+    return {
+      previousText: previous?.textContent?.trim() ?? '',
+      previousIsSeparator: previous?.classList.contains('zd-sep') ?? false,
+      toggleWidth: box?.width ?? 0,
+    };
+  });
+  expect(header.previousIsSeparator).toBe(false);
+  expect(header.previousText).not.toBe('|');
+  expect(header.toggleWidth).toBeLessThan(48);
+});
+
+test('landing sub-nav looks interactive and inline code chips keep AA contrast', async ({
+  page,
+}) => {
+  await page.goto(`${BASE}/`);
+  const nav = await page.evaluate(() => {
+    const links = Array.from(document.querySelectorAll<HTMLElement>('.zd-section-nav a'));
+    const first = links[0];
+    const second = links[1];
+    const container = document.querySelector<HTMLElement>('.zd-section-nav');
+    return {
+      count: links.length,
+      decoration: first ? getComputedStyle(first).textDecorationLine : '',
+      separator: second ? getComputedStyle(second).borderLeftWidth : '',
+      topRule: container ? getComputedStyle(container).borderTopColor : '',
+    };
+  });
+  expect(nav.count).toBeGreaterThanOrEqual(3);
+  expect(nav.decoration).toBe('underline');
+  expect(nav.separator).not.toBe('0px');
+  expect(nav.topRule).not.toBe('rgba(0, 0, 0, 0)');
+  await page.locator('.zd-section-nav a').first().hover();
+  const hoverDecoration = await page
+    .locator('.zd-section-nav a')
+    .first()
+    .evaluate((element) => getComputedStyle(element).textDecorationColor);
+  expect(hoverDecoration).toBe('rgb(255, 66, 88)');
+
+  for (const scheme of ['dark', 'light'] as const) {
+    await page.evaluate((target) => localStorage.setItem('zd-theme', target), scheme);
+    await page.reload();
+    const chip = await page
+      .locator('.zd-status-line code')
+      .first()
+      .evaluate((element) => ({
+        fg: getComputedStyle(element).color,
+        bg: getComputedStyle(element).backgroundColor,
+      }));
+    expect(contrastRatio(chip.fg, chip.bg), `${scheme} inline code`).toBeGreaterThanOrEqual(4.5);
   }
 });
 
@@ -312,7 +413,7 @@ test('prefers-reduced-motion disables smooth scrolling and hover transforms', as
 });
 
 test.describe('320px and 360px overflow', () => {
-  const routes = ['/', '/docs/', '/docs/architecture/wire-protocol/', '/404.html'];
+  const routes = ['/', '/benchmarks/', '/docs/', '/docs/architecture/wire-protocol/', '/404.html'];
 
   for (const width of [320, 360]) {
     test(`no horizontal overflow at ${width}px`, async ({ page }) => {
@@ -566,7 +667,13 @@ test('landing clarifies Blood, qualifies Decky compatibility and links claims to
 
 test('all routes keep visible interactive targets at least 24px', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
-  for (const route of ['/', '/docs/', '/docs/architecture/wire-protocol/', '/404.html']) {
+  for (const route of [
+    '/',
+    '/benchmarks/',
+    '/docs/',
+    '/docs/architecture/wire-protocol/',
+    '/404.html',
+  ]) {
     await page.goto(`${BASE}${route}`);
     const small = await page.evaluate(() => {
       const issues: string[] = [];

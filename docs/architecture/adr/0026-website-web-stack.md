@@ -1,6 +1,6 @@
 # 0026 — Keep the modern web stack for `website/` (`EXT-16` / `EXT-19`)
 
-- **Status:** Accepted
+- **Status:** Superseded by 0027
 - **Date:** 2026-12-31
 - **Area:** Documentation website and CI
 

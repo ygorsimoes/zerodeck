@@ -298,7 +298,7 @@ just blood-pin-check              # verify consumers (also runs in `just lint-in
 - rewrites only the values in `tools/blood/toolchain.env` and `toolchain` in `workspace.blood`;
 - replaces the old version and `BLOOD_SHA256_AMD64`/`BLOOD_SHA256_ARM64` digests in the live prose
   allowlist (`README.md`, `AGENTS.md`, `CONTRIBUTING.md`, `bench/README.md`, `docs/**/*.md`,
-  `tools/blood/README.md`, `frontend/src/protocol/README.md`, `website/src/**/*.{astro,ts,tsx}`,
+  `tools/blood/README.md`, `frontend/src/protocol/README.md`,
   `.github/**` templates/actions/workflows and `Dockerfile` comments), prints per-file replacement
   counts, and lists leftovers to review; fixture tests (`apps/policy/*_tests.blood`,
   `bench/report_tests.blood`, `packages/runtime/replay/dedup_key.blood`, `tools/test-*.py`)

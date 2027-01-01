@@ -143,10 +143,11 @@ client. Biome, ruff, pyright and the Just syntax extension run against the pinne
 `just` recipe per job (or the same recipe behind a runtime-image build). Jobs use the `dev` image
 built by [`.github/actions/dev-image`](.github/actions/dev-image/action.yml) or the pinned Blood
 image built by [`.github/actions/blood-image`](.github/actions/blood-image/action.yml); the
-`website` and `docker` jobs use [`.github/actions/web-deps`](.github/actions/web-deps/action.yml),
-and `infra` needs no dev image. `dev-image` owns the `$HOME/.cache/zerodeck-ci` paths and exports
-them to later steps. Jobs marked **required** gate merges into `main`; the existing job ids stay
-stable for branch protection, with the `blood` job running the Blood verification.
+`docker` job also uses [`.github/actions/web-deps`](.github/actions/web-deps/action.yml) for
+frontend dependencies, and `infra` needs no dev image. `dev-image` owns the
+`$HOME/.cache/zerodeck-ci` paths and exports them to later steps. Jobs marked **required** gate
+merges into `main`; the existing job ids stay stable for branch protection, with the `blood` job
+running the Blood verification.
 
 | Job | Recipe | Required on `main` |
 |---|---|:---:|
@@ -156,7 +157,7 @@ stable for branch protection, with the `blood` job running the Blood verificatio
 | `python` (after `python-tests`) | `just check-python` + `just check-release-scripts` + `just dev-smoke` (requires the full `python-tests` matrix) | ✅ |
 | `clean-host` | `just clean-host-smoke` (bare non-root bootstrap diagnostics without Blood or Docker) | |
 | `frontend` | `just check-frontend` | ✅ |
-| `website` | `ZERODECK_NATIVE=1 just check-website` | |
+| `website` | `just check-website` | |
 | `docker` | runtime image build, no frontend source maps, `just build-browser-harness`, `just check-runtime <tag>`, exports the `ci-package` artifact | ✅ |
 | `lifecycle` (after `docker`) | `just test-lifecycle` (native suites: `apps/installer`, `apps/recover`, all `packages/lifecycle/*`), `just test-recovery`, and `just test-qualification` on the `ci-package` artifact (extra preview requirement, not a required `main` check) | |
 | `privileged` | `just test-privileged` | |
@@ -281,16 +282,17 @@ Run `blood pkg fetch` once to populate `$HOME/.cache/blood`. Recipes that are Do
   Do not rewrite an accepted ADR; add a new one and list it in the ADR index. Committed
   multi-session plans live under [`docs/plans/`](docs/plans/README.md); they are working memory,
   not decisions.
-- The published site (`website/`) is an Astro + Fumadocs build that copies the canonical markdown
-  through `website/scripts/sync-docs.mjs` and groups it with `meta.json` files next to the
-  sources (`docs/meta.json`, `docs/guides/meta.json`, `docs/architecture/meta.json`,
-  `docs/architecture/adr/meta.json`). A `meta.json` supports `title`, `icon`, `defaultOpen`,
-  `pagesIndex` and an ordered `pages` list — a name selects a sibling page or folder, `...` keeps
-  the remaining entries in alphabetical order, `!name` hides one, and `---Label---` inserts a
-  separator. Keep `"..."` in folders where new pages should appear automatically. Sidebar icons
-  come from the small allowlist in `website/src/lib/source.ts` (`book-open`, `layers`,
-  `scroll-text`); add an SVG path list there to use a new one. Page slugs come from the file
-  paths, so moving a page changes its URL — update links and the manifest tests.
+- The published site is a Blood Web static build (`apps/website`, entry `website.main`) that reads
+  the canonical markdown allowlist in `apps/website/meta.blood` and groups it with `meta.json`
+  files next to the sources (`docs/meta.json`, `docs/guides/meta.json`,
+  `docs/architecture/meta.json`, `docs/architecture/adr/meta.json`). A `meta.json` supports
+  `title`, `defaultOpen`, `pagesIndex` and an ordered `pages` list — a name selects a sibling page
+  or folder, `...` keeps the remaining entries in alphabetical order, and unknown entries are
+  ignored. Keep `"..."` in folders where new pages should appear automatically; `icon` values are
+  accepted for compatibility but not rendered. Page slugs come from the file paths, so moving a
+  page changes its URL — update links and the website tests. `just website-blood-build` writes
+  `website/dist-blood` and `tools/website-assets/pagefind.sh` builds the Pagefind search index
+  (`pagefind/`) used by the search dialog.
 
 ## Pull requests and commits
 

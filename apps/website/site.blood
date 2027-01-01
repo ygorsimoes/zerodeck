@@ -567,7 +567,13 @@ pub fn build_site_at_with_bench(
     site.emit_cf_headers = false
 
     let assets: SiteAssets = register_site_assets(mut site, repo_root.clone())?
-    let binary_budget: Option<str> = read_binary_budget(repo_root.clone())
+    let binary_budget: Option<str> = match bench_data.clone() {
+        .Some(data) => match bench_find_metric(data, "binary_bytes".clone()) {
+            .Some(metric) => .Some(bench_format_value(metric.unit.clone(), metric.zerodeck.median)),
+            .None => .None,
+        },
+        .None => .None,
+    }
 
     let landing_head: web.Head = site_head(
         "ZeroDeck",

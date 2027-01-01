@@ -18,12 +18,34 @@ never gate a merge or a channel.
 | Launch to first `/healthz` reply | **62 ms p95** | pre-Blood baseline, p95 over 20 runs, empty plugin directory |
 | Idle memory (RSS) | **9.4 MiB** | pre-Blood baseline, no plugin workers, CEF disabled for isolation |
 
-## Release build flags and binary sizes (Blood 0.0.28, Linux x86_64)
+## Release binary sizes (Blood 0.0.29, Linux x86_64)
 
-Release builds use `blood build --release --opt z` in `Dockerfile` and the release lanes of
-`justfile`. The flag matrix below selected `--opt z` (`--release` alone is `--opt 3`): it shrinks
-the seven shipped binaries by 30.4% and idle PSS by 14% with no reproducible benchmark
-regression, while LTO and PGO did not prove a win in this toolchain/image.
+Current measurements. All seven release binaries built inside `zerodeck-blood-dev:0.0.29` with
+`blood build --release --opt z <entry> -o <out>` at commit
+`876c70d0afe209340242a78b3811d01926149c9f` on 2027-01-01 (Linux x86_64, Ubuntu 26.04.1;
+unstripped, matching `Dockerfile`) using `just bench-baseline`. These baseline sizes are committed
+in `bench/binary-size-budget.json` (`measured_with`, `binaries`, and `total`), which `just
+bench-gate` enforces in the required `blood` CI job with a `+5%` or `+64 KiB` limit (whichever is
+larger). The runtime baseline from the same toolchain lives in `bench/baseline.json`.
+
+| Binary | Blood 0.0.29 `--opt z` | Baseline bytes | Gate limit bytes |
+|---|---:|---:|---:|
+| `zerodeckd` | **1.89 MiB** | `1,978,328` | `2,077,245` |
+| `zerodeckctl` | **1.78 MiB** | `1,861,632` | `1,954,714` |
+| `zerodeck-release` | **2.20 MiB** | `2,310,376` | `2,425,895` |
+| `zerodeck-install` | **1.22 MiB** | `1,283,352` | `1,348,888` |
+| `zerodeck` | **0.71 MiB** | `747,160` | `812,696` |
+| `zerodeck-recover` | **489 KiB** | `500,752` | `566,288` |
+| `zerodeck-signer` | **459 KiB** | `469,544` | `535,080` |
+| **Total** | **8.73 MiB** | **`9,151,144`** | **`9,608,702`** |
+
+## Historical release build flags and binary sizes (Blood 0.0.28, Linux x86_64)
+
+Historical record from the Blood 0.0.28 upgrade cycle. Release builds use
+`blood build --release --opt z` in `Dockerfile` and the release lanes of `justfile`. The flag
+matrix below selected `--opt z` (`--release` alone is `--opt 3`): it shrank the seven shipped
+binaries by 30.4% and idle PSS by 14% with no reproducible benchmark regression, while LTO and
+PGO did not prove a win in that toolchain/image.
 
 All seven release binaries built inside `zerodeck-blood-dev:0.0.28` with
 `blood build --release --opt z <entry> -o <out>` at commit
@@ -76,7 +98,7 @@ the pinned image lacks both `libclang_rt.profile.a` (instrumented link fails:
 and `llvm-profdata` (required to merge `.profraw` into `.profdata`), so it could not be measured or
 adopted without changing the image.
 
-## Measured baseline (Blood 0.0.28 vs 0.0.26, Linux x86_64)
+## Historical measured baseline (Blood 0.0.28 vs 0.0.26, Linux x86_64)
 
 Measured on 2026-12-31 on the host above in `zerodeck-blood-dev:0.0.28` as uid 1000, using the
 current release `zerodeck-bench` (in-process `pkg/http` transport, `native-pkg-http`), profile
@@ -184,21 +206,27 @@ bounds waiting and queueing, not plugin work. A timed-out Python method still ru
   seven release binary sizes plus SHA-256 digests to `binary-sizes.txt`; those binaries use the
   release flags (`--release --opt z`). The run artifacts include
   host fields (`/proc` kernel/OS/arch/CPUs/memory/hostname), source commit, measured daemon path
-  and BLAKE3 binary digest, so results are reproducible. To compare Blood 0.0.26 with 0.0.28, run
-  the same recipe on each respective checkout/toolchain image on the same host/cgroup with the
-  same `profile`, `ZERODECK_BENCH_IDLE_PLUGINS` and `ZERODECK_BENCH_CGROUP`; set
-  `ZERODECK_BENCH_LABEL=0.0.26` / `0.0.28` and pass `ZERODECK_BENCH_COMMIT` if `.git` is not
-  mounted in the build container. To measure a previously built 0.0.26 daemon with the current
-  bench binary, place it under the workspace and set `ZERODECK_BENCH_DAEMON` plus the matching
+  and BLAKE3 binary digest, so results are reproducible. To compare two Blood toolchain versions,
+  run the same recipe on each respective checkout/toolchain image on the same host/cgroup with
+  the same `profile`, `ZERODECK_BENCH_IDLE_PLUGINS` and `ZERODECK_BENCH_CGROUP`; set
+  `ZERODECK_BENCH_LABEL` to each version and pass `ZERODECK_BENCH_COMMIT` if `.git` is not mounted
+  in the build container. To measure a previously built daemon with the current bench binary,
+  place it under the workspace and set `ZERODECK_BENCH_DAEMON` plus the matching
   `ZERODECK_BENCH_LABEL`/`ZERODECK_BENCH_COMMIT`. Do not copy numbers across hosts or plugin
   counts.
 - Non-gating microbenchmark/profile lanes: `just bench-save [name]` and `just bench-compare
   [baseline]` wrap `blood bench --save`/`--compare` over the pure `bench_*` functions in
   `bench/benchmarks.blood`, and `just bench-profile` wraps `blood profile --release --alloc` over a
   Blood entry. They complement, and never replace, the end-to-end `zerodeck-bench` suite.
-- Budget breaches are reviewed manually from the report; the benchmark suite has no threshold
-  gate, no warning/strict environment switch, no composite score and no historical mixing. The
-  `ZERODECK_PERF_STRICT` switch belonged to the retired script and is no longer read.
+- `just bench-gate` runs in the required `blood` CI job (`.github/workflows/ci.yml`) and enforces
+  the deterministic gates: shipped binary sizes against `bench/binary-size-budget.json` (`+5%` or
+  `+64 KiB` headroom), idle PSS against `bench/baseline.json` (`+15%` with a 1 MiB floor), zero
+  error counts and required metrics present. `just bench-smoke` remains threshold-free and writes
+  the report. Timing comparisons are CV-guarded and advisory on shared runners (noisy metrics with
+  CV > 20% are skipped); `--strict-timing` promotes `+15%` timing regressions to hard failures, and
+  the retry-confirmed catastrophe backstop (`+40%` latency or `-35%` throughput) is always hard.
+  There is no composite score and no historical mixing; the `ZERODECK_PERF_STRICT` switch belonged
+  to the retired script and is no longer read.
 - CEF bookkeeping is covered by `packages/runtime/steam/machine_tests.blood` (`patch slot prevents
   duplicate wrapper and restores only owned reference`, `mount slot prevents duplicate root and
   ignores stale generation callbacks`, `repeated failures enter safe mode within the window`).
@@ -211,6 +239,7 @@ bounds waiting and queueing, not plugin work. A timed-out Python method still ru
   backend (`native-pkg-http`) and no concurrent builds. Record the host, commit and binary digest
   from `environment.json` alongside any number used in a release note.
 
-The budgets are deliberately not part of required CI: shared runners vary too much for stable
-millisecond thresholds. A release candidate records the measurement in its notes; a regression must
-be explained or fixed.
+The deterministic budgets (binary sizes, idle PSS and errors) are enforced in required CI by
+`just bench-gate` in the `blood` job. Millisecond timing thresholds stay advisory on shared runners
+because they vary too much for stable gates; only the retry-confirmed catastrophe backstop fails.
+A release candidate records the measurement in its notes; a regression must be explained or fixed.

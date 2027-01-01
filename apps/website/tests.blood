@@ -627,7 +627,7 @@ test "real docs render every meta.json page, rewritten links, sitemap, llms and 
         assert landing.contains("id=\"download\"")
         assert landing.contains("id=\"why-zerodeck\"")
         assert landing.contains("zerodeckd")
-        assert landing.contains("2.10 MiB")
+        assert landing.contains("1.89 MiB")
         assert landing.contains("KONSOLE · DESKTOP MODE")
         assert landing.contains("Build from source <span class=\"zd-title-tag\">pre-release</span>")
         assert !landing.contains("Build from source (pre-release)")

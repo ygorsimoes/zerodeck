@@ -263,40 +263,6 @@ pub fn render_footer(base: str, revision: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-/// Reads the measured `zerodeckd` release binary size from the performance-budget table.
-pub fn read_binary_budget(repo_root: str) -> Option<str> needs { std.sys.Fs } {
-    let path: str = join_path(repo_root.clone(), "docs/architecture/performance-budget.md")
-    let text: Option<str> = try {
-        .Some(std.sys.Fs.read_text(path)?)
-    } catch {
-        std.sys.IoError { .. } => .None,
-        std.Malformed { .. } => .None,
-    }
-    match text {
-        .Some(content) => {
-            for line in split_lines(content.clone()) {
-                if line.starts_with("| `zerodeckd` |") {
-                    match find_sub(line.clone(), "**", 0u64) {
-                        .Some(start) => {
-                            match find_sub(line.clone(), "**", start + 2u64) {
-                                .Some(end) => {
-                                    if end > start + 2u64 {
-                                        return .Some(line[(start + 2u64)..end].clone())
-                                    }
-                                }
-                                .None => {}
-                            }
-                        }
-                        .None => {}
-                    }
-                }
-            }
-            .None
-        }
-        .None => .None,
-    }
-}
-
 /// Renders the `/` landing page body (without `<body>` wrapper).
 pub fn render_landing(
     base: str,

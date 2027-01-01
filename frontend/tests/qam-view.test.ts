@@ -4,7 +4,10 @@ import test from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
-import { QamView } from '../src/qam/view.ts';
+import { registerTsxLoader } from './ui/tsx-loader.ts';
+
+registerTsxLoader();
+const { QamView } = await import('../src/qam/view.ts');
 
 const baseProps = {
   selected: 'Demo',

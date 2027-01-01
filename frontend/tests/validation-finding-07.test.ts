@@ -7,6 +7,9 @@ import { act, createElement } from 'react';
 import type { RouterLike } from '../src/decky/api.ts';
 import { PluginLoader, type PluginSummary } from '../src/decky/plugin-loader.ts';
 import { cancelActivePickers, openFilePicker } from '../src/qam/file-picker.ts';
+import { registerTsxLoader } from './ui/tsx-loader.ts';
+
+registerTsxLoader();
 
 class FakeRouter implements RouterLike {
   async call<Args extends unknown[] = [], Return = unknown>(

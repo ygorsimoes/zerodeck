@@ -8,6 +8,7 @@
 
 import { createElement, type ReactNode } from 'react';
 
+import { Button, UiStyles } from '../ui/index.ts';
 import { PanelBoundary } from './boundary.ts';
 import { DiagnosticsPanel } from './diagnostics/panel.ts';
 import type { QamSurface } from './native.ts';
@@ -277,19 +278,19 @@ export function describeUpdate(
 }
 
 const QAM_CSS = `
-.zerodeck-qam-toggle{position:fixed;right:16px;bottom:16px;z-index:10002;background:#1a9fff;color:#fff;border:0;border-radius:16px;padding:8px 14px;font:inherit;cursor:pointer}
+.zerodeck-qam-toggle{position:fixed;right:16px;bottom:16px;z-index:10002;min-height:var(--zd-control-min-height,44px);background:var(--zd-color-accent,#1b6fa8);color:var(--zd-color-on-accent,#fff);border:0;border-radius:16px;padding:8px 14px;font:inherit;cursor:pointer}
 .zerodeck-qam-panel{position:fixed;right:0;top:0;bottom:0;width:360px;z-index:10001;background:#1b2838;color:#c6d4df;box-shadow:-4px 0 12px rgba(0,0,0,.5);display:flex;flex-direction:column;font:14px/1.35 sans-serif}
 .zerodeck-qam-native .zerodeck-qam-panel{position:static;width:100%;height:100%;box-shadow:none}
 .zerodeck-qam-native-landing{display:flex;flex-direction:column;align-items:flex-start;gap:8px;padding:12px;color:#c6d4df}
-.zerodeck-qam-native-landing button{background:#1a9fff;color:#fff;border:0;border-radius:4px;padding:6px 10px;cursor:pointer}
-.zerodeck-qam-panel :focus-visible{outline:2px solid #66c0f4;outline-offset:2px}
+.zerodeck-qam-native-landing button{background:var(--zd-color-accent,#1b6fa8);color:var(--zd-color-on-accent,#fff);border:0;border-radius:4px;padding:6px 10px;cursor:pointer}
+.zerodeck-qam-panel :focus-visible{outline:2px solid var(--zd-color-focus,#66c0f4);outline-offset:2px}
 .zerodeck-qam-header{display:flex;align-items:center;justify-content:space-between;padding:12px;border-bottom:1px solid #2a475e}
 .zerodeck-qam-tabs{display:flex;gap:8px;padding:8px 12px;border-bottom:1px solid #2a475e}
 .zerodeck-qam-tabs button{flex:1;background:#2a475e;color:#c6d4df;border:0;border-radius:4px;padding:6px 8px;cursor:pointer}
-.zerodeck-qam-tabs button[aria-selected="true"]{background:#1a9fff;color:#fff}
+.zerodeck-qam-tabs button[aria-selected="true"]{background:var(--zd-color-accent,#1b6fa8);color:var(--zd-color-on-accent,#fff)}
 .zerodeck-qam-plugin-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px}
 .zerodeck-qam-plugin-list button{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;background:#2a475e;color:#c6d4df;border:0;border-radius:4px;padding:8px;cursor:pointer;text-align:left}
-.zerodeck-qam-plugin-list button:hover{background:#35566f}
+.zerodeck-qam-plugin-list button:hover{background:#32516a}
 .zerodeck-qam-plugin-state{font-size:12px;opacity:.8}
 .zerodeck-qam-content{flex:1;overflow:auto;padding:12px}
 .zerodeck-qam-footer{padding:8px 12px;border-top:1px solid #2a475e;font-size:12px;opacity:.8}
@@ -308,6 +309,16 @@ const QAM_CSS = `
 .zerodeck-qam-hint{margin:0 0 8px;opacity:.75;font-size:12px}
 .zerodeck-qam-fact{margin:2px 0;font-size:13px}
 `;
+
+function renderUiRoot(rootClass: string, content: ReactNode): ReactNode {
+  return createElement(
+    'div',
+    { className: rootClass },
+    createElement('style', null, QAM_CSS),
+    createElement(UiStyles),
+    createElement('div', { className: 'zd-ui' }, content),
+  );
+}
 
 function fact(label: string, value: string): ReactNode {
   return createElement('div', { className: 'zerodeck-qam-fact', key: label }, `${label}: ${value}`);
@@ -375,10 +386,8 @@ export function QamView(props: QamViewProps): ReactNode {
   const rootClass =
     variant === 'native' ? 'zerodeck-qam-root zerodeck-qam-native' : 'zerodeck-qam-root';
   if (!props.open && variant === 'native') {
-    return createElement(
-      'div',
-      { className: rootClass },
-      createElement('style', null, QAM_CSS),
+    return renderUiRoot(
+      rootClass,
       createElement(
         'section',
         {
@@ -387,14 +396,12 @@ export function QamView(props: QamViewProps): ReactNode {
           'aria-label': 'ZeroDeck',
         },
         createElement('strong', null, 'ZeroDeck'),
-        createElement('button', { type: 'button', onClick: props.onToggleOpen }, 'Open ZeroDeck'),
+        createElement(Button, { variant: 'primary', onClick: props.onToggleOpen }, 'Open ZeroDeck'),
       ),
     );
   }
-  return createElement(
-    'div',
-    { className: rootClass },
-    createElement('style', null, QAM_CSS),
+  return renderUiRoot(
+    rootClass,
     props.open
       ? createElement(
           'section',
@@ -411,8 +418,12 @@ export function QamView(props: QamViewProps): ReactNode {
             { className: 'zerodeck-qam-header' },
             createElement('strong', null, 'ZeroDeck'),
             createElement(
-              'button',
-              { type: 'button', onClick: props.onToggleOpen, 'aria-label': 'Close ZeroDeck menu' },
+              Button,
+              {
+                variant: 'secondary',
+                onClick: props.onToggleOpen,
+                'aria-label': 'Close ZeroDeck menu',
+              },
               'Close',
             ),
           ),
@@ -420,9 +431,9 @@ export function QamView(props: QamViewProps): ReactNode {
             'nav',
             { className: 'zerodeck-qam-tabs', role: 'tablist', 'aria-label': 'ZeroDeck areas' },
             createElement(
-              'button',
+              Button,
               {
-                type: 'button',
+                variant: 'secondary',
                 role: 'tab',
                 'aria-selected': tab === 'plugins',
                 onClick: () => props.onOpenTab?.('plugins'),
@@ -430,9 +441,9 @@ export function QamView(props: QamViewProps): ReactNode {
               'Plugins',
             ),
             createElement(
-              'button',
+              Button,
               {
-                type: 'button',
+                variant: 'secondary',
                 role: 'tab',
                 'aria-selected': tab === 'system',
                 onClick: () => props.onOpenTab?.('system'),

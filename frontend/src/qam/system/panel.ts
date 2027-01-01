@@ -7,6 +7,7 @@
 
 import { createElement, type ReactNode, useState } from 'react';
 
+import { Button, Field, type FieldControlProps, Toggle } from '../../ui/index.ts';
 import { remoteWarning, snapshotOf, systemAccess } from './state.ts';
 import type {
   AdminAction,
@@ -265,15 +266,20 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
       'div',
       { className: 'zerodeck-qam-actions' },
       createElement(
-        'button',
-        { type: 'button', disabled: checkDisabled, onClick: () => props.onCheck?.() },
+        Button,
+        {
+          variant: 'primary',
+          disabled: checkDisabled,
+          busy: Boolean(props.busy),
+          onClick: () => props.onCheck?.(),
+        },
         props.busy ? 'Working…' : 'Check for updates',
       ),
       showAdminControls
         ? createElement(
-            'button',
+            Button,
             {
-              type: 'button',
+              variant: 'secondary',
               disabled: planDisabled || status?.pinned,
               onClick: () => props.onPlanUpgrade?.(),
             },
@@ -282,9 +288,9 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
         : null,
       showAdminControls
         ? createElement(
-            'button',
+            Button,
             {
-              type: 'button',
+              variant: 'secondary',
               disabled: planDisabled,
               onClick: () => switchTarget({ kind: 'stable' }),
             },
@@ -293,9 +299,9 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
         : null,
       showAdminControls
         ? createElement(
-            'button',
+            Button,
             {
-              type: 'button',
+              variant: 'secondary',
               disabled: planDisabled,
               onClick: () => switchTarget({ kind: 'beta' }),
             },
@@ -304,29 +310,37 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
         : null,
       showAdminControls && (status?.rollback_available || status?.preview)
         ? createElement(
-            'button',
-            { type: 'button', disabled, onClick: () => props.onRollback?.() },
+            Button,
+            {
+              variant: 'secondary',
+              disabled,
+              onClick: () => props.onRollback?.(),
+            },
             status.preview ? 'Leave preview' : 'Offline rollback',
           )
         : null,
       planId
         ? createElement(
-            'button',
-            { type: 'button', disabled, onClick: () => props.onApply?.() },
+            Button,
+            { variant: 'primary', disabled, onClick: () => props.onApply?.() },
             'Apply plan',
           )
         : null,
       planId
         ? createElement(
-            'button',
-            { type: 'button', disabled, onClick: () => props.onCancel?.() },
+            Button,
+            { variant: 'secondary', disabled, onClick: () => props.onCancel?.() },
             'Cancel plan',
           )
         : null,
       showAdminControls
         ? createElement(
-            'button',
-            { type: 'button', disabled: planDisabled, onClick: () => props.onUninstall?.() },
+            Button,
+            {
+              variant: 'danger',
+              disabled: planDisabled,
+              onClick: () => props.onUninstall?.(),
+            },
             'Uninstall',
           )
         : null,
@@ -335,38 +349,50 @@ export function SystemPanel(props: SystemPanelProps): ReactNode {
       ? createElement(
           'div',
           { className: 'zerodeck-qam-manage-controls' },
-          createElement('input', {
-            'aria-label': 'Exact version',
-            placeholder: 'v0.2.0',
-            value: exactVersion,
-            onChange: (event: { target: { value: string } }) => setExactVersion(event.target.value),
+          createElement(Field, {
+            id: 'zerodeck-exact-version',
+            label: 'Exact version',
+            renderControl: (control: FieldControlProps) =>
+              createElement('input', {
+                ...control,
+                'aria-label': 'Exact version',
+                placeholder: 'v0.2.0',
+                value: exactVersion,
+                onChange: (event: { target: { value: string } }) =>
+                  setExactVersion(event.target.value),
+              }),
           }),
           createElement(
-            'button',
-            { type: 'button', disabled: planDisabled || !exactValid, onClick: exactTarget },
+            Button,
+            { variant: 'secondary', disabled: planDisabled || !exactValid, onClick: exactTarget },
             'Install version',
           ),
-          createElement('input', {
-            'aria-label': 'Preview PR',
-            placeholder: 'PR',
-            inputMode: 'numeric',
-            value: previewPr,
-            onChange: (event: { target: { value: string } }) => setPreviewPr(event.target.value),
+          createElement(Field, {
+            id: 'zerodeck-preview-pr',
+            label: 'Preview PR',
+            renderControl: (control: FieldControlProps) =>
+              createElement('input', {
+                ...control,
+                'aria-label': 'Preview PR',
+                placeholder: 'PR',
+                inputMode: 'numeric',
+                value: previewPr,
+                onChange: (event: { target: { value: string } }) =>
+                  setPreviewPr(event.target.value),
+              }),
+          }),
+          createElement(Toggle, {
+            label: 'Full',
+            checked: previewFull,
+            onChange: setPreviewFull,
           }),
           createElement(
-            'label',
-            null,
-            createElement('input', {
-              type: 'checkbox',
-              checked: previewFull,
-              onChange: (event: { target: { checked: boolean } }) =>
-                setPreviewFull(event.target.checked),
-            }),
-            ' Full',
-          ),
-          createElement(
-            'button',
-            { type: 'button', disabled: planDisabled || !previewValid, onClick: previewTarget },
+            Button,
+            {
+              variant: 'primary',
+              disabled: planDisabled || !previewValid,
+              onClick: previewTarget,
+            },
             'Install preview',
           ),
         )

@@ -4,8 +4,11 @@ import test from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
-import { SystemPanel } from '../src/qam/system/panel.ts';
 import type { SystemRemoteState } from '../src/qam/system/types.ts';
+import { registerTsxLoader } from './ui/tsx-loader.ts';
+
+registerTsxLoader();
+const { SystemPanel } = await import('../src/qam/system/panel.ts');
 
 const baseStatus = {
   schema: 1,

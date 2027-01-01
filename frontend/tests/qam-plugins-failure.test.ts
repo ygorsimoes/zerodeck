@@ -3,6 +3,9 @@ import test from 'node:test';
 
 import { JSDOM } from 'jsdom';
 import { act, createElement } from 'react';
+import { registerTsxLoader } from './ui/tsx-loader.ts';
+
+registerTsxLoader();
 
 function Boom(): never {
   throw new Error('plugin exploded');

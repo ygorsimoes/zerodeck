@@ -6,7 +6,6 @@ import { renderToStaticMarkup } from 'react-dom/server';
 
 import { ProtocolValidationError } from '../src/protocol/validation.ts';
 import { SystemController } from '../src/qam/system/controller.ts';
-import { SystemPanel } from '../src/qam/system/panel.ts';
 import {
   isIndeterminateOperationError,
   projectSystemView,
@@ -21,6 +20,10 @@ import type {
   SystemStatus,
 } from '../src/qam/system/types.ts';
 import { IndeterminateOutcomeError, LocalCallTimeoutError } from '../src/wsrouter.ts';
+import { registerTsxLoader } from './ui/tsx-loader.ts';
+
+registerTsxLoader();
+const { SystemPanel } = await import('../src/qam/system/panel.ts');
 
 const NOW_MS = 1_700_000_000_000;
 

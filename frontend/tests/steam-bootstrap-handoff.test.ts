@@ -9,6 +9,9 @@ import {
   takeOwnershipHandoff,
 } from '../src/steam/ownership.ts';
 import { installSteamGlobalsWithEsm } from '../src/steam-globals.ts';
+import { registerTsxLoader } from './ui/tsx-loader.ts';
+
+registerTsxLoader();
 
 class FakeComponent {}
 const fragment = Symbol('fragment');

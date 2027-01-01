@@ -3,10 +3,13 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import type { QamContext } from '../src/qam/context.ts';
-import { QamHost } from '../src/qam/host.ts';
 import { QamGuard } from '../src/qam/native/guard.ts';
 import type { QamStatus } from '../src/qam/status.ts';
 import type { ComponentCandidate } from '../src/steam/patch.ts';
+import { registerTsxLoader } from './ui/tsx-loader.ts';
+
+registerTsxLoader();
+const { QamHost } = await import('../src/qam/host.ts');
 
 const bundleSource = readFileSync(
   new URL('../../packages/runtime/steam_bundle/bundle.blood', import.meta.url),

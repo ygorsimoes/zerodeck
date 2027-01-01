@@ -5,6 +5,7 @@
 
 import { createElement, type ReactNode } from 'react';
 
+import { Button } from '../../ui/index.ts';
 import { PanelBoundary } from '../boundary.ts';
 import type { QamHealthEntry, QamPluginEntry, QamViewProps } from '../view.ts';
 
@@ -37,8 +38,13 @@ export function renderPluginDetails(props: QamViewProps, selected: QamPluginEntr
       'div',
       { className: 'zerodeck-qam-actions' },
       createElement(
-        'button',
-        { type: 'button', 'aria-label': 'Back to plugins', onClick: () => props.onBack?.() },
+        Button,
+        {
+          variant: 'secondary',
+          iconOnly: true,
+          'aria-label': 'Back to plugins',
+          onClick: () => props.onBack?.(),
+        },
         '←',
       ),
       createElement('strong', null, selected.name),
@@ -64,9 +70,10 @@ export function renderPluginDetails(props: QamViewProps, selected: QamPluginEntr
         { className: 'zerodeck-qam-manage-controls' },
         props.onMove
           ? createElement(
-              'button',
+              Button,
               {
-                type: 'button',
+                variant: 'secondary',
+                iconOnly: true,
                 'aria-label': `Move ${selected.name} up`,
                 disabled: props.busy === selected.name || atStart,
                 onClick: () => props.onMove?.(selected.name, -1),
@@ -76,9 +83,10 @@ export function renderPluginDetails(props: QamViewProps, selected: QamPluginEntr
           : null,
         props.onMove
           ? createElement(
-              'button',
+              Button,
               {
-                type: 'button',
+                variant: 'secondary',
+                iconOnly: true,
                 'aria-label': `Move ${selected.name} down`,
                 disabled: props.busy === selected.name || atEnd,
                 onClick: () => props.onMove?.(selected.name, 1),
@@ -87,28 +95,28 @@ export function renderPluginDetails(props: QamViewProps, selected: QamPluginEntr
             )
           : null,
         createElement(
-          'button',
+          Button,
           {
-            type: 'button',
+            variant: 'secondary',
             disabled: props.busy === selected.name,
             onClick: () => props.onTogglePlugin(selected),
           },
           selected.disabled ? 'Enable' : 'Disable',
         ),
         createElement(
-          'button',
+          Button,
           {
-            type: 'button',
-            disabled: props.busy === selected.name,
+            variant: 'secondary',
+            busy: props.busy === selected.name,
             onClick: () => props.onReload(selected.name),
           },
           props.busy === selected.name ? 'Working…' : 'Reload',
         ),
         props.onUninstall
           ? createElement(
-              'button',
+              Button,
               {
-                type: 'button',
+                variant: 'danger',
                 'data-testid': 'zerodeck-uninstall-plugin',
                 disabled: props.busy === selected.name,
                 onClick: () => props.onUninstall?.(selected.name),

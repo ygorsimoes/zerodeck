@@ -203,6 +203,42 @@ test "opened path read_all accepts exact max_bytes and rejects growth past it" {
     }
 }
 
+test "opened path read_all sizes its scratch to a tiny max_bytes limit" {
+    provide { SafeFsHost, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("limit.bin")?
+        std.sys.Fs.write(path.clone(), bytes_of("0123456789abcdef"))?
+        let .Ok(jail) = SafePath.new(dir.path()) else { assert false; return }
+
+        let .Ok(exact) = jail.open("limit.bin") else { assert false; return }
+        let .Ok(raw) = exact.read_all(16u64) else { exact.close(); assert false; return }
+        exact.close()
+        assert str_of(raw)? == "0123456789abcdef"
+
+        let .Ok(grown) = jail.open("limit.bin") else { assert false; return }
+        let grew: bool = try {
+            let _ = grow_file(path.clone(), 16u64)?
+            true
+        } catch {
+            _ => false
+        }
+        if !grew {
+            grown.close()
+            assert false
+            return
+        }
+        match grown.read_all(16u64) {
+            .Ok(_) => { grown.close(); assert false }
+            .Err(.Io { detail, .. }) => {
+                grown.close()
+                assert detail == "file grew beyond maximum allowed size"
+            }
+            .Err(_) => { grown.close(); assert false }
+        }
+    }
+}
+
 test "native fstat and pread retry only EINTR" {
     assert retry_on_eintr(std.os.EINTR)
     assert !retry_on_eintr(std.os.EIO)

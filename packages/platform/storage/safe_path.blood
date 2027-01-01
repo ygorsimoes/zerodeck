@@ -144,9 +144,18 @@ pub fn OpenedPath.read_all(o: OpenedPath, max_bytes: u64) -> Result<Vec<u8>, Pla
     let buf = std.bytes.Bytes.with_capacity(o.stat.len)
     let offset = 0u64
     if o.native_fd >= 0i32 {
-        let chunk = std.bytes.Bytes.zeroed(65536u64)
+        // Size the scratch to the limit (never zero) so small files do not allocate 64 KiB.
+        let chunk_cap: u64 = if max_bytes == 0u64 {
+            1u64
+        } else if max_bytes < 65536u64 {
+            max_bytes
+        } else {
+            65536u64
+        }
+        let chunk = std.bytes.Bytes.zeroed(chunk_cap)
         loop {
-            let want = if 65536u64 < max_bytes - offset { 65536u64 } else { max_bytes - offset }
+            let remaining = max_bytes - offset
+            let want = if chunk_cap < remaining { chunk_cap } else { remaining }
             if want == 0u64 {
                 break
             }
@@ -168,6 +177,7 @@ pub fn OpenedPath.read_all(o: OpenedPath, max_bytes: u64) -> Result<Vec<u8>, Pla
         if offset == max_bytes {
             // The file may have grown after `fstat` or while filling the exact cap; probe one
             // byte past `max_bytes` so the native path rejects growth like the virtual path.
+            // Reuse the scratch when it has room for the probe; a zero limit gets one byte above.
             let probe: [u8] = chunk.slice_mut(0u64, 1u64)
             let n: i64 = SafeFs.pread_raw(o.native_fd, mut probe, offset.to_i64())
             if n < 0i64 {

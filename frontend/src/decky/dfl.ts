@@ -14,6 +14,7 @@ import {
   useEffect,
   useRef,
 } from 'react';
+import { focusElement } from '../qam/focus.ts';
 import { surfaceDocument } from '../qam/surface-context.ts';
 import { useQuickAccessVisible } from './visibility.ts';
 
@@ -54,16 +55,47 @@ function isModalFocusTarget(element: HTMLElement | null | undefined): element is
   return true;
 }
 
-function focusModalElement(element: HTMLElement): void {
-  element.focus({ preventScroll: true });
-  if (typeof element.scrollIntoView === 'function') {
-    element.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  }
+function modalFocusTargets(container: HTMLElement): HTMLElement[] {
+  if (typeof container.querySelectorAll !== 'function') return [];
+  return [...container.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(isModalFocusTarget);
 }
 
 function firstModalFocusTarget(container: HTMLElement): HTMLElement | null {
-  if (typeof container.querySelectorAll !== 'function') return null;
-  return [...container.querySelectorAll<HTMLElement>(FOCUSABLE)].find(isModalFocusTarget) ?? null;
+  return modalFocusTargets(container)[0] ?? null;
+}
+
+interface ModalStackEntry {
+  readonly root: HTMLElement;
+  readonly content: HTMLElement;
+}
+
+/** Mounted DFL modals in open order; only the last (topmost) entry handles Escape/Back/Tab. */
+const modalStack: ModalStackEntry[] = [];
+
+function isTopModal(entry: ModalStackEntry): boolean {
+  return modalStack[modalStack.length - 1] === entry;
+}
+
+function trapModalTab(event: KeyboardEvent, entry: ModalStackEntry): void {
+  if (event.key !== 'Tab' || !isTopModal(entry)) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const controls = modalFocusTargets(entry.root);
+  if (controls.length === 0) {
+    focusElement(entry.content);
+    return;
+  }
+  const active = entry.root.ownerDocument.activeElement as HTMLElement | null;
+  const index = active ? controls.indexOf(active) : -1;
+  const nextIndex = event.shiftKey
+    ? index <= 0
+      ? controls.length - 1
+      : index - 1
+    : index === -1 || index >= controls.length - 1
+      ? 0
+      : index + 1;
+  const next = controls[nextIndex];
+  if (next) focusElement(next);
 }
 
 const panelStyle = {
@@ -310,35 +342,47 @@ function ModalRoot(props: Props): ReactNode {
   useEffect(() => {
     const root = rootRef.current;
     if (!root) return;
+    const content = contentRef.current ?? root;
     const doc = root.ownerDocument;
     const win = doc.defaultView;
     const previous = doc.activeElement as HTMLElement | null;
-    const target = firstModalFocusTarget(root) ?? contentRef.current ?? root;
-    focusModalElement(target);
+    const entry: ModalStackEntry = { root, content };
+    modalStack.push(entry);
+    const target = firstModalFocusTarget(root) ?? content;
+    focusElement(target);
     const onKeyDown = (event: KeyboardEvent) => {
+      if (!isTopModal(entry)) return;
+      if (event.key === 'Tab') {
+        trapModalTab(event, entry);
+        return;
+      }
       if (event.key !== 'Escape') return;
       const cancel = onCancelRef.current;
       if (!cancel) return;
       event.preventDefault();
-      if (event.repeat === true) return;
       event.stopPropagation();
+      if (event.repeat === true) return;
       cancel();
     };
     const onBack = (event: Event) => {
+      if (!isTopModal(entry)) return;
       const cancel = onCancelRef.current;
       if (!cancel) return;
       event.preventDefault();
       event.stopImmediatePropagation();
       cancel();
     };
-    // Capture on the document/window so plugin Back/Escape closes the modal before the QAM panel.
+    // Capture on the document/window so only the topmost modal handles Back/Escape before the
+    // QAM panel and its Dialog focus contract apply to plugin modals too.
     doc.addEventListener('keydown', onKeyDown, true);
     win?.addEventListener('zerodeck:qam-back', onBack, true);
     return () => {
+      const index = modalStack.lastIndexOf(entry);
+      if (index >= 0) modalStack.splice(index, 1);
       doc.removeEventListener('keydown', onKeyDown, true);
       win?.removeEventListener('zerodeck:qam-back', onBack, true);
       if (previous && previous !== doc.body && isModalFocusTarget(previous)) {
-        focusModalElement(previous);
+        focusElement(previous);
       }
     };
   }, []);
@@ -626,25 +670,14 @@ export function bindPluginModalOwner(owner: object, content: unknown): unknown {
   return createElement(PluginModalOwnerScope, { owner }, content as ReactNode);
 }
 
-/** Host wrapper that moves focus into a modal root and restores the opener when it unmounts. */
+/**
+ * Host wrapper for a Steam-rooted modal. Focus capture/restore and the Tab trap live only in
+ * {@link ModalRoot}, so the host never overrides the modal's own focus target.
+ */
 function ModalHost(props: Props): ReactNode {
-  const hostRef = useRef<HTMLDivElement | null>(null);
-  useEffect(() => {
-    const host = hostRef.current;
-    if (!host) return;
-    const doc = host.ownerDocument;
-    const previous = doc.activeElement as HTMLElement | null;
-    focusModalElement(firstModalFocusTarget(host) ?? host);
-    return () => {
-      if (previous && previous !== doc.body && isModalFocusTarget(previous)) {
-        focusModalElement(previous);
-      }
-    };
-  }, []);
   return createElement(
     'div',
     {
-      ref: hostRef,
       className: 'zerodeck-modal-host-frame',
       'data-zd-modal-host': 'true',
       tabIndex: -1,

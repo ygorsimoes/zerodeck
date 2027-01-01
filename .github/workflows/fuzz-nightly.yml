@@ -1,8 +1,7 @@
 name: Fuzz (nightly)
 
-# Runs `just fuzz-all 300` once a night: the `--seeds 1:8` lane for `packages/platform/archives`
-# and the 5-minute VM `--fuzz` lane for both `packages/platform/archives` and
-# `packages/runtime/ws_session`. Every lane runs independently, fails closed on zero executed /
+# Runs `just fuzz-all 300` once a night. `just _fuzz-all` is the source of truth for the package
+# list, seed/fuzz modes and durations; every lane runs independently, fails closed on zero executed /
 # refused / failed tests, writes a per-target summary, and uploads logs (including `--replay`
 # tokens) whether the run passes or fails.
 

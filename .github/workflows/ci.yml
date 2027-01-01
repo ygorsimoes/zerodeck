@@ -49,6 +49,8 @@ jobs:
       - uses: ./.github/actions/blood-image
       - name: Blood check, graph, version, license, tests, 7 shipped app builds (+ apps/policy) and 44 TS parity
         run: just check-blood
+      - name: Documentation links, anchors and required pages
+        run: just docs-links
       - name: Benchmark smoke (smoke profile, ZeroDeck, no thresholds)
         run: just bench-smoke
       - name: Write benchmark smoke summary (no thresholds)
@@ -212,14 +214,6 @@ jobs:
             ZERODECK_REQUIRE_BUILD_ID=1
           cache-from: type=gha,scope=runtime
           cache-to: type=gha,mode=max,scope=runtime,ignore-error=true
-      - name: Verify the runtime image ships no frontend source maps
-        run: |
-          set -euo pipefail
-          maps="$(docker run --rm --entrypoint find zerodeck:runtime /opt/zerodeck/frontend -type f -name '*.js.map' -print)"
-          if [[ -n "${maps}" ]]; then
-            echo "unexpected source maps in /opt/zerodeck/frontend: ${maps}" >&2
-            exit 1
-          fi
       - name: Export the packaged browser harness from the same Buildx builder
         env:
           ZERODECK_BROWSER_HARNESS: ${{ runner.temp }}/browser-harness

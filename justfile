@@ -88,10 +88,15 @@ setup:
     {{ if native == "true" { "true" } else { "docker build --build-arg DEV_UID=\"${ZERODECK_BUILD_UID}\" --build-arg DEV_GID=\"${ZERODECK_BUILD_GID}\" -t " + blood_image + " -f tools/blood/Dockerfile tools/blood" } }}
     {{ dev }} just _deps
 
-# Core checks before a PR: Blood checks/tests/builds, policy tools, Python, frontend, website and release checks
+# Core checks before a PR: Blood checks/tests/builds, policy tools, docs links, Python, frontend, website and release checks
 [group('dev')]
 check:
     {{ dev }} just _check
+
+# Show grouped environment diagnostics (same as ./scripts/dev doctor)
+[group('dev')]
+doctor *args:
+    ./scripts/dev doctor {{ args }}
 
 # Build and run zerodeckd via scripts/dev (dev home ./.dev-home; extra args pass to scripts/dev, e.g. --port 1400)
 [group('dev')]
@@ -113,7 +118,7 @@ clean:
 # Check documentation links, local anchors and required pages
 [group('dev')]
 docs-links:
-    {{ dev }} just _docs-links
+    just _docs-links
 
 # Format frontend code
 [group('dev')]
@@ -125,7 +130,7 @@ fmt:
 lint:
     {{ dev }} just _blood-lint _py-lint _deps _fe-lint
 
-# Run every test suite (Blood native + VM, Python worker host, frontend)
+# Run Blood (native + VM lane), Python worker host and frontend tests (excludes website)
 [group('dev')]
 test:
     {{ dev }} just _blood-test _py-test _fe-test
@@ -142,9 +147,9 @@ shell:
 
 # ─── CI and maintainer lanes ─────────────────────────────────────────────────────────────────────
 
-# Run the full local CI gate: check + Python matrix + infra lint + smoke + root-only tests
+# Run the full local CI gate: check + docs links + Python matrix + infra lint + smoke + root-only tests
 [group('ci')]
-ci: check py-matrix lint-infra smoke test-privileged
+ci: check py-matrix lint-infra smoke test-privileged _docs-links
 
 # Lifecycle: installer, host transaction, recovery journal and activation Blood suites
 [group('ci')]
@@ -455,6 +460,7 @@ down:
 [group('release')]
 logs:
     docker compose logs -f zerodeckd
+
 # Start the runtime image, wait until healthy, probe /healthz and stop it
 [group('release')]
 smoke *flags="--build": _blood-build-dev
@@ -496,23 +502,23 @@ dist tag image="zerodeck:runtime":
     just _dist all "{{ tag }}" "{{ image }}"
 
 # Compatibility alias: run the smoke benchmark (startup, idle PSS, RPC) on ZeroDeck
-[group('release')]
+[group('bench')]
 perf:
     just _perf
 
 # Compatibility alias: run the smoke RPC workload (ping, echo, pipeline) on ZeroDeck
-[group('release')]
+[group('bench')]
 perf-workload:
     just _perf-workload
 
 # Run the benchmark suite: profile (smoke|quick), comma-separated targets, scenario (startup|idle|rpc|all).
 # Builds zerodeck-bench and zerodeckd, then runs them as a non-root container user with results under bench/results.
-[group('release')]
+[group('bench')]
 bench profile="quick" targets="zerodeck" scenario="all":
     just _bench "{{ profile }}" "{{ targets }}" "{{ scenario }}"
 
 # Benchmark CI smoke: smoke profile, all v1 scenarios, ZeroDeck target (no thresholds).
-[group('release')]
+[group('bench')]
 bench-smoke:
     just _bench "smoke" "zerodeck" "all"
 
@@ -522,22 +528,22 @@ dist-managed tag image="zerodeck:runtime":
     just _dist managed "{{ tag }}" "{{ image }}"
 
 # Capture a comparable baseline (commit, binary digest, host, startup/idle/rpc) under bench/results/baseline-<label>
-[group('release')]
+[group('bench')]
 bench-baseline profile="quick" label="":
     just _bench-baseline "{{ profile }}" "{{ label }}"
 
 # Profile a Blood entry with `blood profile` (non-gating; default: bench.main -- --version)
-[group('release')]
+[group('bench')]
 bench-profile entry="bench.main" *args:
     {{ blood }} blood profile --release --alloc "{{ entry }}" {{ if args == "" { "-- --version" } else { args } }}
 
 # Save a `blood bench` microbenchmark baseline (non-gating; default name: baseline)
-[group('release')]
+[group('bench')]
 bench-save name="baseline" *args:
     {{ blood }} blood bench --save "{{ name }}" {{ args }} bench/benchmarks.blood
 
 # Compare `blood bench` microbenchmarks against a saved baseline (non-gating)
-[group('release')]
+[group('bench')]
 bench-compare baseline="baseline" *args:
     {{ blood }} blood bench --compare "{{ baseline }}" {{ args }} bench/benchmarks.blood
 
@@ -738,6 +744,11 @@ _test-release-package archive:
 _check-runtime tag image:
     #!/usr/bin/env bash
     set -euo pipefail
+    maps="$(docker run --rm --entrypoint find "{{ image }}" /opt/zerodeck/frontend -type f -name '*.js.map' -print)"
+    if [[ -n "${maps}" ]]; then
+        echo "unexpected source maps in /opt/zerodeck/frontend: ${maps}" >&2
+        exit 1
+    fi
     base="http://127.0.0.1:${ZERODECK_PORT:-1337}"
     expected="${ZERODECK_EXPECTED_BUILD_ID:?set ZERODECK_EXPECTED_BUILD_ID to the build id embedded in the image}"
     # A disposable home writable by the image's own unprivileged user. A checkout directory owned by
@@ -906,7 +917,7 @@ _check-runtime tag image:
 # ─── Implementations (run where the public recipe decided: container or native) ─────────────────
 
 [private]
-_check: _blood-lint _blood-test _dto-check _blood-build _release-security-check _py-lint _py-test _deps _fe-lint _fe-build _fe-build-e2e _fe-test _website-lint _website-check _website-build _website-test _release-script-checks
+_check: _blood-lint _blood-test _dto-check _blood-build _release-security-check _docs-links _py-lint _py-test _deps _fe-lint _fe-build _fe-build-e2e _fe-test _website-lint _website-check _website-build _website-test _release-script-checks
 
 [private]
 _fmt: _deps
@@ -929,9 +940,9 @@ _blood-build-policy:
 [private]
 _blood-test: _blood-build-policy
     {{ blood }} ./.blood/bin/zerodeck-policy test-gate --engine native
-    # `blood test --engine vm` across the whole workspace refuses the 277 host-effect tests and
-    # 4 tests that hit Blood's 64 MiB VM byte cap (exit 2). `BLOOD_TEST_VM=1` runs the VM
-    # lane for pure tests while keeping host-effect/native-only tests executed instead of refused.
+    # `blood test --engine vm` across the whole workspace refuses host-effect tests and tests
+    # above Blood's 64 MiB VM byte cap (exit 2). `BLOOD_TEST_VM=1` makes test-gate select pure
+    # packages (caps: [] / test_caps: [] / no FFI) and invoke `blood test --engine vm` explicitly.
     {{ blood }} env BLOOD_TEST_VM=1 ./.blood/bin/zerodeck-policy test-gate
 
 [private]
@@ -1152,6 +1163,37 @@ _toolchain-sync: _blood-build-release
     else
         expect "Dockerfile blood Ubuntu base vs tools/blood/Dockerfile" "${ubuntu_main}" "${ubuntu_blood}"
     fi
+    # `gh` pins live in both Dockerfiles (dev image and Blood release stage); keep them in sync.
+    gh_version_main="$(sed -n 's/^ARG GH_VERSION=//p' Dockerfile | head -n1)"
+    gh_version_blood="$(sed -n 's/^ARG GH_VERSION=//p' tools/blood/Dockerfile | head -n1)"
+    gh_amd64_main="$(sed -n 's/^ARG GH_SHA256_AMD64=//p' Dockerfile | head -n1)"
+    gh_amd64_blood="$(sed -n 's/^ARG GH_SHA256_AMD64=//p' tools/blood/Dockerfile | head -n1)"
+    gh_arm64_main="$(sed -n 's/^ARG GH_SHA256_ARM64=//p' Dockerfile | head -n1)"
+    gh_arm64_blood="$(sed -n 's/^ARG GH_SHA256_ARM64=//p' tools/blood/Dockerfile | head -n1)"
+    if [[ -z "${gh_version_main}" || -z "${gh_version_blood}" ]]; then
+        echo "error: Dockerfiles must declare ARG GH_VERSION" >&2
+        fail=1
+    else
+        expect "GH_VERSION Dockerfile vs tools/blood/Dockerfile" "${gh_version_main}" "${gh_version_blood}"
+    fi
+    if [[ -z "${gh_amd64_main}" || -z "${gh_amd64_blood}" ]]; then
+        echo "error: Dockerfiles must declare ARG GH_SHA256_AMD64" >&2
+        fail=1
+    else
+        expect "GH_SHA256_AMD64 Dockerfile vs tools/blood/Dockerfile" "${gh_amd64_main}" "${gh_amd64_blood}"
+    fi
+    if [[ -z "${gh_arm64_main}" || -z "${gh_arm64_blood}" ]]; then
+        echo "error: Dockerfiles must declare ARG GH_SHA256_ARM64" >&2
+        fail=1
+    else
+        expect "GH_SHA256_ARM64 Dockerfile vs tools/blood/Dockerfile" "${gh_arm64_main}" "${gh_arm64_blood}"
+    fi
+    for gh_sha in "${gh_amd64_main}" "${gh_arm64_main}"; do
+        if [[ ! "${gh_sha}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "error: Dockerfile has an invalid gh SHA-256 digest: ${gh_sha}" >&2
+            fail=1
+        fi
+    done
     pnpm="$(sed -n 's/.*"packageManager": "pnpm@\([^"]*\)".*/\1/p' package.json)"
     expect "Dockerfile pnpm vs package.json packageManager" "${pnpm}" \
         $(grep -oE 'pnpm@[0-9][0-9.]*' Dockerfile | cut -d@ -f2) \

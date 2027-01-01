@@ -110,7 +110,7 @@ pub fn usage_text() -> str {
     b.push_str("  ./scripts/dev doctor [options]     show a grouped environment diagnostics report\n")
     b.push_str("  ./scripts/dev logs [-f]            show (or follow) the dev daemon log\n")
     b.push_str("  ./scripts/dev clean [--yes]        stop the dev daemon and remove the dev home\n")
-    b.push_str("  ./scripts/dev check                run blood check and available policy gates\n")
+    b.push_str("  ./scripts/dev check                fast Blood+policy subset; run `just check` for the full local gate\n")
     b.push_str("  ./scripts/dev --help               show this help\n\n")
     b.push_str("Entry point:\n")
     b.push_str("  ./scripts/dev is the canonical command backed by the Blood dev CLI (apps/dev, zerodeck-dev).\n")

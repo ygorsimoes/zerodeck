@@ -182,9 +182,10 @@ common contributor commands:
 | Recipe | What it runs |
 |---|---|
 | `just setup` | Creates `${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}`, builds `zerodeck-dev:local` and `zerodeck-blood-dev:0.0.29`, installs workspace deps |
-| `just check` | Local `_check` subset: Blood lint/tests/DTO/builds/release-security, Python lint/tests, frontend and website lint/build/tests, release-script checks; excludes `docs-links`, `lint-infra`, `py-matrix`, Docker/lifecycle/clean-host and privileged checks |
+| `just doctor` | Grouped environment diagnostics (same as `./scripts/dev doctor`) |
+| `just check` | Local `_check` subset: Blood lint/tests/DTO/builds/release-security, Python lint/tests, frontend and website lint/build/tests, release-script checks, `docs-links`; excludes `lint-infra`, `py-matrix`, Docker/lifecycle/clean-host and privileged checks |
 | `just ci` | `check` + `py-matrix` + `lint-infra` + `smoke` + `test-privileged` (a local subset; `.github/workflows/ci.yml` is authoritative and adds Docker `check-runtime`, lifecycle/recovery/qualification, clean-host and bench-smoke) |
-| `just check-blood` | `_blood-lint` (`zerodeck-policy graph`, `zerodeck-policy license`, `zerodeck-policy symbol-floor`, `zerodeck-release versions check`, `blood check`), `_blood-test` (native + `BLOOD_TEST_VM=1` `zerodeck-policy test-gate`), `_dto-check`, `_blood-build` (all 7 shipped app binaries; `apps/policy` is built in `_policy-check`), `_release-security-check` |
+| `just check-blood` | `_blood-lint` (`zerodeck-policy graph`, `zerodeck-policy license`, `zerodeck-policy symbol-floor`, `zerodeck-release versions check`, `blood check`), `_blood-test` (native + `BLOOD_TEST_VM=1` `zerodeck-policy test-gate`, which runs pure packages under `blood test --engine vm`), `_dto-check`, `_blood-build` (all 7 shipped app binaries; `apps/policy` is built in `_policy-check`), `_release-security-check` |
 | `just check-policy` | `_policy-check` + `zerodeck-release website badge --check` |
 | `just docs-links` | Check Markdown relative links, bare `#anchor` fragments and required pages |
 | `just dev [args]` | Calls `./scripts/dev run [args]` (e.g. `just dev --port 1400`) |

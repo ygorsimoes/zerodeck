@@ -75,6 +75,12 @@ shim that resolves or installs the pinned Blood toolchain on bare hosts and then
 `exec`s `zerodeck-dev` from `apps/dev`. Run `./scripts/dev --help` for the complete subcommand and
 flag reference; the `apps/dev` sources are the implementation reference.
 
+| Component | Responsibility |
+|---|---|
+| `apps/dev` (`zerodeck-dev`) | Native Blood dev CLI: `args.blood`, `terminal.blood` (color policy, width, wrapping, timing, reuse summary), `paths.blood` (pins, `hash` SHA-256 fingerprints, `dev.env`/`zd`), `runtime.blood` (Blood/Docker/toolchain probes), `net_probe.blood` (`std.sys.Net` loopback HTTP), `build.blood` (preflight, `std.sys.Fs.lock`, build plan, frontend staging), `doctor.blood` (grouped report, `fix:` lines, `Next step`, color-TTY `Start here` block on failing runs; plain/pipe output keeps the summary only and omits that block), `lifecycle.blood` (`check`, launch, `logs`, `clean`, `sha256`, `http-get`) |
+| `scripts/dev` + `scripts/dev.sh` | Thin bootstrap shim: reads `tools/blood/toolchain.env` and `tools/node-toolchain.env`, handles `--help` and bare-host diagnostics, builds/caches `zerodeck-dev` and `exec`s it |
+| `scripts/lib/dev-bootstrap.sh` | Cache/lock helpers, checksum-verified downloads with TTY timing/spinner, user-space Blood/Node/pnpm installs, and bootstrap runtime resolution on hosts without Blood or Docker |
+
 ### Subcommands
 
 | Subcommand | Description |

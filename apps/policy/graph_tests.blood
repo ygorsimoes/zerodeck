@@ -586,7 +586,7 @@ test "graph enforces apps/website allowed deps and capability ceiling" {
         gt_write_file(
             root.clone(),
             "apps/website/package.blood",
-            "/// website: synthetic test package.\nPackage {\n    name: \"website\"\n    version: \"0.1.7\"\n    caps: [.Fs, .Stdio, .Env, .Net]\n    test_caps: []\n    deps: [\n        Dep { name: \"web\", source: .Git { url: \"https://github.com/anomalyco/blood-web.git\", rev: \"0000000000000000000000000000000000000000\", path: \"pkg/web\" } }\n        Dep { name: \"md\", source: .Blood }\n    ]\n}\n",
+            "/// website: synthetic test package.\nPackage {\n    name: \"website\"\n    version: \"0.1.7\"\n    caps: [.Fs, .Stdio, .Env, .Net]\n    test_caps: []\n    deps: [\n        Dep { name: \"web\", source: .Git { url: \"https://github.com/anomalyco/blood-web.git\", rev: \"0000000000000000000000000000000000000000\", path: \"pkg/web\" } }\n        Dep { name: \"motion\", source: .Blood }\n    ]\n}\n",
         )
         let bad_report: GraphReport = check_graph_files(root)
         assert !bad_report.is_ok()
@@ -594,7 +594,7 @@ test "graph enforces apps/website allowed deps and capability ceiling" {
         assert gt_errors_contain(bad_report.errors.view_of(), "exceed the ceiling")
         assert gt_errors_contain(
             bad_report.errors.view_of(),
-            "apps/website (website) depends on 'md' outside the AGENTS.md §2/§4 allowed dependencies",
+            "apps/website (website) depends on 'motion' outside the AGENTS.md §2/§4 allowed dependencies",
         )
     }
 }

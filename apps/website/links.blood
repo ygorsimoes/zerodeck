@@ -1,0 +1,324 @@
+/// Relative documentation link rewriting and URL helpers (port of `website/src/lib/remark-links.ts`).
+namespace website
+
+priv const GITHUB_BASE: str = "https://github.com/ygorsimoes/zerodeck"
+
+priv fn is_alpha_ascii(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_digit_ascii(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn normalize_base(value: str) -> str {
+    let s: str = value.trim().clone()
+    let end: u64 = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return ""
+    }
+    let trimmed: str = s[0u64..end].clone()
+    if trimmed == "/" || trimmed.len() == 0u64 {
+        return ""
+    }
+    if trimmed.byte(0u64) == 47u8 {
+        trimmed
+    } else {
+        "/${trimmed}"
+    }
+}
+
+/// Route for a documentation slug (`""` -> `/zerodeck/docs/`).
+pub fn docs_route(slug: str, base: str = "/zerodeck") -> str {
+    let b: str = normalize_base(base)
+    let start: u64 = 0u64
+    let end: u64 = slug.len()
+    while start < end && slug.byte(start) == 47u8 {
+        start += 1u64
+    }
+    while end > start && slug.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    let clean: str = slug[start..end].clone()
+    let docs_base: str = "${b}/docs"
+    if clean.len() == 0u64 {
+        "${docs_base}/"
+    } else {
+        "${docs_base}/${clean}/"
+    }
+}
+
+/// Route for a documentation slug's raw markdown file (`""` -> `/zerodeck/docs.md`).
+pub fn markdown_route(slug: str, base: str = "/zerodeck") -> str {
+    let b: str = normalize_base(base)
+    let start: u64 = 0u64
+    let end: u64 = slug.len()
+    while start < end && slug.byte(start) == 47u8 {
+        start += 1u64
+    }
+    while end > start && slug.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    let clean: str = slug[start..end].clone()
+    let docs_base: str = "${b}/docs"
+    if clean.len() == 0u64 {
+        "${b}/docs.md"
+    } else {
+        "${docs_base}/${clean}.md"
+    }
+}
+
+priv fn is_non_relative_url(value: str) -> bool {
+    if value.len() == 0u64 {
+        return false
+    }
+    let b0: u8 = value.byte(0u64)
+    if b0 == 35u8 || b0 == 47u8 {
+        // `#fragment`, `/root`, or `//protocol-relative`.
+        return true
+    }
+    if !is_alpha_ascii(b0) {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < value.len() {
+        let b: u8 = value.byte(i)
+        if b == 58u8 {
+            return true
+        }
+        if is_alpha_ascii(b) || is_digit_ascii(b) || b == 43u8 || b == 46u8 || b == 45u8 {
+            i += 1u64
+            continue
+        }
+        return false
+    }
+    false
+}
+
+priv fn split_url(raw_url: str) -> (str, str, str) {
+    let hash: u64 = std.bytes.find_byte(raw_url, 0u64, raw_url.len(), 35u8)
+    let anchor: str = ""
+    let before_hash: str = if hash < raw_url.len() {
+        anchor = raw_url[hash..raw_url.len()].clone()
+        raw_url[0u64..hash].clone()
+    } else {
+        raw_url.clone()
+    }
+    let query_pos: u64 = std.bytes.find_byte(before_hash, 0u64, before_hash.len(), 63u8)
+    let query: str = ""
+    let pathname: str = if query_pos < before_hash.len() {
+        query = before_hash[query_pos..before_hash.len()].clone()
+        before_hash[0u64..query_pos].clone()
+    } else {
+        before_hash
+    }
+    (pathname, query, anchor)
+}
+
+priv fn source_dirname(source_path: str) -> str {
+    let i: u64 = source_path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if source_path.byte(i) == 47u8 {
+            if i == 0u64 {
+                return "/"
+            }
+            return source_path[0u64..i].clone()
+        }
+    }
+    "."
+}
+
+priv fn normalize_repo_path(joined: str, raw_url: str, source_path: str) -> str fails { WebsiteError } {
+    if joined.len() > 0u64 && joined.byte(0u64) == 47u8 {
+        fail WebsiteError.Invalid { message: "Relative link \"${raw_url}\" from \"${source_path}\" escapes the repository root" }
+    }
+    let parts: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= joined.len() {
+        if i == joined.len() || joined.byte(i) == 47u8 {
+            let seg: str = joined[start..i].clone()
+            if seg.len() > 0u64 && seg != "." {
+                if seg == ".." {
+                    if parts.len() == 0u64 {
+                        fail WebsiteError.Invalid { message: "Relative link \"${raw_url}\" from \"${source_path}\" escapes the repository root" }
+                    }
+                    let _ = try { parts.pop()? } catch { std.NotFound { .. } => "".clone() }
+                } else {
+                    parts.push(seg)
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if parts.len() == 0u64 {
+        return ".".clone()
+    }
+    std.text.join(parts, "/")
+}
+
+priv fn stat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Resolves one relative Markdown URL from `source_path` against published docs or the repo tree.
+pub fn resolve_relative_link(
+    raw_url: str,
+    source_path: str,
+    manifest: [ManifestEntry],
+    repo_root: str,
+    base_path: str = "/zerodeck",
+) -> str needs { std.sys.Fs } fails { WebsiteError } {
+    if raw_url.len() == 0u64 || is_non_relative_url(raw_url.clone()) || raw_url.starts_with("?") {
+        return raw_url.clone()
+    }
+    let (pathname, query, anchor) = split_url(raw_url.clone())
+    if pathname.len() == 0u64 {
+        return raw_url.clone()
+    }
+    let dir: str = source_dirname(source_path.clone())
+    let joined: str = if dir == "." {
+        pathname.clone()
+    } else if dir == "/" {
+        "/${pathname}"
+    } else {
+        "${dir}/${pathname}"
+    }
+    let repo_path: str = normalize_repo_path(joined, raw_url.clone(), source_path.clone())?
+    let base: str = normalize_base(base_path.clone())
+
+    let published_slug: Option<str> = .None
+    for entry in manifest {
+        if entry.source == repo_path {
+            published_slug = .Some(entry.slug.clone())
+            break
+        }
+    }
+    if published_slug is .Some(slug) {
+        return "${docs_route(slug, base)}${query}${anchor}"
+    }
+
+    let absolute: str = join_path(repo_root.clone(), repo_path.clone())
+    let target_opt: Option<std.sys.Stat> = stat_opt(absolute)
+    let target: std.sys.Stat = match target_opt {
+        .Some(t) => t,
+        .None => {
+            let kind: str = if repo_path.ends_with(".md") { "markdown" } else { "internal" }
+            fail WebsiteError.Invalid { message: "Unknown ${kind} link \"${raw_url}\" referenced from \"${source_path}\" (resolved to \"${repo_path}\")" }
+        }
+    }
+    let is_dir: bool = target.kind is .Dir
+
+    let is_asset_path: bool = repo_path == "docs/assets" || repo_path.starts_with("docs/assets/")
+    if is_asset_path {
+        let rest: str = if repo_path == "docs/assets" {
+            "".clone()
+        } else {
+            repo_path[12u64..repo_path.len()].clone()
+        }
+        let asset_start: u64 = 0u64
+        while asset_start < rest.len() && rest.byte(asset_start) == 47u8 {
+            asset_start += 1u64
+        }
+        let asset_path: str = rest[asset_start..rest.len()].clone()
+        if asset_path.len() == 0u64 || is_dir {
+            fail WebsiteError.Invalid { message: "Unsupported documentation asset link \"${raw_url}\" in \"${source_path}\"" }
+        }
+        return "${base}/docs/assets/${asset_path}${query}${anchor}"
+    }
+
+    let kind: str = if is_dir { "tree" } else { "blob" }
+    "${GITHUB_BASE}/${kind}/main/${repo_path}${query}${anchor}"
+}
+
+priv fn starts_with_ci_at(text: str, at: u64, prefix: str) -> bool {
+    if at + prefix.len() > text.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        let a: u8 = text.byte(at + i)
+        let b: u8 = prefix.byte(i)
+        if a >= 65u8 && a <= 90u8 {
+            a += 32u8
+        }
+        if b >= 65u8 && b <= 90u8 {
+            b += 32u8
+        }
+        if a != b {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    is_alpha_ascii(b) || is_digit_ascii(b) || b == 95u8
+}
+
+/// Rewrites relative `src`/`href` attributes inside a raw HTML fragment
+/// (port of `resolveRawHtml` from `remark-links.ts`).
+pub fn rewrite_raw_html(
+    value: str,
+    source_path: str,
+    manifest: [ManifestEntry],
+    repo_root: str,
+    base_path: str = "/zerodeck",
+) -> str needs { std.sys.Fs } fails { WebsiteError } {
+    let out = std.bytes.Bytes.with_capacity(value.len() + 16u64)
+    let i: u64 = 0u64
+    let seg_start: u64 = 0u64
+    while i < value.len() {
+        let prev_word: bool = i > 0u64 && is_word_byte(value.byte(i - 1u64))
+        let attr_len: u64 = if !prev_word && starts_with_ci_at(value.clone(), i, "src=") {
+            4u64
+        } else if !prev_word && starts_with_ci_at(value.clone(), i, "href=") {
+            5u64
+        } else {
+            0u64
+        }
+        if attr_len == 0u64 || i + attr_len >= value.len() {
+            i += 1u64
+            continue
+        }
+        let quote: u8 = value.byte(i + attr_len)
+        if quote != 34u8 && quote != 39u8 {
+            i += 1u64
+            continue
+        }
+        let url_start: u64 = i + attr_len + 1u64
+        let url_end: u64 = url_start
+        while url_end < value.len() && value.byte(url_end) != quote {
+            url_end += 1u64
+        }
+        if url_end >= value.len() {
+            break
+        }
+        let url: str = value[url_start..url_end].clone()
+        if url.len() == 0u64 || is_non_relative_url(url.clone()) {
+            i = url_end + 1u64
+            continue
+        }
+        let resolved: str = resolve_relative_link(url, source_path.clone(), manifest, repo_root.clone(), base_path.clone())?
+        if seg_start < url_start {
+            out.push_str(value[seg_start..url_start].clone())
+        }
+        out.push_str(resolved)
+        seg_start = url_end
+        i = url_end
+    }
+    if seg_start < value.len() {
+        out.push_str(value[seg_start..value.len()].clone())
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

@@ -242,7 +242,7 @@ priv fn g_rules() -> GraphRuleSet {
             "md", "network_policy", "semver", "tar", "tls_native", "toml", "trust_crypto",
         ])),
         g_set("apps/signer", gp_str_list(["contracts", "trust_crypto"])),
-        g_set("apps/website", gp_str_list(["contracts", "web", "web.build", "web.runtime"])),
+        g_set("apps/website", gp_str_list(["contracts", "md", "syntax", "web", "web.build", "web.runtime"])),
         g_set("tools/dto_gen", []),
         g_set("bench", gp_str_list(["contracts", "http"])),
         g_set("packages/contracts", []),

@@ -6,6 +6,8 @@ import { test } from 'vite-plus/test';
 import { JSDOM } from 'jsdom';
 import { act, createElement } from 'react';
 
+import { createQamVisibilityStore } from '../src/qam/native/visibility-store.ts';
+
 function installDom(): JSDOM {
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
     url: 'http://127.0.0.1/',
@@ -99,6 +101,7 @@ function createRouter() {
 async function mountApp(
   options: {
     confirm?: (message: string) => boolean | Promise<boolean>;
+    nativeVisibility?: ReturnType<typeof createQamVisibilityStore>;
   } = {},
 ) {
   const dom = installDom();
@@ -115,6 +118,7 @@ async function mountApp(
         origin: 'http://127.0.0.1:1337',
         getToken: () => 'tok',
         ...(options.confirm ? { confirm: options.confirm } : {}),
+        ...(options.nativeVisibility ? { nativeVisibility: options.nativeVisibility } : {}),
       }),
     );
   });
@@ -280,6 +284,39 @@ test('the injected confirm seam still works without rendering the dialog', async
     const uninstalls = app.router.calls.filter((call) => call.route === 'loader/uninstall_plugin');
     assert.equal(uninstalls.length, 1);
     assert.deepEqual(uninstalls[0]?.args, ['Demo']);
+  } finally {
+    await app.run(() => app.root.unmount());
+  }
+});
+
+test('hiding native visibility resolves the pending confirm and clears its back-stack entry', async () => {
+  const nativeVisibility = createQamVisibilityStore();
+  const app = await mountApp({ nativeVisibility });
+  try {
+    await openUninstallDialog(app);
+    assert.ok(app.document.querySelector('[role="dialog"]'));
+    await app.run(() => {
+      nativeVisibility.set(true);
+      nativeVisibility.set(false);
+    });
+    assert.equal(app.document.querySelector('[role="dialog"]'), null);
+    assert.equal(app.document.querySelector('[data-testid="zerodeck-qam-panel"]'), null);
+    assert.equal(
+      app.router.calls.some((call) => call.route === 'loader/uninstall_plugin'),
+      false,
+      'cancelling through native visibility must resolve the confirm promise with false',
+    );
+
+    await app.run(() => {
+      app.document.querySelector<HTMLButtonElement>('[data-testid="zerodeck-qam-toggle"]')?.click();
+    });
+    assert.ok(app.document.querySelector('[data-testid="zerodeck-qam-panel"]'));
+    await app.run(() => pressEscape(app.window));
+    assert.equal(
+      app.document.querySelector('[data-testid="zerodeck-qam-panel"]'),
+      null,
+      'a stale back-stack entry must not consume the first Back after reopening',
+    );
   } finally {
     await app.run(() => app.root.unmount());
   }

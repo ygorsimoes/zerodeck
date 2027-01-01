@@ -585,6 +585,13 @@ priv fn cleanup_rep(scratch_root: str, home: str, label: str, failed: bool) need
     }
 }
 
+priv fn plugin_install_dir(target: TargetId, home: str) -> str {
+    match target {
+        .Decky => "${home}/homebrew/plugins",
+        _ => "${home}/plugins",
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Scenario runners
 // ---------------------------------------------------------------------------
@@ -624,7 +631,8 @@ priv fn run_startup_scenario(
 
         let log_path: str = "${home}/logs/daemon.log"
         let t0: u64 = monotonic_now_ns()
-        let launched_res = launch_daemon(
+        let launched_res = launch_target(
+            target,
             LaunchSpec {
                 home: home.clone(),
                 daemon_bin: daemon_bin.clone(),
@@ -785,7 +793,7 @@ priv fn run_idle_scenario(
         }
     }
 
-    match install_echo_fixtures("${home}/plugins", plugin_count) {
+    match install_echo_fixtures(plugin_install_dir(target, home.clone()), plugin_count) {
         .Ok(_) => {}
         .Err(err) => {
             raw.error_counts = add_error_count(raw.error_counts, "fixture")
@@ -805,7 +813,8 @@ priv fn run_idle_scenario(
     }
 
     let log_path: str = "${home}/logs/daemon.log"
-    let launched_res = launch_daemon(
+    let launched_res = launch_target(
+        target,
         LaunchSpec {
             home: home.clone(),
             daemon_bin: daemon_bin.clone(),
@@ -1103,7 +1112,7 @@ priv fn run_rpc_scenario(
         }
     }
 
-    match install_echo_fixtures("${home}/plugins", 1u64) {
+    match install_echo_fixtures(plugin_install_dir(target, home.clone()), 1u64) {
         .Ok(_) => {}
         .Err(err) => {
             raw.error_counts = add_error_count(raw.error_counts, "fixture")
@@ -1123,7 +1132,8 @@ priv fn run_rpc_scenario(
     }
 
     let log_path: str = "${home}/logs/daemon.log"
-    let launched_res = launch_daemon(
+    let launched_res = launch_target(
+        target,
         LaunchSpec {
             home: home.clone(),
             daemon_bin: daemon_bin.clone(),
@@ -1392,6 +1402,20 @@ pub fn execute(
 } {
     let checked: Config = preflight(config)?
     let daemon_bin: str = resolve_daemon_bin()
+    let wants_decky: bool = false
+    for t in checked.targets.clone() {
+        if t is .Decky {
+            wants_decky = true
+        }
+    }
+    let decky_bin_opt: Option<str> = if wants_decky {
+        match resolve_decky_bin() {
+            .Ok(path) => .Some(path),
+            .Err(err) => return .Err(err),
+        }
+    } else {
+        .None
+    }
     let spec: ProfileSpec = effective_profile_spec(checked.profile, checked.protocol)
     let probe: ProbeKind = checked.probe
     let scenarios: Vec<Scenario> = selected_scenarios(checked.scenario)
@@ -1400,13 +1424,21 @@ pub fn execute(
     let ti: u64 = 0u64
     while ti < checked.targets.len() {
         let target: TargetId = checked.targets[ti]
+        let target_bin: str = if target is .Decky {
+            match decky_bin_opt.clone() {
+                .Some(path) => path,
+                .None => daemon_bin.clone(),
+            }
+        } else {
+            daemon_bin.clone()
+        }
         let si: u64 = 0u64
         while si < scenarios.len() {
             let scenario: Scenario = scenarios[si]
             let res: ScenarioResult = match scenario {
-                .Startup => run_startup_scenario(target, spec, daemon_bin, scratch_root, probe),
-                .Idle => run_idle_scenario(target, spec, daemon_bin, scratch_root, probe),
-                .Rpc => run_rpc_scenario(target, spec, daemon_bin, scratch_root, probe),
+                .Startup => run_startup_scenario(target, spec, target_bin.clone(), scratch_root, probe),
+                .Idle => run_idle_scenario(target, spec, target_bin.clone(), scratch_root, probe),
+                .Rpc => run_rpc_scenario(target, spec, target_bin.clone(), scratch_root, probe),
             }
             results.push(res)
             si = si + 1u64

@@ -23,7 +23,18 @@ pub const NOT_MEASURED_IN_CI: [str; 3] = [
     "Idle CPU % (when dedicated cgroup v2 is unavailable on shared runners)",
 ]
 
-/// One summarized metric with the flat statistics and the R3 per-target object.
+/// Compact per-player metric statistics (flat metric fields mirror the zerodeck stats).
+@derive(Eq)
+pub struct SummaryStats {
+    pub median: f64
+    pub min: f64
+    pub max: f64
+    pub cv: f64
+    pub n: u64
+    pub stability: str
+}
+
+/// One summarized metric with the flat ZeroDeck statistics and optional rival statistics.
 pub struct SummaryMetric {
     pub id: str
     pub group: str
@@ -37,6 +48,24 @@ pub struct SummaryMetric {
     pub cv: f64
     pub n: u64
     pub stability: str
+    pub decky: Option<SummaryStats>
+}
+
+/// Pinned rival metadata recorded in `rivals[]` (from `bench/rivals.json`).
+@derive(Eq)
+pub struct SummaryRival {
+    pub id: str
+    pub target: str
+    pub display_name: str
+    pub version: str
+    pub license: str
+    pub packaging: str
+    pub artifact_sha256: str
+    pub binary_bytes: u64
+    pub source_url: str
+    pub asset_url: str
+    pub published_at: str
+    pub measured_date: Option<str>
 }
 
 /// Complete schema v2 summary document.
@@ -56,6 +85,7 @@ pub struct BenchmarkSummary {
     pub zerodeck_version: Option<str>
     pub blood_version: Option<str>
     pub build_flags: str
+    pub rivals: Vec<SummaryRival>
     pub metrics: Vec<SummaryMetric>
 }
 
@@ -151,6 +181,7 @@ pub fn summarize_samples_metric(
         cv,
         n,
         stability,
+        decky: .None,
     })
 }
 
@@ -178,6 +209,7 @@ pub fn summarize_single_metric(
         cv: 0.0,
         n: 1u64,
         stability: "ok".clone(),
+        decky: .None,
     }
 }
 
@@ -295,20 +327,37 @@ priv fn result_scenario_matches(r: std.json.Value, scenario: str) -> bool {
     }
 }
 
-priv fn result_target_is_zerodeck(r: std.json.Value) -> bool {
+priv fn result_target_is(r: std.json.Value, target: str) -> bool {
     match bg_json_str_field(r, "target") {
-        .Some(t) => t == "zerodeck",
+        .Some(t) => t == target,
         .None => false,
     }
 }
 
-priv fn find_scenario_result(results: std.json.Value, scenario: str) -> Option<std.json.Value> {
+priv fn results_has_target(results: std.json.Value, target: str) -> bool {
     for r in bg_json_array(results, "results") {
-        if result_target_is_zerodeck(r.clone()) && result_scenario_matches(r.clone(), scenario) {
+        if result_target_is(r, target) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_scenario_result_for(
+    results: std.json.Value,
+    scenario: str,
+    target: str,
+) -> Option<std.json.Value> {
+    for r in bg_json_array(results, "results") {
+        if result_target_is(r.clone(), target) && result_scenario_matches(r.clone(), scenario) {
             return .Some(r.clone())
         }
     }
     .None
+}
+
+priv fn find_scenario_result(results: std.json.Value, scenario: str) -> Option<std.json.Value> {
+    find_scenario_result_for(results, scenario, "zerodeck")
 }
 
 priv fn result_raw(r: std.json.Value) -> std.json.Value {
@@ -375,54 +424,24 @@ priv fn complete_pss_samples(idle_raw: std.json.Value) -> Vec<u64> {
     out
 }
 
-/// Pure builder for a schema v2 summary from raw `environment.json` and `results.json` text.
-/// `protocol_override`/`probe_override`/`runner_class_override` let fresh gate runs record exact
-/// metadata; when `None`, protocol/probe are inferred from the raw startup samples and the runner
-/// class defaults to the host CPU class.
-pub fn build_summary_from_raw(
-    env_text: str,
-    results_text: str,
-    protocol_override: Option<ProtocolVersion>,
-    probe_override: Option<ProbeKind>,
-    runner_class_override: Option<str>,
-) -> Result<BenchmarkSummary, BenchError> {
-    let env = parse_json_text(env_text, "environment.json")?
-    let results = parse_json_text(results_text, "results.json")?
-
-    let protocol_version: u64 = match protocol_override {
-        .Some(p) => ProtocolVersion.as_u64(p),
-        .None => infer_protocol_version(results.clone()),
-    }
-    let probe_label: str = match probe_override {
-        .Some(p) => ProbeKind.schema_label(p),
-        .None => infer_probe_label(results.clone()),
-    }
-
-    let host = match bg_json_obj_field(env.clone(), "host") {
-        .Some(h) => h,
-        .None => std.json.Value.Null,
-    }
-    let build = match bg_json_obj_field(env.clone(), "build") {
-        .Some(b) => b,
-        .None => std.json.Value.Null,
-    }
-    let toolchain = match bg_json_obj_field(env.clone(), "toolchain") {
-        .Some(t) => t,
-        .None => std.json.Value.Null,
-    }
-    let cpus: Option<u64> = bg_json_opt_u64(host.clone(), "cpus")
-    let runner_class: str = match runner_class_override {
-        .Some(rc) => rc.clone(),
-        .None => match cpus {
-            .Some(n) => "shared-${n}vcpu",
-            .None => "unknown".clone(),
-        },
-    }
-
+/// Extracts the summary metrics for one target from a parsed raw results document.
+priv fn extract_target_metrics(
+    build: std.json.Value,
+    results: std.json.Value,
+    target: str,
+    binary_bytes_override: Option<u64>,
+) -> Vec<SummaryMetric> {
     let metrics: Vec<SummaryMetric> = []
 
-    // binary size from the measured daemon recorded in environment.json.
-    match bg_json_opt_u64(build.clone(), "binary_size_bytes") {
+    let binary_bytes: Option<u64> = match binary_bytes_override {
+        .Some(n) => .Some(n),
+        .None => if target == "zerodeck" {
+            bg_json_opt_u64(build.clone(), "binary_size_bytes")
+        } else {
+            .None
+        },
+    }
+    match binary_bytes {
         .Some(bytes) => {
             metrics.push(summarize_single_metric(
                 "binary_bytes".clone(),
@@ -437,9 +456,8 @@ pub fn build_summary_from_raw(
         .None => {}
     }
 
-    // startup latency (ms).
     let total_errors: u64 = 0u64
-    match find_scenario_result(results.clone(), "startup") {
+    match find_scenario_result_for(results.clone(), "startup", target) {
         .Some(r) => {
             let raw = result_raw(r)
             total_errors = total_errors + sum_error_counts(raw.clone())
@@ -461,8 +479,7 @@ pub fn build_summary_from_raw(
         .None => {}
     }
 
-    // idle PSS (KiB) from complete samples.
-    match find_scenario_result(results.clone(), "idle") {
+    match find_scenario_result_for(results.clone(), "idle", target) {
         .Some(r) => {
             let raw = result_raw(r)
             total_errors = total_errors + sum_error_counts(raw.clone())
@@ -498,8 +515,7 @@ pub fn build_summary_from_raw(
         .None => {}
     }
 
-    // RPC latency and throughput.
-    match find_scenario_result(results.clone(), "rpc") {
+    match find_scenario_result_for(results.clone(), "rpc", target) {
         .Some(r) => {
             let raw = result_raw(r)
             total_errors = total_errors + sum_error_counts(raw.clone())
@@ -574,7 +590,6 @@ pub fn build_summary_from_raw(
         .None => {}
     }
 
-    // errors_total is always emitted when a results document was supplied.
     metrics.push(summarize_single_metric(
         "errors_total".clone(),
         "errors".clone(),
@@ -584,6 +599,128 @@ pub fn build_summary_from_raw(
         "".clone(),
         total_errors.to_f64(),
     ))
+    metrics
+}
+
+priv fn stats_from_metric(m: SummaryMetric) -> SummaryStats {
+    SummaryStats {
+        median: m.median,
+        min: m.min,
+        max: m.max,
+        cv: m.cv,
+        n: m.n,
+        stability: m.stability.clone(),
+    }
+}
+
+priv fn find_metric_index(metrics: Vec<SummaryMetric>, id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < metrics.len() {
+        if metrics[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn summary_rival_from_pin(pin: RivalPin) -> SummaryRival {
+    SummaryRival {
+        id: pin.id.clone(),
+        target: pin.target.clone(),
+        display_name: pin.display_name.clone(),
+        version: pin.version.clone(),
+        license: pin.license.clone(),
+        packaging: pin.packaging.clone(),
+        artifact_sha256: pin.sha256.clone(),
+        binary_bytes: pin.size_bytes,
+        source_url: pin.source_url.clone(),
+        asset_url: pin.url.clone(),
+        published_at: pin.published_at.clone(),
+        measured_date: pin.measured_date.clone(),
+    }
+}
+
+/// Pure builder for a schema v2 summary from raw `environment.json` and `results.json` text,
+/// optionally attaching the pinned rival metadata (`rivals[]` plus per-metric `decky` stats).
+/// `protocol_override`/`probe_override`/`runner_class_override` let fresh gate runs record exact
+/// metadata; when `None`, protocol/probe are inferred from the raw startup samples and the runner
+/// class defaults to the host CPU class.
+pub fn build_summary_from_raw_with_rival(
+    env_text: str,
+    results_text: str,
+    protocol_override: Option<ProtocolVersion>,
+    probe_override: Option<ProbeKind>,
+    runner_class_override: Option<str>,
+    rival_pin: Option<RivalPin>,
+) -> Result<BenchmarkSummary, BenchError> {
+    let env = parse_json_text(env_text, "environment.json")?
+    let results = parse_json_text(results_text, "results.json")?
+
+    let protocol_version: u64 = match protocol_override {
+        .Some(p) => ProtocolVersion.as_u64(p),
+        .None => infer_protocol_version(results.clone()),
+    }
+    let probe_label: str = match probe_override {
+        .Some(p) => ProbeKind.schema_label(p),
+        .None => infer_probe_label(results.clone()),
+    }
+
+    let host = match bg_json_obj_field(env.clone(), "host") {
+        .Some(h) => h,
+        .None => std.json.Value.Null,
+    }
+    let build = match bg_json_obj_field(env.clone(), "build") {
+        .Some(b) => b,
+        .None => std.json.Value.Null,
+    }
+    let toolchain = match bg_json_obj_field(env.clone(), "toolchain") {
+        .Some(t) => t,
+        .None => std.json.Value.Null,
+    }
+    let cpus: Option<u64> = bg_json_opt_u64(host.clone(), "cpus")
+    let runner_class: str = match runner_class_override {
+        .Some(rc) => rc.clone(),
+        .None => match cpus {
+            .Some(n) => "shared-${n}vcpu".clone(),
+            .None => "unknown".clone(),
+        },
+    }
+
+    let metrics: Vec<SummaryMetric> = extract_target_metrics(
+        build.clone(),
+        results.clone(),
+        "zerodeck",
+        .None,
+    )
+    let rivals: Vec<SummaryRival> = []
+    if results_has_target(results.clone(), "decky") {
+        let decky_bytes: Option<u64> = match rival_pin.clone() {
+            .Some(pin) => .Some(pin.size_bytes),
+            .None => .None,
+        }
+        let decky_metrics: Vec<SummaryMetric> = extract_target_metrics(
+            build.clone(),
+            results.clone(),
+            "decky",
+            decky_bytes,
+        )
+        let i: u64 = 0u64
+        while i < metrics.len() {
+            let id: str = metrics[i].id.clone()
+            match find_metric_index(decky_metrics.clone(), id) {
+                .Some(di) => {
+                    metrics[i].decky = .Some(stats_from_metric(decky_metrics[di].clone()))
+                }
+                .None => {}
+            }
+            i = i + 1u64
+        }
+        match rival_pin.clone() {
+            .Some(pin) => rivals.push(summary_rival_from_pin(pin)),
+            .None => {}
+        }
+    }
 
     .Ok(BenchmarkSummary {
         schema_version: SUMMARY_SCHEMA_VERSION,
@@ -601,8 +738,27 @@ pub fn build_summary_from_raw(
         zerodeck_version: bg_json_opt_str(toolchain.clone(), "zerodeck_version"),
         blood_version: bg_json_opt_str(toolchain.clone(), "blood_version"),
         build_flags: SUMMARY_BUILD_FLAGS.clone(),
+        rivals,
         metrics,
     })
+}
+
+/// Backwards-compatible builder without rival metadata (ZeroDeck-only summary).
+pub fn build_summary_from_raw(
+    env_text: str,
+    results_text: str,
+    protocol_override: Option<ProtocolVersion>,
+    probe_override: Option<ProbeKind>,
+    runner_class_override: Option<str>,
+) -> Result<BenchmarkSummary, BenchError> {
+    build_summary_from_raw_with_rival(
+        env_text,
+        results_text,
+        protocol_override,
+        probe_override,
+        runner_class_override,
+        .None,
+    )
 }
 
 /// Resolves an explicit runner class override from environment (`ZERODECK_BENCH_RUNNER_CLASS`,
@@ -640,6 +796,23 @@ priv fn write_metric_stat_number(mut w: std.json.Writer, value: f64, unit: str) 
     }
 }
 
+priv fn write_summary_stats(mut w: std.json.Writer, stats: SummaryStats, unit: str) {
+    w.begin_object()
+    w.key("median")
+    write_metric_stat_number(mut w, stats.median, unit.clone())
+    w.key("min")
+    write_metric_stat_number(mut w, stats.min, unit.clone())
+    w.key("max")
+    write_metric_stat_number(mut w, stats.max, unit.clone())
+    w.key("cv")
+    w.f64(stats.cv)
+    w.key("n")
+    w.u64(stats.n)
+    w.key("stability")
+    w.str(stats.stability)
+    w.end_object()
+}
+
 priv fn write_summary_metric(mut w: std.json.Writer, m: SummaryMetric) {
     w.begin_object()
     w.key("id")
@@ -666,21 +839,56 @@ priv fn write_summary_metric(mut w: std.json.Writer, m: SummaryMetric) {
     w.u64(m.n)
     w.key("stability")
     w.str(m.stability.clone())
+    let z_stats = SummaryStats {
+        median: m.median,
+        min: m.min,
+        max: m.max,
+        cv: m.cv,
+        n: m.n,
+        stability: m.stability.clone(),
+    }
     w.key("zerodeck")
-    w.begin_object()
-    w.key("median")
-    write_metric_stat_number(mut w, m.median, m.unit.clone())
-    w.key("min")
-    write_metric_stat_number(mut w, m.min, m.unit.clone())
-    w.key("max")
-    write_metric_stat_number(mut w, m.max, m.unit.clone())
-    w.key("cv")
-    w.f64(m.cv)
-    w.key("n")
-    w.u64(m.n)
-    w.key("stability")
-    w.str(m.stability)
+    write_summary_stats(mut w, z_stats, m.unit.clone())
+    match m.decky.clone() {
+        .Some(d) => {
+            w.key("decky")
+            write_summary_stats(mut w, d.clone(), m.unit.clone())
+            if m.median > 0.0 && d.median > 0.0 {
+                w.key("ratio")
+                w.f64(round_decimals(d.median / m.median, 2u64))
+            }
+        }
+        .None => {}
+    }
     w.end_object()
+}
+
+priv fn write_summary_rival(mut w: std.json.Writer, r: SummaryRival) {
+    w.begin_object()
+    w.key("id")
+    w.str(r.id)
+    w.key("target")
+    w.str(r.target)
+    w.key("display_name")
+    w.str(r.display_name)
+    w.key("version")
+    w.str(r.version)
+    w.key("license")
+    w.str(r.license)
+    w.key("packaging")
+    w.str(r.packaging)
+    w.key("artifact_sha256")
+    w.str(r.artifact_sha256)
+    w.key("binary_bytes")
+    w.u64(r.binary_bytes)
+    w.key("source_url")
+    w.str(r.source_url)
+    w.key("asset_url")
+    w.str(r.asset_url)
+    w.key("published_at")
+    w.str(r.published_at)
+    w.key("measured_date")
+    write_opt_str(mut w, r.measured_date)
     w.end_object()
 }
 
@@ -731,6 +939,11 @@ pub fn render_summary_json(s: BenchmarkSummary) -> str {
 
     w.key("rivals")
     w.begin_array()
+    let ri: u64 = 0u64
+    while ri < s.rivals.len() {
+        write_summary_rival(mut w, s.rivals[ri].clone())
+        ri = ri + 1u64
+    }
     w.end_array()
 
     w.key("metrics")
@@ -815,13 +1028,28 @@ pub fn summarize_to_file(
     protocol_override: Option<ProtocolVersion>,
     probe_override: Option<ProbeKind>,
     runner_class_override: Option<str>,
-) -> Result<BenchmarkSummary, BenchError> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<BenchmarkSummary, BenchError> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let (env_text, results_text) = read_raw_input(input)?
     let runner_override: Option<str> = match runner_class_override {
         .Some(v) => .Some(v.clone()),
         .None => runner_class_env_override(),
     }
-    let summary: BenchmarkSummary = build_summary_from_raw(env_text, results_text, protocol_override, probe_override, runner_override)?
+    let pin_opt: Option<RivalPin> = if std.text.contains(results_text.clone(), "decky") {
+        match load_decky_pin() {
+            .Ok(pin) => .Some(pin),
+            .Err(err) => return .Err(err),
+        }
+    } else {
+        .None
+    }
+    let summary: BenchmarkSummary = build_summary_from_raw_with_rival(
+        env_text,
+        results_text,
+        protocol_override,
+        probe_override,
+        runner_override,
+        pin_opt,
+    )?
     let json: str = render_summary_json(summary.clone())
     write_summary_file(out, json)?
     .Ok(summary)

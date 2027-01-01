@@ -316,7 +316,7 @@ priv fn chmod_dir(path: str, mode: u32) -> Result<(), BenchError> needs { std.sy
     }
 }
 
-priv fn ensure_dir_mode(path: str, mode: u32) -> Result<(), BenchError> needs { std.sys.Fs } {
+pub fn ensure_dir_mode(path: str, mode: u32) -> Result<(), BenchError> needs { std.sys.Fs } {
     let exists: bool = try {
         std.sys.Fs.exists(path.clone())?
     } catch {
@@ -436,7 +436,7 @@ pub fn prepare_scratch(home: str) -> Result<(), BenchError> needs { std.sys.Fs }
     .Ok(())
 }
 
-priv fn validate_scratch(home: str) -> Result<str, BenchError> needs { std.sys.Fs } {
+pub fn validate_scratch(home: str) -> Result<str, BenchError> needs { std.sys.Fs } {
     if home.len == 0u64 || std.text.trim(home.clone()).len == 0u64 {
         return .Err(lifecycle_error("scratch home must be non-empty"))
     }
@@ -606,7 +606,7 @@ priv fn check_executable_file(path: str) -> Result<str, BenchError> needs { std.
     .Ok(path.clone())
 }
 
-priv fn resolve_executable(daemon_bin: str) -> Result<str, BenchError> needs { std.sys.Env, std.sys.Fs } {
+pub fn resolve_executable(daemon_bin: str) -> Result<str, BenchError> needs { std.sys.Env, std.sys.Fs } {
     if daemon_bin.len == 0u64 {
         return .Err(lifecycle_error("daemon binary path is empty"))
     }
@@ -795,7 +795,7 @@ pub fn parse_proc_stat(text: str) -> Option<ProcStat> {
     .Some(ProcStat { state, pgrp, starttime })
 }
 
-priv fn read_proc_stat(pid: u32) -> Option<ProcStat> needs { std.sys.Fs } {
+pub fn read_proc_stat(pid: u32) -> Option<ProcStat> needs { std.sys.Fs } {
     let path: str = "/proc/${pid}/stat"
     let text_opt: Option<str> = try {
         .Some(std.sys.Fs.read_text(path)?)
@@ -940,7 +940,7 @@ pub fn proc_net_has_listening(text: str, port: u16) -> bool {
     false
 }
 
-priv fn port_is_listening(port: u16) -> bool needs { std.sys.Fs } {
+pub fn port_is_listening(port: u16) -> bool needs { std.sys.Fs } {
     let v4: str = try {
         std.sys.Fs.read_text("/proc/net/tcp")?
     } catch {
@@ -957,7 +957,7 @@ priv fn port_is_listening(port: u16) -> bool needs { std.sys.Fs } {
     proc_net_has_listening(v6, port)
 }
 
-priv fn read_log_tail(path: str) -> str needs { std.sys.Fs } {
+pub fn read_log_tail(path: str) -> str needs { std.sys.Fs } {
     let text_opt: Option<str> = try {
         .Some(std.sys.Fs.read_text(path.clone())?)
     } catch {
@@ -1109,6 +1109,172 @@ pub fn launch_daemon(
             return .Err(lifecycle_error("daemon startup timed out after ${startup_timeout_ms}ms; log tail:\n${tail}"))
         }
         std.sys.Clock.sleep(std.time.millis(2i64))
+    }
+}
+
+priv fn prepare_decky_launch_dirs(home: str) -> Result<(), BenchError> needs { std.sys.Fs } {
+    let dirs: [str; 7] = ["tmp", ".cache", ".config", ".local", ".local/share", ".local/state", "homebrew/plugins"]
+    for rel in dirs {
+        ensure_dir_mode("${home}/${rel}", 0o700u32)?
+    }
+    .Ok(())
+}
+
+/// Spawns the pinned Decky Loader black-box comparator (`PluginLoader`) with an isolated
+/// non-root environment, an ephemeral free `SERVER_PORT`, scratch `PRIVILEGED_PATH`/
+/// `UNPRIVILEGED_PATH`/`TMPDIR`/`XDG_*` directories, and stdout/stderr captured to `log_path`.
+/// Waits until the chosen port is listening and the process is alive.
+pub fn launch_decky(
+    spec: LaunchSpec,
+    startup_timeout_ms: u64,
+) -> Result<LaunchedTarget, BenchError> needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Net,
+} {
+    if spec.log_path.len == 0u64 {
+        return .Err(lifecycle_error("log_path must be non-empty"))
+    }
+    let home: str = validate_scratch(spec.home.clone())?
+    let daemon_path: str = resolve_executable(spec.daemon_bin.clone())?
+    prepare_decky_launch_dirs(home.clone())?
+    let log_parent: str = match (try std.path.parent(spec.log_path.clone())) {
+        .Ok(p) => p,
+        .Err(_) => "".clone(),
+    }
+    if log_parent.len > 0u64 && log_parent != "." {
+        let parent_ok: bool = match (try std.sys.Fs.stat(log_parent.clone())) {
+            .Ok(st) => st.kind is .Dir,
+            .Err(_) => false,
+        }
+        if !parent_ok {
+            return .Err(lifecycle_error("log directory does not exist: ${log_parent}"))
+        }
+    }
+    let log_exists: bool = match (try std.sys.Fs.exists(spec.log_path.clone())) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    if log_exists {
+        let log_st: std.sys.Stat = match (try std.sys.Fs.lstat(spec.log_path.clone())) {
+            .Ok(st) => st,
+            .Err(err) => return .Err(lifecycle_error("cannot inspect log path ${spec.log_path}: ${err.kind}")),
+        }
+        if !(log_st.kind is .File) {
+            return .Err(lifecycle_error("log path is not a regular file: ${spec.log_path}"))
+        }
+    }
+    try {
+        std.sys.Fs.write(spec.log_path.clone(), Vec.new<u8>())?
+    } catch {
+        err => return .Err(lifecycle_error("cannot prepare log ${spec.log_path}: ${err.kind}")),
+    }
+
+    // Pick an ephemeral free loopback port, then release it before decky loads env SERVER_PORT.
+    let listener: std.os.Fd = match (try std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0u16),
+        std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 4i32, v6_only: .None },
+    )) {
+        .Ok(fd) => fd,
+        .Err(err) => return .Err(lifecycle_error("cannot allocate an ephemeral port for decky: ${err.kind}")),
+    }
+    let port_res = try std.sys.Net.local_port(listener)
+    let port: u16 = match port_res {
+        .Ok(p) => p,
+        .Err(err) => {
+            std.sys.Net.close_quiet(listener)
+            return .Err(lifecycle_error("cannot read ephemeral port for decky: ${err.kind}"))
+        }
+    }
+    std.sys.Net.close_quiet(listener)
+    if port == 0u16 {
+        return .Err(lifecycle_error("allocated ephemeral port for decky was 0"))
+    }
+
+    let env_overrides: Vec<str> = decky_env_overrides_from_env()
+    let user_opt: Option<str> = current_username()
+    let cmd = std.sys.command(daemon_path.clone())
+    cmd.env = std.Option.Some(decky_launch_env_for_user(home.clone(), port, user_opt, env_overrides))
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.File { path: spec.log_path.clone(), append: true },
+        stderr: std.sys.Stream.File { path: spec.log_path.clone(), append: true },
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.IoChild = match (try std.sys.spawn_io(cmd, opts)) {
+        .Ok(c) => c,
+        .Err(err) => return .Err(lifecycle_error("cannot spawn decky comparator ${daemon_path}: ${err.kind}")),
+    }
+    let pid: u32 = std.sys.IoChild.pid(child)
+    if pid == 0u32 {
+        std.sys.IoChild.abort(move child)
+        return .Err(lifecycle_error("decky spawn returned no pid"))
+    }
+    let stat_opt: Option<ProcStat> = read_proc_stat(pid)
+    let .Some(initial_stat) = stat_opt else {
+        let tail: str = read_log_tail(spec.log_path)
+        std.sys.IoChild.abort(move child)
+        return .Err(lifecycle_error("cannot read /proc/${pid}/stat after decky spawn; log tail:\n${tail}"))
+    }
+    let starttime: u64 = initial_stat.starttime
+    let start_ns: u64 = std.sys.Clock.now()
+    let deadline_ns: u64 = if ms_to_ns(startup_timeout_ms) > u64.MAX - start_ns {
+        u64.MAX
+    } else {
+        start_ns + ms_to_ns(startup_timeout_ms)
+    }
+    loop {
+        let exited: Option<std.sys.Exit> = match (try std.sys.IoChild.try_wait(mut child)) {
+            .Ok(v) => v,
+            .Err(err) => {
+                std.sys.IoChild.abort(move child)
+                return .Err(lifecycle_error("cannot poll decky pid ${pid}: ${err.kind}"))
+            }
+        }
+        if exited is .Some(_) {
+            let tail: str = read_log_tail(spec.log_path)
+            std.sys.IoChild.abort(move child)
+            return .Err(lifecycle_error("decky exited before listening; log tail:\n${tail}"))
+        }
+        if port_is_listening(port) && proc_is_alive(pid, starttime) {
+            return .Ok(LaunchedTarget {
+                pid,
+                starttime,
+                port,
+                home: home.clone(),
+                log_path: spec.log_path.clone(),
+                child,
+            })
+        }
+        let now_ns: u64 = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            let tail: str = read_log_tail(spec.log_path)
+            std.sys.IoChild.abort(move child)
+            return .Err(lifecycle_error("decky startup timed out after ${startup_timeout_ms}ms; log tail:\n${tail}"))
+        }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+}
+
+/// Launches the selected target's process (ZeroDeck daemon or pinned Decky comparator).
+pub fn launch_target(
+    target: TargetId,
+    spec: LaunchSpec,
+    startup_timeout_ms: u64,
+) -> Result<LaunchedTarget, BenchError> needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Net,
+} {
+    match target {
+        .Zerodeck => launch_daemon(spec, startup_timeout_ms),
+        .Decky => launch_decky(spec, startup_timeout_ms),
+        .DeckyRust => .Err(lifecycle_error("target 'decky-rust' is not qualified")),
     }
 }
 

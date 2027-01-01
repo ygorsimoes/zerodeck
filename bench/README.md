@@ -25,10 +25,11 @@ In scope for v1:
   are recorded in the additive `startup_phases` raw fields and `startup_phase_*` /
   `startup_daemon_*` metrics.
 - Profiles: `smoke` and `quick` only (exact numbers below).
-- Qualified target: `zerodeck` only. The static registry also lists `decky` and `decky-rust`,
-  but both are refused at preflight with exit `2` (`not qualified in v1: requires
-  operator-provided release artifact and isolation; see bench/README.md`). Nothing is downloaded
-  or simulated.
+- Qualified targets: `zerodeck` always; `decky` is the pinned Decky Loader `v4.0.0` black-box
+  comparator, qualified only with `--probe common` and a SHA-256-verified pinned binary from
+  `fetch-rival` (external cache) or `ZERODECK_BENCH_DECKY_BIN`. `decky-rust` is still refused at
+  preflight with exit `2` (`not qualified in v1: requires operator-provided release artifact and
+  isolation; see bench/README.md`). Nothing is downloaded at build time or simulated.
 - Outputs: run-local raw JSON and Markdown report under `bench/results/<run-id>/`, ignored by git.
 - Honest Linux metrics: PSS via `/proc/<pid>/smaps_rollup` only for a validated target process
   tree; CPU via a validated dedicated cgroup v2 only, otherwise `N/A` with an explicit reason.
@@ -39,9 +40,9 @@ In scope for v1:
 - `--protocol v2` (1 discarded startup warmup + odd `N = 9` reps) and `--probe common`
   (cross-target `/auth/token` -> WS -> ping -> `get_plugins` readiness contract).
 
-Explicitly deferred: `scale`, `soak`, the `full` profile, third-party target qualification and
-adapters, remote downloads, Cloud/CEF/Game Mode, QAM, FPS/frame time/energy measurements, composite
-scores and hardware performance gates. The legacy `deploy/perf` shell/Python budget tooling has been
+Explicitly deferred: `scale`, `soak`, the `full` profile, `decky-rust` and other third-party
+targets, build-time downloads (rival fetch is an explicit CLI step), Cloud/CEF/Game Mode, QAM,
+FPS/frame time/energy measurements, composite scores and hardware performance gates. The legacy `deploy/perf` shell/Python budget tooling has been
 retired; `just perf` and `just perf-workload` now forward to this suite. `--scenario scale`,
 `--scenario soak`, `--profile full`, and unknown targets/profiles/scenarios are usage errors
 (exit `2`).
@@ -56,6 +57,7 @@ zerodeck-bench summarize --input <RAW> [--out <PATH>]
 zerodeck-bench gate [--input <PATH>] [--fresh] [--run-dir <DIR>] \
     [--baseline <PATH>] [--budget <PATH>] [--bin-dir <DIR>] \
     [--strict-timing] [--output <DIR>]
+zerodeck-bench fetch-rival <decky|decky-loader>
 zerodeck-bench runtime-smoke <base-url> <build-id> [ok|fail]
 zerodeck-bench browser-smoke <base-url> [chrome-path]
 zerodeck-bench fake-daemon [--mode <MODE>] [--host <HOST>] [--port <PORT>]
@@ -78,7 +80,9 @@ zerodeck-bench --list-targets
 - `run` is the default benchmark subcommand and must be explicit; omitting it is a usage error (exit `2`).
 - `--profile`: `smoke` or `quick`; default `quick`.
 - `--targets`: comma-separated ids `zerodeck`, `decky`, `decky-rust`; default `zerodeck`.
-  Unqualified targets are refused during preflight with exit `2` before any directory is created.
+  `decky` requires `--probe common` and a SHA-256-verified pinned binary (see the rivals section);
+  unqualified/misconfigured targets are refused during preflight with exit `2` before any
+  directory is created.
 - `--scenario`: `startup`, `idle`, `rpc` or `all`; default `all` (`all` excludes deferred soak).
 - `--output`: non-empty output directory; default `bench/results` (empty/whitespace is exit `2`).
 - `--protocol`: `v1` (default; historical `smoke`/`quick` numbers unchanged) or `v2` (1 discarded
@@ -89,9 +93,14 @@ zerodeck-bench --list-targets
   satisfy the same contract).
 - `--list-targets`: prints the static registry with display name, protocol family, qualification
   status and refusal reason.
+- `fetch-rival <decky|decky-loader>`: downloads the pinned Decky Loader `v4.0.0` `PluginLoader`
+  into the external rival cache, verifies byte size and SHA-256 fail-closed, sets mode `0755`
+  (also on a matching cached copy) and prints the cache path. No download happens at build time.
 - `summarize --input <RAW> [--out <PATH>]`: converts a raw run directory (or its `results.json`,
   with sibling `environment.json`) into schema_version 2 JSON; default `--out` is
-  `bench/results/latest.json` (never committed).
+  `bench/results/latest.json` (never committed). When the raw run contains `decky` results, the
+  summary records the pinned rival in `rivals[]`, per-metric `decky` stats and `ratio`, keeping
+  the existing flat ZeroDeck fields and `zerodeck` object backwards compatible.
 - `gate [--input <PATH>] [--fresh] [--run-dir <DIR>]`: compares a summary JSON (default
   `bench/results/latest.json`) or a raw run directory against `bench/baseline.json` and
   `bench/binary-size-budget.json`; `--fresh` first runs a fresh `quick`/`zerodeck`/`all`
@@ -156,6 +165,51 @@ and `just bench-compare [baseline]` compares against it; `just bench-profile` wr
 `blood profile --release --alloc` over a Blood entry. These lanes are non-gating and separate
 from the v1 end-to-end suite and its comparability rules.
 
+## Rival pins and the Decky Loader comparator
+
+`bench/rivals.json` is the single machine-readable pin for third-party black-box comparators.
+The initial entry is Decky Loader `v4.0.0` (`id: "decky-loader"`, target `decky`):
+
+- repo/tag `SteamDeckHomebrew/decky-loader` `v4.0.0` (published `2026-12-16T23:48:52Z`),
+  asset `PluginLoader`, 35,324,064 bytes, SHA-256
+  `e8f10df8b2f7e213c70edf64567575bcffffe361518b03b5b023f1e9688560b5`, license `GPL-2.0`,
+  `packaging: "pyinstaller-bundled-cpython"`.
+- **Legal boundary:** Decky Loader is GPL-2.0 and is never copied into this repository, never
+  committed as a binary, and never added to `package.lock`, archives or licenses. The pinned
+  asset is downloaded at run time into an external cache directory and executed only as an
+  external black-box process.
+- **Cache location:** `$ZERODECK_BENCH_RIVALS_DIR`, or
+  `${XDG_CACHE_HOME:-$HOME/.cache}/zerodeck-bench/rivals`. The cache must stay outside the
+  repository checkout (inside-repo paths are refused). The deterministic filename is
+  `decky-loader-v4.0.0-PluginLoader`.
+- **Follow-on recipe contract (for H2):** run `fetch-rival decky` in the pinned image with the
+  external cache bind-mounted (for example `-e ZERODECK_BENCH_RIVALS_DIR=/rivals -v
+  "${ZERODECK_BENCH_RIVALS_DIR}:${ZERODECK_BENCH_RIVALS_DIR}"`), then run the comparison with the
+  same mount and `--targets zerodeck,decky --protocol v2 --probe common`; `summarize` reads
+  `bench/rivals.json` and emits both players for publishing.
+
+Decky qualification and launch rules:
+
+- Preflight accepts `decky` only with `--probe common` (`/healthz` and `/readyz` do not exist on
+  Decky Loader) and when `ZERODECK_BENCH_DECKY_BIN` (or the fetched cache path) is a regular
+  executable whose byte size and SHA-256 match `bench/rivals.json`. Anything else is refused with
+  exit `2`, never simulated or reported as fake numbers.
+- Non-root launch env: `CHOWN_PLUGIN_PATH=0`, `LIVE_RELOAD=0`, `LOG_LEVEL=WARNING`,
+  `SERVER_HOST=127.0.0.1`, ephemeral free `SERVER_PORT`, and scratch `HOME`,
+  `UNPRIVILEGED_PATH=<scratch>`, `PRIVILEGED_PATH=<scratch>/homebrew`, `TMPDIR=<scratch>/tmp`,
+  `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` plus
+  `UNPRIVILEGED_USER=<current user>`. The echo fixture is installed under
+  `<scratch>/homebrew/plugins` for Decky. Stdout/stderr are captured to the run scratch log and
+  retained as sanitized failure logs in `logs/`.
+- Launch knobs are env-overridable with `ZERODECK_BENCH_DECKY_CHOWN_PLUGIN_PATH`,
+  `ZERODECK_BENCH_DECKY_LIVE_RELOAD`, `ZERODECK_BENCH_DECKY_LOG_LEVEL`,
+  `ZERODECK_BENCH_DECKY_SERVER_HOST` and `ZERODECK_BENCH_DECKY_UNPRIVILEGED_USER` (overrides
+  replace the default entry).
+- The pinned binary is a PyInstaller onefile bundle embedding CPython (self-extracting into
+  `_MEIPASS`), while ZeroDeck plugins use system Python; the summary's `fairness_note` and
+  `rivals[].packaging` record this caveat. Startup is measured with the common probe on both
+  targets, and every launch is non-root.
+
 ## Environment knobs
 
 | Variable | Purpose |
@@ -166,6 +220,13 @@ from the v1 end-to-end suite and its comparability rules.
 | `ZERODECK_BENCH_COMMIT` | Optional commit override recorded in `environment.json` `build.commit` (useful when `.git` is not mounted inside the container); otherwise env `GITHUB_SHA` or the repository `.git` HEAD is read |
 | `ZERODECK_BENCH_CGROUP` | Absolute path to a delegated dedicated cgroup v2 directory under `/sys/fs/cgroup` for CPU measurement (validated and membership-verified; unset/invalid yields `cpu_percent = N/A` with the reason) |
 | `ZERODECK_BENCH_BIN` | Binary override used by `bench/run.sh` (default `.blood/bin/zerodeck-bench`) |
+| `ZERODECK_BENCH_RIVALS_DIR` | Explicit external cache directory for pinned rival binaries (default `${XDG_CACHE_HOME:-$HOME/.cache}/zerodeck-bench/rivals`) |
+| `ZERODECK_BENCH_DECKY_BIN` | Path to the pinned Decky Loader `v4.0.0` binary (default: fetched cache path); must match `bench/rivals.json` SHA-256 and size |
+| `ZERODECK_BENCH_DECKY_CHOWN_PLUGIN_PATH` | Override Decky launch env `CHOWN_PLUGIN_PATH` (default `0`) |
+| `ZERODECK_BENCH_DECKY_LIVE_RELOAD` | Override Decky launch env `LIVE_RELOAD` (default `0`) |
+| `ZERODECK_BENCH_DECKY_LOG_LEVEL` | Override Decky launch env `LOG_LEVEL` (default `WARNING`) |
+| `ZERODECK_BENCH_DECKY_SERVER_HOST` | Override Decky launch env `SERVER_HOST` (default `127.0.0.1`) |
+| `ZERODECK_BENCH_DECKY_UNPRIVILEGED_USER` | Override Decky launch env `UNPRIVILEGED_USER` (default current user from `/etc/passwd`) |
 | `ZERODECK_BLOOD_CACHE` | Host Blood package cache mounted at `/home/dev/.cache/blood` by the bench recipes (default `~/.cache/blood`, created as the caller) |
 | `ZERODECK_PYTHON_HOST` | Explicit Python host package directory forwarded to the launched daemon/plugin workers (overrides repo discovery) |
 
@@ -467,13 +528,14 @@ per-run scratch directory, never from `~/.zerodeck` or a Decky install.
 
 ## Adding a target later
 
-A new loader is not qualified by adding a name to the registry. Qualification requires an
-operator-provided release artifact (with recorded version/commit/hash), an isolated launch
+A new loader is not qualified by adding a name to the registry. Qualification requires a pinned
+`bench/rivals.json` entry (version, asset URL, SHA-256, byte size, license, packaging caveat),
+an operator-triggered `fetch-rival` step into the external cache, an isolated launch
 specification that does not touch a live Steam installation or personal home, the same public
-transport contract (`GET /auth/token`, `GET /readyz`, `/ws?auth=...`, `utilities/ping`,
-`loader/get_plugins`, `loader/call_plugin_method` with ACK matching), and an explicit
-comparability review (profile, fixture, mode/scope, host context). The suite never downloads or
-executes third-party binaries automatically and refuses unqualified targets at preflight.
+transport contract (`GET /auth/token`, `/ws?auth=...`, `utilities/ping`, `loader/get_plugins`,
+`loader/call_plugin_method` with ACK matching), and an explicit comparability review (profile,
+fixture, mode/scope, host context). Builds never download third-party binaries; unsupported
+targets are refused at preflight.
 
 ## Files
 
@@ -484,13 +546,15 @@ executes third-party binaries automatically and refuses unqualified targets at p
 | `bench/cli.blood` | Declarative `std.cli` spec and parser adapter, defaults, help/version/registry text |
 | `bench/types.blood` | `Profile`, `Scenario`, `ProfileSpec`, `Config`, `ProtocolVersion`, `ProbeKind`, `BenchError`, `ResultStatus` |
 | `bench/targets.blood` | Static target registry, qualification and preflight refusal |
-| `bench/lifecycle.blood` | Isolated daemon lifecycle, scratch safety and deterministic echo fixtures |
+| `bench/rivals.json` | Machine-readable pinned rival metadata (Decky Loader v4.0.0 URL/SHA-256/size/license/packaging/launch env) |
+| `bench/decky_adapter.blood` | Rival pin parsing/validation, external cache fetch/verification, Decky qualification and launch-env construction |
+| `bench/lifecycle.blood` | Isolated daemon and Decky comparator launch lifecycle, scratch safety and deterministic echo fixtures |
 | `bench/rpc.blood` | Native `pkg/http` loopback HTTP/WebSocket client, reply validation, persistent pipeline and readiness probe with phase breakdown |
 | `bench/metrics.blood` | Nearest-rank statistics, procfs PSS parsing/attribution, cgroup CPU validation |
 | `bench/scenarios.blood` | Scenario runners (idle fixture count, startup phase capture), metric builders and raw sample capture |
 | `bench/runner.blood` | Run directory, scratch execution, log retention and report writing |
 | `bench/report.blood` | Environment capture, JSON/Markdown renderers, comparison helpers, atomic writes |
-| `bench/bench_gate.blood` | Schema v2 `summarize` builder/renderer and `gate` evaluation/CLI (size, PSS, errors, CV-guarded timing) |
+| `bench/bench_gate.blood` | Schema v2 `summarize` builder/renderer (including `rivals[]` and per-metric `decky` stats) and `gate` evaluation/CLI (size, PSS, errors, CV-guarded timing) |
 | `bench/binary-size-budget.json` | Committed per-binary and total `--release --opt z` ceilings with `measured_with` |
 | `bench/baseline.json` | Committed schema v2 baseline summary (`quick` v2 common probe, `shared-2vcpu`) |
 | `bench/run.sh` | Thin bootstrap locating `.blood/bin/zerodeck-bench` or `$ZERODECK_BENCH_BIN` |
@@ -524,7 +588,8 @@ Smoke-check the built binary:
 bench/run.sh --help
 bench/run.sh --version
 bench/run.sh --list-targets
-bench/run.sh run --targets decky    # refused in preflight, exit 2
+bench/run.sh run --targets decky    # refused in preflight (needs --probe common + pinned binary)
+bench/run.sh fetch-rival decky      # fetch/verify pinned rival into external cache
 bench/run.sh run --profile full     # usage error, exit 2
 ```
 

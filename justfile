@@ -247,6 +247,7 @@ test-website:
 # Build the Blood static website and its Pagefind search index into website/dist-blood
 # Manual/e2e verification (offline after the build):
 #   just website-blood-build
+#   just website-blood-check   # HTTP-probes the search asset, pagefind.js and index files
 #   just website-blood-serve   # http://127.0.0.1:4322/zerodeck/
 # Pagefind 1.6.0 has no --base-url flag; search.js passes baseUrl /zerodeck/ at runtime.
 [group('website')]
@@ -258,6 +259,11 @@ website-blood-build:
 website-blood-serve:
     {{ if native == "true" { "node apps/website/serve_dist.mjs" } else { "docker compose run --rm -p 127.0.0.1:${ZERODECK_WEBSITE_BLOOD_PORT:-4322}:4322 dev node apps/website/serve_dist.mjs" } }}
 
+# Build the Blood site + Pagefind index and run the offline HTTP probe (no browser or network)
+[group('website')]
+website-blood-check:
+    {{ dev }} just _website-blood-build _website-blood-search _website-blood-probe
+
 [private]
 _website-blood-build:
     blood pkg fetch
@@ -268,6 +274,10 @@ _website-blood-build:
 [private]
 _website-blood-search:
     tools/website-assets/pagefind.sh --site website/dist-blood --output-subdir pagefind
+
+[private]
+_website-blood-probe:
+    node apps/website/check_search_index.mjs --dir website/dist-blood
 
 # Python worker host tests on one interpreter, in the official python image (e.g. `just py-test-on 3.10`)
 [group('ci')]

@@ -523,6 +523,12 @@ bench profile="quick" targets="zerodeck" scenario="all":
 bench-smoke:
     just _bench "smoke" "zerodeck" "all"
 
+# Benchmark gate: build the seven shipped release binaries, run a fresh quick v2 common-probe run
+# and enforce bench/binary-size-budget.json and bench/baseline.json (timing advisory, not strict).
+[group('bench')]
+bench-gate:
+    just _bench-gate
+
 # Package only the managed generation archive (archive root: release.json, bin, python, frontend)
 [group('release')]
 dist-managed tag image="zerodeck:runtime":
@@ -697,6 +703,52 @@ _bench profile targets scenario out="bench/results": _bench-build
 [private]
 _perf-workload:
     just _bench "smoke" "zerodeck" "rpc"
+
+[private]
+_bench-gate: _bench-build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ blood }} blood build --release --opt z zerodeck_cli.main -o .blood/bin/zerodeck
+    {{ blood }} blood build --release --opt z controller.main -o .blood/bin/zerodeckctl
+    {{ blood }} blood build --release --opt z installer.main -o .blood/bin/zerodeck-install
+    {{ blood }} blood build --release --opt z recover.main -o .blood/bin/zerodeck-recover
+    {{ blood }} blood build --release --opt z release.main -o .blood/bin/zerodeck-release
+    {{ blood }} blood build --release --opt z signer.main -o .blood/bin/zerodeck-signer
+    if [[ "{{ native }}" == "true" ]]; then
+        if [[ "$(id -u)" -eq 0 ]]; then
+            echo "error: run the benchmark gate as a non-root user; plugin workers refuse to load as root" >&2
+            exit 1
+        fi
+        exec ./bench/run.sh gate --fresh --baseline bench/baseline.json \
+            --budget bench/binary-size-budget.json --bin-dir .blood/bin --output bench/results
+    fi
+    env_args=()
+    for name in ZERODECK_BENCH_DAEMON ZERODECK_BENCH_CGROUP ZERODECK_BENCH_IDLE_PLUGINS ZERODECK_BENCH_COMMIT ZERODECK_PYTHON_HOST ZERODECK_BENCH_ROOT; do
+        if [[ -n "${!name:-}" ]]; then
+            env_args+=(-e "${name}=${!name}")
+        fi
+    done
+    cache_dir="${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}"
+    mkdir -p "${cache_dir}"
+    run_uid="${DEV_UID}"
+    run_gid="${DEV_GID}"
+    out="bench/results"
+    mkdir -p "${out}"
+    if [[ "${run_uid}" == "0" ]]; then
+        # Plugin workers refuse to run as root; run the gate as the build user.
+        run_uid="{{ build_uid }}"
+        run_gid="{{ build_gid }}"
+        chown "${run_uid}:${run_gid}" "${out}"
+    fi
+    exec docker run --rm --user "${run_uid}:${run_gid}" \
+        -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood -e PYTHONDONTWRITEBYTECODE=1 \
+        "${env_args[@]+${env_args[@]}}" \
+        -v "$PWD:/workspace" \
+        -v "${cache_dir}:/home/dev/.cache/blood" \
+        -w /workspace \
+        "{{ blood_image }}" \
+        ./bench/run.sh gate --fresh --baseline bench/baseline.json \
+            --budget bench/binary-size-budget.json --bin-dir .blood/bin --output bench/results
 
 [private]
 _bench-baseline profile label: _bench-build

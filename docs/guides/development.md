@@ -12,7 +12,7 @@ By default, `just` runs recipes inside pinned containers; `./scripts/dev` auto-d
 
 | Mode | How to select | Toolchain / image | Typical use |
 |---|---|---|---|
-| Docker dev (full) | Default for `just <recipe>` | `zerodeck-dev:local` (root `Dockerfile` `dev` stage, ~4.03 GB before build cache/volumes) | Full local checks (`just check`) and `just docs-links` separately |
+| Docker dev (full) | Default for `just <recipe>` | `zerodeck-dev:local` (root `Dockerfile` `dev` stage, ~4.03 GB before build cache/volumes) | Full local checks (`just check`, including `docs-links`) |
 | Docker Blood-only | Default for `just check-blood` / `./scripts/dev --docker` | `zerodeck-blood-dev:0.0.29` (`tools/blood/Dockerfile`, ~1.51 GB before build cache/volumes) | Fast Blood checks, tests, builds, policy tools, release helpers |
 | Native | `ZERODECK_NATIVE=1 just <recipe>` or `./scripts/dev --native` | Host Blood `0.0.29`, Clang >= 16, `lld`, `python3` >= 3.10, `pnpm@12.29.0` | Fastest loop when tools are installed locally |
 | Inside container | `just shell` (sets `ZERODECK_IN_CONTAINER=1`) | `zerodeck-dev:local` | Interactive shell where `just` runs natively automatically |
@@ -183,13 +183,12 @@ common contributor commands:
 |---|---|
 | `just setup` | Creates `${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}`, builds `zerodeck-dev:local` and `zerodeck-blood-dev:0.0.29`, installs workspace deps |
 | `just doctor` | Grouped environment diagnostics (same as `./scripts/dev doctor`) |
+| `just graph [args]` | Print the workspace package graph JSON from `zerodeck-policy` (extra args are forwarded) |
 | `just check` | Local `_check` subset: Blood lint/tests/DTO/builds/release-security, Python lint/tests, frontend and website lint/build/tests, release-script checks, `docs-links`; excludes `lint-infra`, `py-matrix`, Docker/lifecycle/clean-host and privileged checks |
-| `just ci` | `check` + `py-matrix` + `lint-infra` + `smoke` + `test-privileged` (a local subset; `.github/workflows/ci.yml` is authoritative and adds Docker `check-runtime`, lifecycle/recovery/qualification, clean-host and bench-smoke) |
+| `just ci` | `check` + `py-matrix` + `lint-infra` + `smoke` + `test-privileged` (a local subset; `.github/workflows/ci.yml` is authoritative and adds Docker `check-runtime`, lifecycle/recovery/qualification, clean-host, bench-smoke and bench-gate) |
 | `just check-blood` | `_blood-lint` (`zerodeck-policy graph`, `zerodeck-policy license`, `zerodeck-policy symbol-floor`, `zerodeck-release versions check`, `blood check`), `_blood-test` (native + `BLOOD_TEST_VM=1` `zerodeck-policy test-gate`, which runs pure packages under `blood test --engine vm`), `_dto-check`, `_blood-build` (all 7 shipped app binaries; `apps/policy` is built in `_policy-check`), `_release-security-check` |
 | `just check-policy` | `_policy-check` + `zerodeck-release website badge --check` |
 | `just docs-links` | Check Markdown relative links, bare `#anchor` fragments and required pages |
-| `just dev [args]` | Calls `./scripts/dev run [args]` (e.g. `just dev --port 1400`) |
-| `just clean` | Stop dev daemon, remove `.dev-home/`, compose services/volumes, `.blood/`, and `.dev-homebrew/` |
 
 See [CONTRIBUTING § CI](../../CONTRIBUTING.md#ci) for the authoritative job list and
 `.github/workflows/ci.yml` for the exact commands each job runs.
@@ -242,7 +241,7 @@ removed.
 
 | Tool | Commands | Purpose |
 |---|---|---|
-| `zerodeck-policy` (`apps/policy`) | `zerodeck-policy graph [--root <DIR>] [--json]` | Verifies the acyclic Blood package graph, `caps`, FFI/C-shim allowlist, `std.crypto` ban, and workspace policy |
+| `zerodeck-policy` (`apps/policy`) | `zerodeck-policy graph [--root <DIR>] [--json]` | Verifies the acyclic Blood package graph, `caps`, FFI/C-shim allowlist, `std.crypto` ban, and workspace policy; `--json` (or `just graph`) emits the package map (`nodes` with `dir`/`name`/`caps`/`test_caps`/`deps`/`doc`, plus `edges`) |
 | `zerodeck-policy` (`apps/policy`) | `zerodeck-policy license [--root <DIR>] [--lock <PATH>] [--licenses <PATH>] [--json]` | Verifies `package.lock` and `package-licenses.json` against the SPDX license and pinned-origin policy (fail closed) |
 | `zerodeck-policy` (`apps/policy`) | `zerodeck-policy symbol-floor [--max-glibc X.Y] [--max-openssl X.Y.Z] [--max-glibcxx X.Y.Z\|none] <binary>...` | Enforces the ELF64 `GLIBC`/`OPENSSL`/`GLIBCXX` symbol-version ABI floor |
 | `zerodeck-policy` (`apps/policy`) | `zerodeck-policy sysroot-sync [--root <DIR>]` | Ensures the `glibc-sysroot` stage in `Dockerfile` and `tools/blood/Dockerfile` stay identical (run by `just lint-infra`) |

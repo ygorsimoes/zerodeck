@@ -541,6 +541,74 @@ bench-smoke:
 bench-gate:
     just _bench-gate
 
+# Compare ZeroDeck against the pinned Decky Loader comparator (quick, protocol v2, common probe).
+# Requires the verified rival binary in the external cache: run `just _bench-fetch-decky` first.
+# Writes the raw run under bench/results/<run>/ and summarizes it into bench/results/latest.json.
+[group('bench')]
+bench-vs-decky: _bench-build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rivals_dir="${ZERODECK_BENCH_RIVALS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/zerodeck-bench/rivals}"
+    mkdir -p "${rivals_dir}"
+    rivals_abs="$(cd "${rivals_dir}" && pwd)"
+    out="bench/results"
+    mkdir -p "${out}"
+    if [[ -z "${ZERODECK_BENCH_COMMIT:-}" ]]; then
+        ZERODECK_BENCH_COMMIT="${GITHUB_SHA:-$(git rev-parse HEAD 2>/dev/null || true)}"
+    fi
+    export ZERODECK_BENCH_COMMIT
+    export ZERODECK_BENCH_RIVALS_DIR="${rivals_abs}"
+    if [[ "{{ native }}" == "true" ]]; then
+        if [[ "$(id -u)" -eq 0 ]]; then
+            echo "error: run the benchmark as a non-root user; plugin workers refuse to load as root" >&2
+            exit 1
+        fi
+        ./bench/run.sh run --profile quick --targets zerodeck,decky --scenario all \
+            --protocol v2 --probe common --output "${out}"
+        run_dir="$(find "${out}" -mindepth 1 -maxdepth 1 -type d -name '*-quick-zerodeck+decky-all*' -printf '%T@ %p\n' | sort -n | tail -n 1 | cut -d' ' -f2-)"
+        [[ -n "${run_dir}" && -f "${run_dir}/results.json" ]] || {
+            echo "error: no zerodeck+decky quick run directory found under ${out}" >&2
+            exit 1
+        }
+        ./bench/run.sh summarize --input "${run_dir}" --out "${out}/latest.json"
+        echo "benchmark summary: ${out}/latest.json"
+        exit 0
+    fi
+    env_args=()
+    for name in ZERODECK_BENCH_DAEMON ZERODECK_BENCH_CGROUP ZERODECK_BENCH_IDLE_PLUGINS ZERODECK_BENCH_COMMIT ZERODECK_PYTHON_HOST ZERODECK_BENCH_ROOT ZERODECK_BENCH_DECKY_BIN; do
+        if [[ -n "${!name:-}" ]]; then
+            env_args+=(-e "${name}=${!name}")
+        fi
+    done
+    cache_dir="${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}"
+    mkdir -p "${cache_dir}"
+    run_uid="${DEV_UID}"
+    run_gid="${DEV_GID}"
+    if [[ "${run_uid}" == "0" ]]; then
+        # Plugin workers refuse to run as root; run the measured targets as the build user.
+        run_uid="{{ build_uid }}"
+        run_gid="{{ build_gid }}"
+        chown "${run_uid}:${run_gid}" "${out}"
+    fi
+    docker_run=(docker run --rm --user "${run_uid}:${run_gid}"
+        -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood -e PYTHONDONTWRITEBYTECODE=1
+        -e ZERODECK_BENCH_RIVALS_DIR="${rivals_abs}"
+        "${env_args[@]+${env_args[@]}}"
+        -v "$PWD:/workspace"
+        -v "${cache_dir}:/home/dev/.cache/blood"
+        -v "${rivals_abs}:${rivals_abs}"
+        -w /workspace
+        "{{ blood_image }}")
+    "${docker_run[@]}" ./bench/run.sh run --profile quick --targets zerodeck,decky --scenario all \
+        --protocol v2 --probe common --output "${out}"
+    run_dir="$(find "${out}" -mindepth 1 -maxdepth 1 -type d -name '*-quick-zerodeck+decky-all*' -printf '%T@ %p\n' | sort -n | tail -n 1 | cut -d' ' -f2-)"
+    [[ -n "${run_dir}" && -f "${run_dir}/results.json" ]] || {
+        echo "error: no zerodeck+decky quick run directory found under ${out}" >&2
+        exit 1
+    }
+    "${docker_run[@]}" ./bench/run.sh summarize --input "${run_dir}" --out "${out}/latest.json"
+    echo "benchmark summary: ${out}/latest.json"
+
 # Package only the managed generation archive (archive root: release.json, bin, python, frontend)
 [group('release')]
 dist-managed tag image="zerodeck:runtime":
@@ -665,6 +733,32 @@ _dist mode tag image: _blood-build-release
 [private]
 _perf:
     just _bench "smoke" "zerodeck" "all"
+
+# Fetch the SHA-256-pinned Decky Loader comparator into the external rival cache (Docker wrapped).
+# The cache directory must stay outside the repository and is mounted at the same absolute path.
+[private]
+_bench-fetch-decky: _bench-build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rivals_dir="${ZERODECK_BENCH_RIVALS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/zerodeck-bench/rivals}"
+    mkdir -p "${rivals_dir}"
+    rivals_abs="$(cd "${rivals_dir}" && pwd)"
+    if [[ "{{ native }}" == "true" ]]; then
+        ZERODECK_BENCH_RIVALS_DIR="${rivals_abs}" ./bench/run.sh fetch-rival decky
+        exit 0
+    fi
+    cache_dir="${ZERODECK_BLOOD_CACHE:-$HOME/.cache/blood}"
+    mkdir -p "${cache_dir}"
+    exec docker run --rm --user "${DEV_UID}:${DEV_GID}" \
+        -e HOME=/home/dev -e BLOOD_CACHE_DIR=/home/dev/.cache/blood -e PYTHONDONTWRITEBYTECODE=1 \
+        -e ZERODECK_BENCH_RIVALS_DIR="${rivals_abs}" \
+        -e ZERODECK_BENCH_ROOT=/workspace \
+        -v "$PWD:/workspace" \
+        -v "${cache_dir}:/home/dev/.cache/blood" \
+        -v "${rivals_abs}:${rivals_abs}" \
+        -w /workspace \
+        "{{ blood_image }}" \
+        ./bench/run.sh fetch-rival decky
 
 [private]
 _bench-build:
@@ -799,6 +893,114 @@ _bench-baseline profile label: _bench-build
         printf '%s\t%s\t%s\n' "${name}" "${bytes}" "${digest}" >> "${sizes}"
     done
     cat "${sizes}"
+
+# Publish a schema v2 benchmark summary into the orphan benchmarks checkout.
+# Writes/refreshes latest.json, results/<commit>.json and history.jsonl (one line per commit,
+# capped at the 100 newest); the workflow commits and pushes the checkout afterwards.
+[private]
+_bench-publish summary="bench/results/latest.json" publish_dir="benchmarks" dry_run="false":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    summary="{{ summary }}"
+    publish_dir="{{ publish_dir }}"
+    dry_run="{{ dry_run }}"
+    if [[ -d "${summary}" ]]; then
+        if [[ -f "${summary}/latest.json" ]]; then
+            summary="${summary}/latest.json"
+        else
+            echo "error: ${summary} has no latest.json; run summarize first" >&2
+            exit 1
+        fi
+    fi
+    [[ -f "${summary}" ]] || { echo "error: benchmark summary not found: ${summary}" >&2; exit 1; }
+    [[ -n "${publish_dir}" ]] || { echo "error: publish directory must not be empty" >&2; exit 1; }
+    mkdir -p "${publish_dir}"
+    summary_abs="$(cd "$(dirname "${summary}")" && pwd)/$(basename "${summary}")"
+    publish_abs="$(cd "${publish_dir}" && pwd)"
+    script="$(cat <<'PY'
+    import json
+    import os
+    import sys
+    from pathlib import Path
+
+    summary_path = Path(sys.argv[1])
+    publish_dir = Path(sys.argv[2])
+    dry_run = sys.argv[3] == "true"
+
+    raw = summary_path.read_text(encoding="utf-8")
+    summary = json.loads(raw)
+    if not isinstance(summary, dict):
+        raise SystemExit("error: benchmark summary must be a JSON object")
+    commit = summary.get("commit")
+    if not isinstance(commit, str) or len(commit) != 40 or any(c not in "0123456789abcdef" for c in commit):
+        raise SystemExit(f"error: benchmark summary has no 40-char lowercase hex commit: {commit!r}")
+    if summary.get("schema_version") != 2:
+        raise SystemExit(f"error: expected schema_version 2 summary, got {summary.get('schema_version')!r}")
+
+    latest_path = publish_dir / "latest.json"
+    result_path = publish_dir / "results" / f"{commit}.json"
+    history_path = publish_dir / "history.jsonl"
+    entry = json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
+    if "\n" in entry:
+        raise SystemExit("error: serialized history entry is not a single line")
+
+    entries = []
+    if history_path.is_file():
+        for number, line in enumerate(history_path.read_text(encoding="utf-8").splitlines(), 1):
+            if not line.strip():
+                continue
+            try:
+                parsed = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise SystemExit(f"error: {history_path}:{number} is not valid JSON: {exc}")
+            if isinstance(parsed, dict) and parsed.get("commit") == commit:
+                continue
+            entries.append(line)
+    entries.append(entry)
+    entries = entries[-100:]
+    history_text = "\n".join(entries) + "\n"
+
+    if dry_run:
+        print(f"would publish {commit}: {latest_path}, {result_path}, {history_path} ({len(entries)} history entries)")
+        raise SystemExit(0)
+
+    def write_atomic(path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+
+    body = raw if raw.endswith("\n") else raw + "\n"
+    write_atomic(latest_path, body)
+    write_atomic(result_path, body)
+    write_atomic(history_path, history_text)
+    print(f"published {commit}: {latest_path}, {result_path}, {history_path} ({len(entries)} history entries)")
+    PY
+    )"
+    if [[ "{{ native }}" == "true" ]]; then
+        python3 -c "${script}" "${summary_abs}" "${publish_abs}" "${dry_run}"
+        exit 0
+    fi
+    docker_args=(--rm --user "${DEV_UID}:${DEV_GID}"
+        -e HOME=/home/dev -e PYTHONDONTWRITEBYTECODE=1
+        -v "$PWD:/workspace" -w /workspace)
+    prefix="${PWD}/"
+    container_summary="${summary_abs}"
+    if [[ "${summary_abs}" == "${PWD}"/* ]]; then
+        container_summary="/workspace/${summary_abs#"${prefix}"}"
+    else
+        docker_args+=(-v "${summary_abs}:${summary_abs}:ro")
+    fi
+    container_publish="${publish_abs}"
+    if [[ "${publish_abs}" == "${PWD}" ]]; then
+        container_publish="/workspace"
+    elif [[ "${publish_abs}" == "${PWD}"/* ]]; then
+        container_publish="/workspace/${publish_abs#"${prefix}"}"
+    else
+        docker_args+=(-v "${publish_abs}:${publish_abs}")
+    fi
+    exec docker run "${docker_args[@]}" "{{ blood_image }}" \
+        python3 -c "${script}" "${container_summary}" "${container_publish}" "${dry_run}"
 
 [private]
 _test-release-package archive:

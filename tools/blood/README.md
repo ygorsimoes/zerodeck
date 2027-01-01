@@ -205,11 +205,12 @@ Blood `0.0.27` bumped `CACHE_FORMAT` from 43 to 47, `0.0.28` kept `f47`, `0.0.29
 `CACHE_FORMAT` to 52 (`f52`), and `0.0.30` keeps `f52`. Old `f43`/`f47` workspace entries are not
 reused, so the first `blood check`, `blood test`, or release build after moving caches is a full
 cold rebuild. Measured
-in `zerodeck-blood-dev:0.0.28` on a 2-vCPU Linux x86_64 host, fresh cache (only
+in `zerodeck-blood-dev:0.0.28` (cache format `f47`) on a 2-vCPU Linux x86_64 host, fresh cache (only
 `v1/pkgs`/`git`/`toolchain` populated) at commit `f324d22`: `blood build --release --opt z
 daemon.main` took **44.7 s** cold and **1.2 s** warm (rebuilt bytes identical; cache 307 MiB); the
-same daemon cold build under `zerodeck-blood-dev:0.0.26` took 45.8 s. After the first build, `f52`
-objects are reused; delete old `f43/` and `f47/` directories to reclaim disk once the new toolchain
+same daemon cold build under `zerodeck-blood-dev:0.0.26` took 45.8 s. That 0.0.28 measurement
+reused `f47` objects; with `0.0.30` the cache format is `f52`, so after the first build `f52`
+objects are reused. Delete old `f43/` and `f47/` directories to reclaim disk once the new toolchain
 is validated. The 0.0.27 2-/4-shard `Release` tiers and compiler/store speedups plus the 0.0.28 and
 0.0.29 store/test-selection changes (#12426, #12427) improve build/test turnaround, not runtime
 output.

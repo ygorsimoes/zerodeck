@@ -136,6 +136,11 @@ lint:
 test:
     {{ dev }} just _blood-test _py-test _fe-test
 
+# Print the workspace package graph JSON from zerodeck-policy (extra args are forwarded)
+[group('dev')]
+graph *args:
+    just _graph {{ args }}
+
 # Probe Steam's loopback CEF targets (development only; not part of the release)
 [group('dev')]
 qam-probe *args:
@@ -1189,6 +1194,15 @@ _py-lint:
         echo "error: ruff/pyright missing from the dev image" >&2
         exit 1
     fi
+
+[private]
+_graph *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ blood }} blood pkg fetch >&2
+    {{ blood }} mkdir -p .blood/bin >&2
+    {{ blood }} blood build policy.main -o .blood/bin/zerodeck-policy >&2
+    {{ blood }} ./.blood/bin/zerodeck-policy graph --json {{ args }}
 
 [private]
 _policy-check: _blood-build-release _blood-build-policy

@@ -230,9 +230,11 @@ seed-only and `(seed: u64, word: u64)` tape-fuzzed zip tests) and the `--fuzz` l
 independently, using `zerodeck-policy fuzz-gate` to fail closed if any lane exits non-zero or reports
 `executed=0`, `failed>0`, or `refused>0`.
 
-For benchmarks, the `blood` CI job runs `just bench-smoke`, appends the latest `report.md` (when
-present) to the GitHub step summary, and uploads `bench/results/**` as the `bench-smoke-results`
-artifact (`if: always()`, 14-day retention) with no performance thresholds; see `bench/README.md`.
+For benchmarks, the `blood` CI job runs `just bench-smoke` (threshold-free; appends the latest
+`report.md` when present to the GitHub step summary and uploads `bench/results/**` as the
+`bench-smoke-results` artifact with `if: always()` and 14-day retention) and `just bench-gate` with
+`ZERODECK_BENCH_RUNNER_CLASS=github-ubuntu-latest`, which enforces the hard binary-size, error and
+runner-class idle-PSS gates (timing stays advisory); see `bench/README.md`.
 The pure-function microbenchmark lane is separate and also non-gating: `just bench-save baseline`
 records a `blood bench` baseline for the `bench_*` functions in `bench/benchmarks.blood`, and
 `just bench-compare baseline` re-runs them against it (pass extra `blood bench` flags such as

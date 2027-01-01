@@ -220,7 +220,7 @@ priv fn g_rules() -> GraphRuleSet {
         ])),
         g_set("packages/runtime/http_policy", gp_str_list(["contracts"])),
         g_set("packages/runtime/inventory", []),
-        g_set("packages/runtime/plugins", []),
+        g_set("packages/runtime/plugins", gp_str_list(["contracts"])),
         g_set("packages/runtime/replay", gp_str_list(["contracts"])),
         g_set("packages/runtime/steam", gp_str_list(["contracts"])),
         g_set("packages/terminal", []),

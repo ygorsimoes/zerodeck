@@ -19,25 +19,6 @@ pub const PLUGIN_ORDER_KEY: str = "pluginOrder"
 /// Maximum accepted length (in bytes) of a trimmed `.zerodeck-revision` marker.
 pub const MAX_REVISION_CHARS: u64 = 128u64
 
-/// Per-connection cap on in-flight plugin calls (`docs/architecture/adr/0002-bounded-plugin-calls.md`).
-priv const WS_MAX_IN_FLIGHT_CALLS: u64 = 64u64
-/// Per-connection cap on queued plugin calls.
-priv const WS_MAX_QUEUED_CALLS: u64 = 1024u64
-/// Global cap on in-flight plugin calls across all connections.
-priv const GLOBAL_MAX_IN_FLIGHT_CALLS: u64 = 256u64
-/// Per-plugin cap on concurrent executing calls.
-priv const PLUGIN_MAX_CONCURRENT_CALLS: u64 = 16u64
-/// Per-plugin ceiling on queued call bytes (8 MiB).
-priv const PLUGIN_MAX_QUEUED_CALL_BYTES: u64 = 8388608u64 // 8 MiB
-/// Maximum encoded IPC line accepted from or sent to a plugin worker (4 MiB).
-priv const MAX_IPC_LINE_BYTES: u64 = 4194304u64           // 4 MiB
-/// Deadline for one plugin RPC call (60 s).
-priv const RPC_TIMEOUT_SECS: u64 = 60u64
-/// Overall deadline for one plugin install transaction (30 min).
-priv const INSTALL_TIMEOUT_SECS: u64 = 1800u64            // 30 min
-/// Per-host cap on concurrent calls into the Python plugin host.
-priv const PY_HOST_MAX_IN_FLIGHT_CALLS: u64 = 32u64
-
 const U64_MAX: u64 = 18446744073709551615u64
 
 /// Lifecycle state of a supervised plugin worker.
@@ -612,13 +593,16 @@ priv fn check_call_allowed(
     if state == .Failed {
         return .Err(.PluginFailed { name: plugin_name.clone() })
     }
-    if ipc_line_bytes > MAX_IPC_LINE_BYTES {
+    let max_ipc_line = contracts.limits.WORKER_MAX_IPC_LINE_BYTES
+    if ipc_line_bytes > max_ipc_line {
         return .Err(.CallTooLarge {
             method: method.clone(),
-            max_bytes: MAX_IPC_LINE_BYTES,
+            max_bytes: max_ipc_line,
         })
     }
-    if conn_in_flight >= WS_MAX_IN_FLIGHT_CALLS && conn_queued >= WS_MAX_QUEUED_CALLS {
+    if conn_in_flight >= contracts.limits.WS_MAX_IN_FLIGHT_CALLS
+        && conn_queued >= contracts.limits.WS_MAX_QUEUED_CALLS
+    {
         return .Err(.TooManyPendingCalls)
     }
     .Ok(())

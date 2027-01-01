@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
+import re
 import unittest
+from pathlib import Path
 from typing import cast
 
+from zerodeck_py_host import ipc
 from zerodeck_py_host.ipc import JsonLineTransport
 
 
@@ -175,6 +179,64 @@ class JsonLineTransportConfigTests(unittest.TestCase):
         for value in (0, -1):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 _transport(_FakeReader([]), _FakeWriter(), max_in_flight=value)
+
+
+_BLOOD_U64_CONST_RE = re.compile(
+    r"^[ \t]*(?:pub[ \t]+)?const[ \t]+([A-Z0-9_]+)[ \t]*:[ \t]*u64[ \t]*=[ \t]*(.+?)[ \t]*$",
+    re.MULTILINE,
+)
+
+
+def _eval_u64_expr(expr: str) -> int:
+    cleaned = expr.split("//", 1)[0].strip().replace("_", "")
+    cleaned = re.sub(r"(?<=\d)(?:u64|u32|u16|u8|i64|i32|i16|i8)\b", "", cleaned)
+    node = ast.parse(cleaned, mode="eval").body
+
+    def walk(n: ast.expr) -> int:
+        if isinstance(n, ast.Constant) and isinstance(n.value, int):
+            return n.value
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.USub):
+            return -walk(n.operand)
+        if isinstance(n, ast.BinOp):
+            left = walk(n.left)
+            right = walk(n.right)
+            if isinstance(n.op, ast.Add):
+                return left + right
+            if isinstance(n.op, ast.Sub):
+                return left - right
+            if isinstance(n.op, ast.Mult):
+                return left * right
+            if isinstance(n.op, (ast.Div, ast.FloorDiv)) and left % right == 0:
+                return left // right
+        raise ValueError(f"unsupported Blood u64 expression: {expr!r}")
+
+    return walk(node)
+
+
+def _read_blood_u64_constants(path: Path) -> dict[str, int]:
+    constants: dict[str, int] = {}
+    text = path.read_text(encoding="utf-8")
+    for name, expr in _BLOOD_U64_CONST_RE.findall(text):
+        constants[name] = _eval_u64_expr(expr)
+    return constants
+
+
+def _find_limits_blood() -> Path | None:
+    for parent in Path(__file__).resolve().parents:
+        candidate = parent / "packages" / "contracts" / "limits.blood"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+class LimitsParityTests(unittest.TestCase):
+    def test_ipc_limits_match_blood_contract(self) -> None:
+        limits_path = _find_limits_blood()
+        if limits_path is None:
+            self.skipTest("packages/contracts/limits.blood is outside this isolated test mount")
+        constants = _read_blood_u64_constants(limits_path)
+        self.assertEqual(constants["WORKER_MAX_IPC_LINE_BYTES"], ipc.IPC_READER_LIMIT)
+        self.assertEqual(constants["WORKER_MAX_IN_FLIGHT"], ipc.DEFAULT_MAX_IN_FLIGHT)
 
 
 if __name__ == "__main__":

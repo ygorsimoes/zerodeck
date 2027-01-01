@@ -476,6 +476,18 @@ test "preflight refuses root plugin on unprivileged daemon, native+root, and mis
     assert check_privileged_admin(false, false, true, "RootPlug").is_ok()
 }
 
+test "plugin lifecycle limits match contracts.limits values" {
+    assert contracts.limits.WS_MAX_IN_FLIGHT_CALLS == 64u64
+    assert contracts.limits.WS_MAX_QUEUED_CALLS == 1024u64
+    assert contracts.limits.WS_MAX_IN_FLIGHT_CALLS_GLOBAL == 256u64
+    assert contracts.limits.WORKER_MAX_CONCURRENT_CALLS == 16u64
+    assert contracts.limits.WORKER_MAX_QUEUED_CALL_BYTES == 8388608u64
+    assert contracts.limits.WORKER_MAX_IPC_LINE_BYTES == 4194304u64
+    assert contracts.limits.WORKER_MAX_IN_FLIGHT == 32u64
+    assert contracts.limits.RPC_TIMEOUT_NS == 60000000000u64
+    assert contracts.limits.INSTALL_TIMEOUT_NS == 1800000000000u64
+}
+
 test "bounded call admission, managed settings keys, static paths, and admin operations" {
     assert check_call_allowed("P", true, false, false, .Running, .None, "ping", 100u64, 0u64, 0u64).is_ok()
     assert check_call_allowed("P", true, false, false, .Running, .None, "_private", 100u64, 0u64, 0u64).is_err()
@@ -483,11 +495,11 @@ test "bounded call admission, managed settings keys, static paths, and admin ope
         .Err(.PluginFailed { name }) => name == "P",
         _ => false,
     }
-    assert match check_call_allowed("P", true, false, false, .Running, .None, "big", MAX_IPC_LINE_BYTES + 1u64, 0u64, 0u64) {
-        .Err(.CallTooLarge { method, max_bytes }) => method == "big" && max_bytes == MAX_IPC_LINE_BYTES,
+    assert match check_call_allowed("P", true, false, false, .Running, .None, "big", contracts.limits.WORKER_MAX_IPC_LINE_BYTES + 1u64, 0u64, 0u64) {
+        .Err(.CallTooLarge { method, max_bytes }) => method == "big" && max_bytes == contracts.limits.WORKER_MAX_IPC_LINE_BYTES,
         _ => false,
     }
-    assert match check_call_allowed("P", true, false, false, .Running, .None, "q", 10u64, WS_MAX_IN_FLIGHT_CALLS, WS_MAX_QUEUED_CALLS) {
+    assert match check_call_allowed("P", true, false, false, .Running, .None, "q", 10u64, contracts.limits.WS_MAX_IN_FLIGHT_CALLS, contracts.limits.WS_MAX_QUEUED_CALLS) {
         .Err(.TooManyPendingCalls) => true,
         _ => false,
     }

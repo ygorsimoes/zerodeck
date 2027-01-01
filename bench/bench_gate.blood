@@ -1647,26 +1647,26 @@ pub fn evaluate_gate(
             continue
         }
 
-        if metric_is_noisy(base.clone()) || metric_is_noisy(now.clone()) {
-            rows.push(make_row(
-                label,
-                base_text,
-                now_text,
-                delta_text,
-                "SKIPPED (noisy CV > 20%)".clone(),
-                false,
-                false,
-                false,
-                true,
-            ))
-            ri = ri + 1u64
-            continue
-        }
-
         let delta_value: f64 = delta ?? 0.0
         let abs_delta: f64 = now.median - base.median
+        let is_noisy: bool = metric_is_noisy(base.clone()) || metric_is_noisy(now.clone())
 
         if id == "pss_kib_p50" || id == "pss_kib_max" {
+            if is_noisy {
+                rows.push(make_row(
+                    label,
+                    base_text,
+                    now_text,
+                    delta_text,
+                    "SKIPPED (noisy CV > 20%)".clone(),
+                    false,
+                    false,
+                    false,
+                    true,
+                ))
+                ri = ri + 1u64
+                continue
+            }
             let regressed: bool = delta_value > GATE_PSS_REGRESSION_PERCENT && abs(abs_delta) > GATE_PSS_FLOOR_KIB
             let verdict: str = if regressed {
                 "FAIL (+15% / 1 MiB floor)".clone()
@@ -1681,15 +1681,33 @@ pub fn evaluate_gate(
         if id == "throughput_rps" {
             let floor: f64 = GATE_THROUGHPUT_FLOOR_RPS
             let regressed: bool = delta_value < (0.0 - GATE_TIMING_REGRESSION_PERCENT) && abs(abs_delta) > floor
-            let backstop: bool = delta_value <= (0.0 - GATE_BACKSTOP_THROUGHPUT_PERCENT)
-            if regressed && backstop && !strict_timing {
+            let backstop: bool =
+                delta_value <= (0.0 - GATE_BACKSTOP_THROUGHPUT_PERCENT) && abs(abs_delta) > floor
+            if is_noisy && !backstop {
+                rows.push(make_row(
+                    label,
+                    base_text,
+                    now_text,
+                    delta_text,
+                    "SKIPPED (noisy CV > 20%)".clone(),
+                    false,
+                    false,
+                    false,
+                    true,
+                ))
+                ri = ri + 1u64
+                continue
+            }
+            if backstop && strict_timing {
+                rows.push(make_row(label, base_text, now_text, delta_text, "FAIL (backstop -35%)".clone(), true, false, true, false))
+            } else if backstop && !strict_timing {
                 if backstop_hard {
                     rows.push(make_row(label, base_text, now_text, delta_text, "FAIL (backstop -35%)".clone(), true, false, true, false))
                 } else {
                     rows.push(make_row(label, base_text, now_text, delta_text, "RETRY (backstop -35%)".clone(), false, false, true, false))
                 }
             } else if regressed && strict_timing {
-                rows.push(make_row(label, base_text, now_text, delta_text, "FAIL (-15% strict)".clone(), true, false, backstop, false))
+                rows.push(make_row(label, base_text, now_text, delta_text, "FAIL (-15% strict)".clone(), true, false, false, false))
             } else if regressed {
                 rows.push(make_row(label, base_text, now_text, delta_text, "WARN (-15% advisory)".clone(), false, true, false, false))
             } else {
@@ -1702,16 +1720,32 @@ pub fn evaluate_gate(
         // Latency metrics: startup_ms_p50 / ping_ms_p50 / echo_ms_p50 / pipeline_echo_ms_p50.
         let floor: f64 = if id == "startup_ms_p50" { GATE_STARTUP_FLOOR_MS } else { GATE_RPC_FLOOR_MS }
         let regressed: bool = delta_value > GATE_TIMING_REGRESSION_PERCENT && abs(abs_delta) > floor
-        let backstop: bool = delta_value >= GATE_BACKSTOP_LATENCY_PERCENT
-        if regressed && backstop && !strict_timing {
+        let backstop: bool = delta_value >= GATE_BACKSTOP_LATENCY_PERCENT && abs(abs_delta) > floor
+        if is_noisy && !backstop {
+            rows.push(make_row(
+                label,
+                base_text,
+                now_text,
+                delta_text,
+                "SKIPPED (noisy CV > 20%)".clone(),
+                false,
+                false,
+                false,
+                true,
+            ))
+            ri = ri + 1u64
+            continue
+        }
+        if backstop && strict_timing {
+            rows.push(make_row(label, base_text, now_text, delta_text, "FAIL (backstop +40%)".clone(), true, false, true, false))
+        } else if backstop && !strict_timing {
             if backstop_hard {
                 rows.push(make_row(label, base_text, now_text, delta_text, "FAIL (backstop +40%)".clone(), true, false, true, false))
             } else {
                 rows.push(make_row(label, base_text, now_text, delta_text, "RETRY (backstop +40%)".clone(), false, false, true, false))
             }
-        } else if (regressed || backstop) && strict_timing {
-            let verdict: str = if backstop { "FAIL (backstop +40%)".clone() } else { "FAIL (+15% strict)".clone() }
-            rows.push(make_row(label, base_text, now_text, delta_text, verdict, true, false, backstop, false))
+        } else if regressed && strict_timing {
+            rows.push(make_row(label, base_text, now_text, delta_text, "FAIL (+15% strict)".clone(), true, false, false, false))
         } else if regressed {
             rows.push(make_row(label, base_text, now_text, delta_text, "WARN (+15% advisory)".clone(), false, true, false, false))
         } else {

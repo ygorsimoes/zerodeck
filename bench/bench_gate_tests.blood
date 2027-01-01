@@ -242,6 +242,17 @@ priv fn bg_has_verdict(report: GateReport, needle: str) -> bool {
     false
 }
 
+priv fn bg_row_verdict(report: GateReport, metric: str) -> str {
+    let i: u64 = 0u64
+    while i < report.rows.len() {
+        if report.rows[i].metric == metric {
+            return report.rows[i].verdict.clone()
+        }
+        i = i + 1u64
+    }
+    "".clone()
+}
+
 test "gate clean run passes with binary budget and emits markdown table" {
     let report = evaluate_gate(
         bg_clean_summary(),
@@ -288,10 +299,10 @@ test "gate timing regressions are advisory unless --strict-timing" {
     assert bg_has_verdict(strict, "FAIL")
 }
 
-test "gate skips noisy CV > 20% comparisons" {
+test "gate skips noisy CV > 20% tight comparisons" {
     let base = bg_gate_summary_text(100.0, 25000.0, 5.0, 2.5, 3.0, 2500.0, 0u64, 0.25, "noisy")
     let base_parsed = bg_parse_summary(base.clone())
-    let now = bg_parse_summary(bg_gate_summary_text(100.0, 25000.0, 20.0, 2.5, 3.0, 2500.0, 0u64, 0.25, "noisy"))
+    let now = bg_parse_summary(bg_gate_summary_text(100.0, 25000.0, 6.0, 2.5, 3.0, 2500.0, 0u64, 0.25, "noisy"))
     let report = evaluate_gate(
         now,
         base_parsed,
@@ -304,6 +315,74 @@ test "gate skips noisy CV > 20% comparisons" {
     assert gate_advisories(report.clone()) == 0u64
     assert gate_skipped(report.clone()) >= 1u64
     assert bg_has_verdict(report, "SKIPPED")
+}
+
+test "gate noisy metrics still hit latency and throughput catastrophe backstops" {
+    let base = bg_parse_summary(bg_gate_summary_text(100.0, 25000.0, 5.0, 2.5, 3.0, 2500.0, 0u64, 0.25, "noisy"))
+    let latency_now = bg_parse_summary(bg_gate_summary_text(100.0, 25000.0, 7.5, 2.5, 3.0, 2500.0, 0u64, 0.25, "noisy"))
+    let latency_first = evaluate_gate(
+        latency_now.clone(),
+        base.clone(),
+        bg_test_budget(),
+        bg_sizes(1000u64, 500u64),
+        false,
+        false,
+    )
+    assert gate_hard_failures(latency_first.clone()) == 0u64
+    assert gate_needs_retry(latency_first.clone())
+    assert bg_row_verdict(latency_first, "ping_ms_p50 (ms)") == "RETRY (backstop +40%)"
+
+    let latency_hard = evaluate_gate(
+        latency_now,
+        base.clone(),
+        bg_test_budget(),
+        bg_sizes(1000u64, 500u64),
+        false,
+        true,
+    )
+    assert gate_hard_failures(latency_hard.clone()) >= 1u64
+    assert bg_row_verdict(latency_hard, "ping_ms_p50 (ms)") == "FAIL (backstop +40%)"
+
+    let throughput_now = bg_parse_summary(bg_gate_summary_text(100.0, 25000.0, 5.0, 2.5, 3.0, 1250.0, 0u64, 0.25, "noisy"))
+    let throughput_hard = evaluate_gate(
+        throughput_now,
+        base,
+        bg_test_budget(),
+        bg_sizes(1000u64, 500u64),
+        false,
+        true,
+    )
+    assert gate_hard_failures(throughput_hard.clone()) >= 1u64
+    assert bg_row_verdict(throughput_hard, "throughput_rps (req/s)") == "FAIL (backstop -35%)"
+}
+
+test "gate strict timing backstop respects absolute floors" {
+    let base_below = bg_parse_summary(bg_gate_summary_text(1000.0, 25000.0, 0.5, 2.5, 3.0, 2500.0, 0u64, 0.05, "ok"))
+    let now_below = bg_parse_summary(bg_gate_summary_text(1400.0, 25000.0, 0.5, 2.5, 3.0, 2500.0, 0u64, 0.05, "ok"))
+    let below = evaluate_gate(
+        now_below,
+        base_below,
+        bg_test_budget(),
+        bg_sizes(1000u64, 500u64),
+        true,
+        true,
+    )
+    assert gate_hard_failures(below.clone()) == 0u64
+    assert gate_advisories(below.clone()) == 0u64
+    assert bg_row_verdict(below, "startup_ms_p50 (ms)") == "PASS"
+
+    let base_above = bg_parse_summary(bg_gate_summary_text(2000.0, 25000.0, 0.5, 2.5, 3.0, 2500.0, 0u64, 0.05, "ok"))
+    let now_above = bg_parse_summary(bg_gate_summary_text(2800.0, 25000.0, 0.5, 2.5, 3.0, 2500.0, 0u64, 0.05, "ok"))
+    let above = evaluate_gate(
+        now_above,
+        base_above,
+        bg_test_budget(),
+        bg_sizes(1000u64, 500u64),
+        true,
+        true,
+    )
+    assert gate_hard_failures(above.clone()) >= 1u64
+    assert bg_row_verdict(above, "startup_ms_p50 (ms)") == "FAIL (backstop +40%)"
 }
 
 test "gate backstop is retry-triggered then hard failure in advisory mode" {

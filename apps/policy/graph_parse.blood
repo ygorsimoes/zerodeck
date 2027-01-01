@@ -25,6 +25,7 @@ pub struct GraphPackage {
     pub test_deps: Vec<GraphDep>,
     pub has_ffi: bool,
     pub ffi_raw: str,
+    pub doc: str,
 }
 
 /// Parsed `LockedDep` entry from `package.lock` with its caps and dependency edges.
@@ -938,6 +939,25 @@ priv fn gp_has_tls_reference(code: str) -> bool {
     false
 }
 
+/// Returns the responsibility doc text from the first `///` line of a manifest, without the
+/// leading `///`, or `""` when the first line is not a `///` doc header.
+priv fn gp_manifest_doc(text: str) -> str {
+    let lines: Vec<str> = split_lines(text)
+    if lines.len() == 0u64 {
+        return ""
+    }
+    let first: str = lines[0u64].clone()
+    if !first.starts_with("///") {
+        return ""
+    }
+    std.text.trim(first[3u64..first.len()].clone())
+}
+
+/// True when a manifest starts with a non-empty `///` responsibility doc header.
+priv fn gp_manifest_has_header(text: str) -> bool {
+    gp_manifest_doc(text).len > 0u64
+}
+
 /// Parses one `package.blood` manifest at relative path `rel` into a `GraphPackage`, appending
 /// any syntax or missing-field diagnostics to `errors`.
 priv fn gp_parse_manifest(
@@ -945,6 +965,7 @@ priv fn gp_parse_manifest(
     text: str,
     mut errors: Vec<str>,
 ) -> Option<GraphPackage> {
+    let doc: str = gp_manifest_doc(text.clone())
     let raw: str = strip_comments(text)
     let open_index: u64 = match gp_find_keyword_brace(raw.clone(), "Package") {
         .Some(idx) => idx,
@@ -1023,6 +1044,7 @@ priv fn gp_parse_manifest(
         test_deps,
         has_ffi,
         ffi_raw,
+        doc,
     })
 }
 

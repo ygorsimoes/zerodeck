@@ -227,6 +227,8 @@ priv fn g_check_root(root: str) -> GraphReport needs { std.sys.Fs } {
             packages: 0u64,
             errors,
             no_manifests: true,
+            nodes: [],
+            edges: [],
         }
     }
     if !bench_exists && !bench_probe_error {
@@ -412,10 +414,14 @@ priv fn g_check_root(root: str) -> GraphReport needs { std.sys.Fs } {
     )
     g_check_workspace(root_abs.clone(), rules, mut errors)
 
+    let nodes: Vec<GraphNode> = g_graph_nodes(packages.view_of())
+    let edges: Vec<GraphEdge> = g_graph_edges(packages.view_of())
     GraphReport {
         packages: packages.len(),
         errors,
         no_manifests: false,
+        nodes,
+        edges,
     }
 }
 

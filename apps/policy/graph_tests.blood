@@ -28,14 +28,18 @@ priv fn gt_write_file(root: str, rel: str, content: str) needs { std.sys.Fs, std
 }
 
 priv fn gt_app_manifest(name: str) -> str {
-    "Package {\n    name: \"${name}\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n}\n"
+    "/// ${name}: synthetic test package.\nPackage {\n    name: \"${name}\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n}\n"
 }
 
 priv fn gt_bench_manifest(caps: str, test_caps: str, deps: str) -> str {
-    "Package {\n    name: \"bench\"\n    version: \"0.1.7\"\n    caps: ${caps}\n    test_caps: ${test_caps}\n    deps: ${deps}\n}\n"
+    "/// bench: synthetic test package.\nPackage {\n    name: \"bench\"\n    version: \"0.1.7\"\n    caps: ${caps}\n    test_caps: ${test_caps}\n    deps: ${deps}\n}\n"
 }
 
 priv fn gt_contracts_manifest(test_caps: str, verify_caps: str) -> str {
+    "/// contracts: synthetic test package.\nPackage {\n    name: \"contracts\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: ${test_caps}\n    test_deps: [Dep { name: \"verify\", source: .Blood, caps: ${verify_caps} }]\n}\n"
+}
+
+priv fn gt_contracts_manifest_no_header(test_caps: str, verify_caps: str) -> str {
     "Package {\n    name: \"contracts\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: ${test_caps}\n    test_deps: [Dep { name: \"verify\", source: .Blood, caps: ${verify_caps} }]\n}\n"
 }
 
@@ -72,9 +76,9 @@ priv fn gt_setup(root: str) needs { std.sys.Fs, std.test.Asserts } {
         ),
     )
     gt_write_file(root, "packages/contracts/package.blood", gt_contracts_manifest("[]", "[]"))
-    gt_write_file(root, "packages/platform/notify/package.blood", "Package {\n    name: \"notify\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n    ffi: Ffi {\n        symbols: [\"getenv\"]\n    }\n}\n")
+    gt_write_file(root, "packages/platform/notify/package.blood", "/// notify: synthetic test package.\nPackage {\n    name: \"notify\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n    ffi: Ffi {\n        symbols: [\"getenv\"]\n    }\n}\n")
     gt_write_file(root, "packages/platform/notify/notify.blood", gt_notify_source(""))
-    gt_write_file(root, "packages/platform/storage/package.blood", "Package {\n    name: \"storage\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n}\n")
+    gt_write_file(root, "packages/platform/storage/package.blood", "/// storage: synthetic test package.\nPackage {\n    name: \"storage\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n}\n")
 }
 
 priv fn gt_errors_contain(errors: [str], needle: str) -> bool {
@@ -99,6 +103,87 @@ test "graph clean synthetic workspace passes with exact success line and json" {
         assert std.text.contains(js, "\"ok\":true")
         assert std.text.contains(js, "\"packages\":14")
         assert std.text.contains(js, "\"errors\":[]")
+        assert report.nodes.len() == 14u64
+        assert report.nodes[0u64].dir == "apps/cli"
+        assert report.nodes[0u64].name == "cli"
+        assert report.nodes[0u64].doc == "cli: synthetic test package."
+        assert std.text.contains(
+            js.clone(),
+            "\"nodes\":[{\"dir\":\"apps/cli\",\"name\":\"cli\",\"caps\":[],\"test_caps\":[],\"deps\":[],\"doc\":\"cli: synthetic test package.\"}",
+        )
+        assert std.text.contains(js.clone(), "\"edges\":[")
+        assert std.text.contains(js.clone(), "{\"from\":\"bench\",\"to\":\"contracts\"}")
+    }
+}
+
+test "graph json emits ok false with errors and map for synthetic cycle" {
+    provide { std.sys.MemFs } {
+        let td: str = "/zd-policy-graph-cycle-json"
+        let root: str = td
+        gt_setup(root.clone())
+        gt_write_file(
+            root.clone(),
+            "packages/runtime/loop/package.blood",
+            "/// loop: synthetic cycle package.\nPackage {\n    name: \"loop\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n    deps: [Dep { name: \"contracts\", caps: [] }, Dep { name: \"loop\" }]\n}\n",
+        )
+        let report: GraphReport = check_graph_files(root)
+        assert !report.is_ok()
+        let js: str = format_graph_json(report)
+        assert std.text.contains(js.clone(), "\"ok\":false")
+        assert std.text.contains(js.clone(), "\"errors\":[")
+        assert std.text.contains(js.clone(), "Blood dependency cycle: loop -> loop")
+        assert std.text.contains(js.clone(), "\"dir\":\"packages/runtime/loop\"")
+        assert std.text.contains(js.clone(), "{\"from\":\"loop\",\"to\":\"contracts\"}")
+        assert std.text.contains(js.clone(), "{\"from\":\"loop\",\"to\":\"loop\"}")
+    }
+}
+
+test "graph requires a responsibility doc header on every manifest" {
+    provide { std.sys.MemFs } {
+        let td: str = "/zd-policy-graph-header"
+        let root: str = td
+        gt_setup(root.clone())
+        gt_write_file(
+            root.clone(),
+            "packages/contracts/package.blood",
+            gt_contracts_manifest_no_header("[]", "[]"),
+        )
+        let report: GraphReport = check_graph_files(root)
+        assert !report.is_ok()
+        assert gt_errors_contain(
+            report.errors.view_of(),
+            "packages/contracts/package.blood: package.blood must start with a '///' responsibility doc header on its first line",
+        )
+
+        gt_write_file(
+            root.clone(),
+            "packages/contracts/package.blood",
+            "/// \nPackage {\n    name: \"contracts\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n}\n",
+        )
+        let empty_doc: GraphReport = check_graph_files(root)
+        assert !empty_doc.is_ok()
+        assert gt_errors_contain(
+            empty_doc.errors.view_of(),
+            "packages/contracts/package.blood: package.blood must start with a '///' responsibility doc header on its first line",
+        )
+    }
+}
+
+test "graph cli path runs matrix hygiene and fails on stale rows" {
+    provide { std.sys.MemFs } {
+        let td: str = "/zd-policy-graph-cli-hygiene"
+        let root: str = td
+        gt_setup(root.clone())
+        let report: GraphReport = check_graph_cli_static(root)
+        assert !report.is_ok()
+        assert gt_errors_contain(
+            report.errors.view_of(),
+            "allowed_deps row 'packages/lifecycle/activation' has no matching package.blood",
+        )
+        assert gt_errors_contain(
+            report.errors.view_of(),
+            "apps/cli allowed_deps entry 'contracts' is unused by any package.blood dep/test_dep",
+        )
     }
 }
 
@@ -221,7 +306,7 @@ test "graph rejects matrix, workspace divergence, grant ceiling and cycles" {
         gt_write_file(
             root.clone(),
             "packages/runtime/loop/package.blood",
-            "Package {\n    name: \"loop\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n    deps: [Dep { name: \"loop\" }]\n}\n",
+            "/// loop: synthetic test package.\nPackage {\n    name: \"loop\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n    deps: [Dep { name: \"loop\" }]\n}\n",
         )
         gt_write_file(
             root.clone(),
@@ -289,6 +374,8 @@ test "graph cli parses flags, help and rejects invalid usage" {
     assert parse_cli(["graph", "--root="]) is .Err(_)
     assert parse_cli(["graph", "extra"]) is .Err(_)
     assert std.text.contains(subcommand_help_text("graph"), "JSON schema")
+    assert std.text.contains(subcommand_help_text("graph"), "\"nodes\"")
+    assert std.text.contains(subcommand_help_text("graph"), "\"edges\"")
     assert std.text.contains(help_text(), "graph")
 }
 
@@ -464,7 +551,7 @@ test "graph does not admit unlisted sibling directories of bench" {
         gt_write_file(
             root.clone(),
             "bench-extra/package.blood",
-            "Package {\n    name: \"evil\"\n    version: \"0.1.7\"\n    caps: [.Net]\n}\n",
+            "/// evil: synthetic test package.\nPackage {\n    name: \"evil\"\n    version: \"0.1.7\"\n    caps: [.Net]\n}\n",
         )
         gt_write_file(
             root.clone(),
@@ -485,7 +572,7 @@ test "graph permits tls capability dep only in gateway_http/daemon with Fs caps"
         gt_write_file(
             ok_root.clone(),
             "apps/daemon/package.blood",
-            "Package {\n    name: \"daemon\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n    deps: [Dep { name: \"tls\", source: .Blood, caps: [.Fs] }]\n}\n",
+            "/// daemon: synthetic test package.\nPackage {\n    name: \"daemon\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n    deps: [Dep { name: \"tls\", source: .Blood, caps: [.Fs] }]\n}\n",
         )
         gt_write_file(
             ok_root.clone(),
@@ -501,7 +588,7 @@ test "graph permits tls capability dep only in gateway_http/daemon with Fs caps"
         gt_write_file(
             bad_root.clone(),
             "apps/daemon/package.blood",
-            "Package {\n    name: \"daemon\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n    deps: [Dep { name: \"tls\", source: .Blood, caps: [.Net] }]\n}\n",
+            "/// daemon: synthetic test package.\nPackage {\n    name: \"daemon\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n    deps: [Dep { name: \"tls\", source: .Blood, caps: [.Net] }]\n}\n",
         )
         let bad_report: GraphReport = check_graph_files(bad_root)
         assert !bad_report.is_ok()
@@ -513,7 +600,7 @@ test "graph permits tls capability dep only in gateway_http/daemon with Fs caps"
         gt_write_file(
             sibling_root.clone(),
             "packages/contracts/package.blood",
-            "Package {\n    name: \"contracts\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n    deps: [Dep { name: \"tls\", source: .Blood, caps: [.Fs] }]\n}\n",
+            "/// contracts: synthetic test package.\nPackage {\n    name: \"contracts\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n    deps: [Dep { name: \"tls\", source: .Blood, caps: [.Fs] }]\n}\n",
         )
         let sibling_report: GraphReport = check_graph_files(sibling_root)
         assert !sibling_report.is_ok()
@@ -557,7 +644,7 @@ test "graph validates Grant and Dep source grammar" {
         gt_write_file(
             git_bad_root.clone(),
             "packages/contracts/package.blood",
-            "Package {\n    name: \"contracts\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n    test_deps: [Dep { name: \"verify\", source: .Git { path: \"pkg/verify\" } }]\n}\n",
+            "/// contracts: synthetic test package.\nPackage {\n    name: \"contracts\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n    test_deps: [Dep { name: \"verify\", source: .Git { path: \"pkg/verify\" } }]\n}\n",
         )
         let git_bad_report: GraphReport = check_graph_files(git_bad_root)
         assert !git_bad_report.is_ok()
@@ -569,7 +656,7 @@ test "graph validates Grant and Dep source grammar" {
         gt_write_file(
             git_ok_root.clone(),
             "packages/contracts/package.blood",
-            "Package {\n    name: \"contracts\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n    test_deps: [Dep { name: \"verify\", source: .Git { url: \"https://example.invalid/blood.git\", path: \"pkg/verify\" } }]\n}\n",
+            "/// contracts: synthetic test package.\nPackage {\n    name: \"contracts\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n    test_deps: [Dep { name: \"verify\", source: .Git { url: \"https://example.invalid/blood.git\", path: \"pkg/verify\" } }]\n}\n",
         )
         let tls_io: str = std.text.concat("tls", ".io")
         gt_write_file(
@@ -619,6 +706,17 @@ test "real repository package graph passes" {
         assert report.is_ok()
         assert report.packages == 45u64
         assert format_graph_human_ok(report.packages) == "check-graph: ok (45 packages)"
+        assert report.nodes.len() == 45u64
+        assert report.edges.len() > 0u64
+        assert report.nodes[0u64].dir == "apps/cli"
+        assert report.nodes[0u64].name == "cli"
+        assert report.nodes[0u64].doc == "`cli`: public `zerodeck` executable."
+        assert !report.nodes[0u64].doc.starts_with("///")
+        let js: str = format_graph_json(report)
+        assert std.text.contains(js.clone(), "\"ok\":true")
+        assert std.text.contains(js.clone(), "\"packages\":45")
+        assert std.text.contains(js.clone(), "\"nodes\":[{\"dir\":\"apps/cli\"")
+        assert std.text.contains(js.clone(), "\"edges\":[")
     }
 }
 
@@ -630,7 +728,7 @@ test "policy matrix hygiene flags unused allowed_deps and cap ceilings" {
         gt_write_file(
             root.clone(),
             "packages/terminal/package.blood",
-            "Package {\n    name: \"terminal\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n}\n",
+            "/// terminal: synthetic test package.\nPackage {\n    name: \"terminal\"\n    version: \"0.1.7\"\n    caps: []\n    test_caps: []\n}\n",
         )
         let errors: Vec<str> = check_matrix_hygiene(root)
         assert gt_errors_contain(
@@ -659,12 +757,12 @@ test "policy matrix hygiene flags unused exception, capability, http and grant e
         gt_write_file(
             root.clone(),
             "packages/lifecycle/host_fs/package.blood",
-            "Package {\n    name: \"host_fs\"\n    version: \"0.1.7\"\n    caps: []\n    deps: [\n        Dep { name: \"storage\", caps: [], allow_ffi: false }\n    ]\n}\n",
+            "/// host_fs: synthetic test package.\nPackage {\n    name: \"host_fs\"\n    version: \"0.1.7\"\n    caps: []\n    deps: [\n        Dep { name: \"storage\", caps: [], allow_ffi: false }\n    ]\n}\n",
         )
         gt_write_file(
             root.clone(),
             "packages/runtime/gateway_http/package.blood",
-            "Package {\n    name: \"gateway_http\"\n    version: \"0.1.7\"\n    caps: []\n    deps: []\n}\n",
+            "/// gateway_http: synthetic test package.\nPackage {\n    name: \"gateway_http\"\n    version: \"0.1.7\"\n    caps: []\n    deps: []\n}\n",
         )
         gt_write_file(
             root.clone(),

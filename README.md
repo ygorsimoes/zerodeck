@@ -10,12 +10,12 @@
 
 **NATIVE · SIGNED UPDATES · MIT**
 
-[![CI](https://img.shields.io/github/actions/workflow/status/ygorsimoes/zerodeck/ci.yml?branch=main&style=plastic&logo=githubactions&logoColor=f4e9ea&label=CI&labelColor=0a0507)](https://github.com/ygorsimoes/zerodeck/actions/workflows/ci.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/ygorsimoes/zerodeck/ci.yml?branch=main&style=flat-square&logo=githubactions&logoColor=f2f2f2&label=CI&labelColor=0a0a0a)](https://github.com/ygorsimoes/zerodeck/actions/workflows/ci.yml)
 [![Blood](docs/assets/badge-blood.svg)](workspace.blood)
-[![SteamOS: Steam Deck](https://img.shields.io/badge/SteamOS-Steam_Deck-c1121f?style=plastic&logo=steamdeck&logoColor=f4e9ea&labelColor=0a0507)](docs/guides/steamdeck.md)
-[![Plugins: Decky-compatible](https://img.shields.io/badge/Plugins-Decky--compatible-6b4f54?style=plastic&labelColor=0a0507)](docs/architecture/compatibility-matrix.md)
-[![Docs: Website](https://img.shields.io/badge/Docs-Website-6b4f54?style=plastic&logo=astro&logoColor=f4e9ea&labelColor=0a0507)](https://ygorsimoes.github.io/zerodeck/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-c1121f?style=plastic&logo=opensourceinitiative&logoColor=f4e9ea&labelColor=0a0507)](LICENSE)
+[![SteamOS: Steam Deck](https://img.shields.io/badge/SteamOS-Steam_Deck-dc1f3a?style=flat-square&logo=steamdeck&logoColor=f2f2f2&labelColor=0a0a0a)](docs/guides/steamdeck.md)
+[![Plugins: Decky-compatible](https://img.shields.io/badge/Plugins-Decky--compatible-242424?style=flat-square&labelColor=0a0a0a)](docs/architecture/compatibility-matrix.md)
+[![Docs: Website](https://img.shields.io/badge/Docs-Website-242424?style=flat-square&logo=astro&logoColor=f2f2f2&labelColor=0a0a0a)](https://ygorsimoes.github.io/zerodeck/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-dc1f3a?style=flat-square&logo=opensourceinitiative&logoColor=f2f2f2&labelColor=0a0a0a)](LICENSE)
 
 [Why](#-why-zerodeck) · [Quick Start](#-quick-start) · [Features](#-features) · [Commands](#-commands) · [Documentation](#-documentation) · [Contributing](#-contributing)
 

@@ -10,11 +10,26 @@ import { parseBloodToolchain, readBloodToolchain } from '../src/lib/blood-versio
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const readAsset = (name: string) => readFileSync(path.join(repoRoot, 'docs/assets', name), 'utf8');
 
-const HEX_PATH =
-  'M76.00,6.00 L134.00,39.00 L134.00,113.00 L76.00,146.00 L18.00,113.00 L18.00,39.00 L76.00,6.00 Z';
-const Z_PATH =
-  'M122.00,34.00 L51.00,34.00 L30.00,57.00 L81.99,57.00 L44.04,85.84 L51.00,95.00 L30.00,118.00 L101.00,118.00 L122.00,95.00 L70.01,95.00 L107.96,66.16 L101.00,57.00 L122.00,34.00 Z';
-const BANNER_TEXT = 'ZeroDeck — A stupidly fast plugin loader for Steam Deck.';
+const DROPLET_Z_PATH =
+  'M60 4 C60 4 25 47 25 72 C25 93 40 110 60 110 C80 110 95 93 95 72 C95 47 60 4 60 4 Z M43,62 H77 V72.00 L53.00,85.00 H77 V95 H43 V85.00 L67.00,72.00 H43 Z';
+const BANNER_TEXT = 'ZeroDeck — a stupidly fast plugin loader for Steam Deck.';
+
+const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const pngInfo = (name: string) => {
+  const bytes = readFileSync(path.join(repoRoot, 'docs/assets', name));
+  assert.equal(
+    bytes.subarray(0, 8).toString('hex'),
+    '89504e470d0a1a0a',
+    `${name} must have a valid PNG signature`,
+  );
+  return {
+    width: bytes.readUInt32BE(16),
+    height: bytes.readUInt32BE(20),
+    bitDepth: bytes.readUInt8(24),
+    colorType: bytes.readUInt8(25),
+  };
+};
 
 test('README uses the generated local Blood badge instead of a hardcoded shields.io badge', () => {
   const readme = readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
@@ -22,53 +37,69 @@ test('README uses the generated local Blood badge instead of a hardcoded shields
   assert.equal(/shields\.io\/badge\/Blood-/i.test(readme), false);
 });
 
-test('logo uses the emblem hexagon and Z without gradients or masks', () => {
+test('logo uses the sharp «A Gota» droplet-Z mark without gradients, filters or masks', () => {
   const logo = readAsset('logo.svg');
-  assert.match(logo, /<title>ZeroDeck<\/title>/);
+  assert.match(logo, /viewBox="0 0 152 152" width="152" height="152"/);
   assert.match(logo, /role="img" aria-label="ZeroDeck"/);
-  assert.ok(logo.includes('<rect width="152" height="152" rx="32" fill="#0a0507"/>'));
-  assert.ok(logo.includes(`<path d="${HEX_PATH}" fill="#f4e9ea"`));
-  assert.ok(logo.includes(`<path d="${Z_PATH}" fill="#c1121f"`));
-  assert.equal(/<(?:linear|radial)Gradient\b|<mask\b|url\(#/.test(logo), false);
+  assert.ok(logo.includes('<title>ZeroDeck</title>'));
+  assert.ok(logo.includes('<rect width="152" height="152" fill="#0a0a0a"/>'));
+  assert.ok(logo.includes(`<path d="${DROPLET_Z_PATH}" fill="#ff4258" fill-rule="evenodd"/>`));
+  assert.equal(/<(?:linear|radial)Gradient\b|<filter\b|<mask\b|url\(#/.test(logo), false);
 });
 
-test('dark banner embeds the bone-on-ink emblem and keeps its accessible text', () => {
+test('dark banner embeds the «A Gota» droplet-Z mark and keeps its accessible text', () => {
   const banner = readAsset('banner-dark.svg');
-  assert.equal(banner.includes('zd-dark-logo'), false);
-  assert.ok(banner.includes(`<path d="${HEX_PATH}" fill="#f4e9ea"/>`));
-  assert.ok(banner.includes(`<path d="${Z_PATH}" fill="#c1121f"/>`));
-  assert.match(
-    banner,
-    new RegExp(`aria-label="${BANNER_TEXT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`),
-  );
+  assert.match(banner, /viewBox="0 0 880 240" width="880" height="240"/);
+  assert.ok(banner.includes(`<path d="${DROPLET_Z_PATH}" fill="#ff4258" fill-rule="evenodd"/>`));
+  assert.match(banner, new RegExp(`role="img" aria-label="${escapeRegExp(BANNER_TEXT)}"`));
   assert.ok(banner.includes(`<title>${BANNER_TEXT}</title>`));
+  assert.equal(/<filter\b|<linearGradient\b|<mask\b/.test(banner), false);
 });
 
-test('light banner embeds the inverted emblem and keeps its accessible text', () => {
+test('light banner embeds the «A Gota» droplet-Z mark and keeps its accessible text', () => {
   const banner = readAsset('banner-light.svg');
-  assert.equal(banner.includes('zd-light-logo'), false);
-  assert.ok(banner.includes(`<path d="${HEX_PATH}" fill="#c1121f"/>`));
-  assert.ok(banner.includes(`<path d="${Z_PATH}" fill="#0a0507"/>`));
-  assert.match(
-    banner,
-    new RegExp(`aria-label="${BANNER_TEXT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`),
-  );
+  assert.match(banner, /viewBox="0 0 880 240" width="880" height="240"/);
+  assert.ok(banner.includes(`<path d="${DROPLET_Z_PATH}" fill="#c1121f" fill-rule="evenodd"/>`));
+  assert.match(banner, new RegExp(`role="img" aria-label="${escapeRegExp(BANNER_TEXT)}"`));
   assert.ok(banner.includes(`<title>${BANNER_TEXT}</title>`));
+  assert.equal(/<filter\b|<linearGradient\b|<mask\b/.test(banner), false);
 });
 
-test('badge-blood.svg matches the Blood toolchain and emblem palette', () => {
+test('raster brand assets have exact PNG dimensions and color types', () => {
+  assert.deepEqual(pngInfo('og-image.png'), {
+    width: 1200,
+    height: 630,
+    bitDepth: 8,
+    colorType: 2,
+  });
+  assert.deepEqual(pngInfo('apple-touch-icon.png'), {
+    width: 180,
+    height: 180,
+    bitDepth: 8,
+    colorType: 2,
+  });
+  assert.deepEqual(pngInfo('favicon-32x32.png'), {
+    width: 32,
+    height: 32,
+    bitDepth: 8,
+    colorType: 6,
+  });
+});
+
+test('badge-blood.svg is flat, matches the Blood toolchain, and uses the new palette', () => {
   const version = readBloodToolchain();
   const badge = readAsset('badge-blood.svg');
   assert.equal(badge, renderBloodBadge(version));
   assert.ok(badge.includes(`aria-label="blood ${version}"`));
   assert.ok(badge.includes(`<title>blood ${version}</title>`));
   assert.ok(badge.includes(`>${version}</text>`));
-  assert.ok(badge.includes('fill="#0a0507"'));
-  assert.ok(badge.includes('fill="#c1121f"'));
-  assert.ok(badge.includes('fill="#f4e9ea"'));
-  assert.equal(badge.includes('#1a0a0d'), false);
-  assert.equal(badge.includes('#9f1239'), false);
-  assert.equal(badge.includes('#fff1f2'), false);
+  assert.ok(badge.includes('rx="0"'));
+  assert.ok(badge.includes('fill="#0a0a0a"'));
+  assert.ok(badge.includes('fill="#dc1f3a"'));
+  assert.ok(badge.includes('fill="#f2f2f2"'));
+  assert.ok(badge.includes('fill="#ffffff"'));
+  assert.ok(badge.includes('ui-monospace'));
+  assert.equal(/<filter\b|<linearGradient\b|<clipPath\b|url\(#/.test(badge), false);
 });
 
 test('badge generator check fails when workspace.blood drifts from the committed badge', (t) => {
@@ -120,51 +151,18 @@ test('download page and install selector derive the Blood version from workspace
 });
 
 const PALETTE = {
-  logo: ['#0a0507', '#c1121f', '#f4e9ea'],
-  bannerDark: ['#0a0507', '#2a1418', '#9f1239', '#a58d92', '#c1121f', '#f4e9ea', '#ff3b58'],
-  bannerLight: [
-    '#0a0507',
-    '#1a0c0e',
-    '#6b4f54',
-    '#8f0d1e',
-    '#9f1239',
-    '#c1121f',
-    '#e7d3d6',
-    '#fdf7f7',
-  ],
-  badge: ['#000', '#010101', '#0a0507', '#aaa', '#c1121f', '#f4e9ea', '#fff'],
+  logo: ['#0a0a0a', '#ff4258'],
+  bannerDark: ['#0a0a0a', '#242424', '#b3b3b3', '#dc1f3a', '#f2f2f2', '#ff4258', '#ffffff'],
+  bannerLight: ['#141013', '#1a1014', '#5a544f', '#c1121f', '#ddd5cb', '#f6f1ea'],
+  badge: ['#0a0a0a', '#dc1f3a', '#f2f2f2', '#ffffff'],
 };
 
 const hexColors = (svg: string): string[] =>
-  [...new Set(svg.match(/#[0-9a-f]{3,8}\b/gi) ?? [])].sort();
+  [...new Set((svg.match(/#[0-9a-f]{3,8}\b/gi) ?? []).map((hex) => hex.toLowerCase()))].sort();
 
-const emblemPaths = (svg: string): { d: string; fill: string }[] =>
-  [...svg.matchAll(/<path d="([^"]+)" fill="([^"]+)"/g)].map(([, d, fill]) => ({
-    d: d ?? '',
-    fill: fill ?? '',
-  }));
-
-test('banners embed the exact emblem paths from logo.svg and stay on the approved palette', () => {
-  const logo = readAsset('logo.svg');
-  const paths = emblemPaths(logo);
-  assert.equal(paths.length, 2, 'logo.svg must contain exactly the hexagon and Z paths');
-  const [hexagon, z] = paths;
-  assert.ok(hexagon);
-  assert.ok(z);
-  assert.equal(hexagon.d, HEX_PATH);
-  assert.equal(hexagon.fill, '#f4e9ea');
-  assert.equal(z.d, Z_PATH);
-  assert.equal(z.fill, '#c1121f');
-
-  const dark = readAsset('banner-dark.svg');
-  const light = readAsset('banner-light.svg');
-  assert.ok(dark.includes(`<path d="${hexagon.d}" fill="#f4e9ea"/>`));
-  assert.ok(dark.includes(`<path d="${z.d}" fill="#c1121f"/>`));
-  assert.ok(light.includes(`<path d="${hexagon.d}" fill="#c1121f"/>`));
-  assert.ok(light.includes(`<path d="${z.d}" fill="#0a0507"/>`));
-
-  assert.deepEqual(hexColors(logo), PALETTE.logo);
-  assert.deepEqual(hexColors(dark), PALETTE.bannerDark);
-  assert.deepEqual(hexColors(light), PALETTE.bannerLight);
+test('brand SVGs stay strictly on the approved «A Gota» palette', () => {
+  assert.deepEqual(hexColors(readAsset('logo.svg')), PALETTE.logo);
+  assert.deepEqual(hexColors(readAsset('banner-dark.svg')), PALETTE.bannerDark);
+  assert.deepEqual(hexColors(readAsset('banner-light.svg')), PALETTE.bannerLight);
   assert.deepEqual(hexColors(readAsset('badge-blood.svg')), PALETTE.badge);
 });

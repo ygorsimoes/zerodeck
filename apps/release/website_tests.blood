@@ -15,7 +15,16 @@ test "render_blood_badge matches committed docs/assets/badge-blood.svg byte for 
             return
         }
         let committed: str = std.sys.Fs.read_text("docs/assets/badge-blood.svg")?
-        assert render_blood_badge(version) == committed
+        let rendered: str = render_blood_badge(version)
+        assert rendered == committed
+        assert rendered.contains("rx=\"0\"")
+        assert !rendered.contains("<filter")
+        assert !rendered.contains("<linearGradient")
+        assert rendered.contains("fill=\"#0a0a0a\"")
+        assert rendered.contains("fill=\"#dc1f3a\"")
+        assert rendered.contains("fill=\"#f2f2f2\"")
+        assert rendered.contains("fill=\"#ffffff\"")
+        assert rendered.contains("ui-monospace")
     }
 }
 

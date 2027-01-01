@@ -1,6 +1,15 @@
 /// Colocated unit tests for the pure HTTP loopback, path-safety and auth policy predicates.
 namespace http_policy
 
+test "runtime protocol constants match contracts.routes" {
+    assert STEAM_ORIGIN == contracts.routes.CORS_ORIGIN
+    assert AUTH_HEADER == contracts.routes.AUTH_TOKEN_HEADER
+    assert AUTH_TOKEN_QUERY == contracts.routes.AUTH_TOKEN_QUERY
+    assert CAPABILITIES_HEADER == contracts.routes.CAPABILITIES_HEADER
+    assert CAPABILITIES_VALUE == contracts.routes.CAPABILITIES
+    assert query_auth_token("auth=tok") == .Some("tok")
+}
+
 test "case-insensitive ASCII comparison and constant-time token equality" {
     assert eq_ascii_ci("Host", "host")
     assert eq_ascii_ci("X-Decky-Auth", "x-decky-auth")

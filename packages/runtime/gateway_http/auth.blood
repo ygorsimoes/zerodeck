@@ -7,13 +7,13 @@
 namespace gateway_http
 
 /// The only CORS origin allowed to call daemon endpoints.
-priv const STEAM_ORIGIN: str = http_policy.STEAM_ORIGIN
+priv const STEAM_ORIGIN: str = contracts.routes.CORS_ORIGIN
 /// Header carrying the ephemeral per-process authentication token.
-priv const AUTH_HEADER: str = http_policy.AUTH_HEADER
+priv const AUTH_HEADER: str = contracts.routes.AUTH_TOKEN_HEADER
 /// Response header advertising gateway capabilities.
-priv const CAPABILITIES_HEADER: str = http_policy.CAPABILITIES_HEADER
+priv const CAPABILITIES_HEADER: str = contracts.routes.CAPABILITIES_HEADER
 /// Advertised capability list (`full-sync-at-most-once,qam-status-v2`).
-priv const CAPABILITIES_VALUE: str = http_policy.CAPABILITIES_VALUE
+priv const CAPABILITIES_VALUE: str = contracts.routes.CAPABILITIES
 
 /// Decision returned by `authorize_request`.
 @derive(Copy, Eq)

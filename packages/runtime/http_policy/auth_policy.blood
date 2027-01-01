@@ -4,14 +4,16 @@
 /// Zero capabilities (`caps: []`): callers pass raw path/query bytes and header strings.
 namespace http_policy
 
-/// The only CORS origin allowed to call daemon endpoints.
-pub const STEAM_ORIGIN: str = "https://steamloopback.host"
-/// Header carrying the ephemeral per-process authentication token.
-pub const AUTH_HEADER: str = "X-Decky-Auth"
-/// Response header advertising gateway capabilities.
-pub const CAPABILITIES_HEADER: str = "x-zerodeck-capabilities"
-/// Advertised capability list (`full-sync-at-most-once,qam-status-v2`).
-pub const CAPABILITIES_VALUE: str = "full-sync-at-most-once,qam-status-v2"
+/// The only CORS origin allowed to call daemon endpoints (owned by `contracts.routes`).
+pub const STEAM_ORIGIN: str = contracts.routes.CORS_ORIGIN
+/// Header carrying the ephemeral per-process authentication token (owned by `contracts.routes`).
+pub const AUTH_HEADER: str = contracts.routes.AUTH_TOKEN_HEADER
+/// Query-string prefix carrying the daemon auth token (owned by `contracts.routes`).
+pub const AUTH_TOKEN_QUERY: str = contracts.routes.AUTH_TOKEN_QUERY
+/// Response header advertising gateway capabilities (owned by `contracts.routes`).
+pub const CAPABILITIES_HEADER: str = contracts.routes.CAPABILITIES_HEADER
+/// Advertised capability list (`full-sync-at-most-once,qam-status-v2`, owned by `contracts.routes`).
+pub const CAPABILITIES_VALUE: str = contracts.routes.CAPABILITIES
 
 /// Returns `true` when `a` and `b` match ASCII case-insensitively.
 pub fn eq_ascii_ci(a: str, b: str) -> bool {
@@ -236,7 +238,9 @@ pub fn query_param(query: [u8], key: str) -> Option<str> {
 
 /// Extracts the raw `auth` value from a query string (without the leading `?`).
 pub fn query_auth_token(query: [u8]) -> Option<str> {
-    query_param(query, "auth")
+    let prefix: str = AUTH_TOKEN_QUERY
+    let key: str = prefix[1u64..(prefix.len() - 1u64)]
+    query_param(query, key)
 }
 
 /// Renders `target` with any `auth` query parameter replaced by `auth=[redacted]`.

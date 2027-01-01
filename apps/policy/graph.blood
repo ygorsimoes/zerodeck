@@ -218,7 +218,7 @@ priv fn g_rules() -> GraphRuleSet {
             "http", "gateway_fetch", "network_policy", "http_policy", "ws_session",
             "contracts", "replay", "tls",
         ])),
-        g_set("packages/runtime/http_policy", []),
+        g_set("packages/runtime/http_policy", gp_str_list(["contracts"])),
         g_set("packages/runtime/inventory", []),
         g_set("packages/runtime/plugins", []),
         g_set("packages/runtime/replay", gp_str_list(["contracts"])),

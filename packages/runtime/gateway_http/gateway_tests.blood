@@ -461,6 +461,18 @@ test "query auth and token comparison agree between http_policy and gateway_http
     }
 }
 
+test "gateway and http_policy auth constants match contracts.routes" {
+    assert http_policy.STEAM_ORIGIN == contracts.routes.CORS_ORIGIN
+    assert http_policy.AUTH_HEADER == contracts.routes.AUTH_TOKEN_HEADER
+    assert http_policy.AUTH_TOKEN_QUERY == contracts.routes.AUTH_TOKEN_QUERY
+    assert http_policy.CAPABILITIES_HEADER == contracts.routes.CAPABILITIES_HEADER
+    assert http_policy.CAPABILITIES_VALUE == contracts.routes.CAPABILITIES
+    assert STEAM_ORIGIN == contracts.routes.CORS_ORIGIN
+    assert AUTH_HEADER == contracts.routes.AUTH_TOKEN_HEADER
+    assert CAPABILITIES_HEADER == contracts.routes.CAPABILITIES_HEADER
+    assert CAPABILITIES_VALUE == contracts.routes.CAPABILITIES
+}
+
 test "query extraction and redaction agree between http_policy and gateway_http" {
     let queries: [str; 9] = [
         "a=1&auth=token&b=2",

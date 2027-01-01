@@ -1,11 +1,10 @@
+// @vitest-environment jsdom
+
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from 'vite-plus/test';
 
 import { JSDOM } from 'jsdom';
 import { act, createElement } from 'react';
-import { registerTsxLoader } from './ui/tsx-loader.ts';
-
-registerTsxLoader();
 
 function Boom(): never {
   throw new Error('plugin exploded');

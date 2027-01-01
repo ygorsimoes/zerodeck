@@ -1,5 +1,5 @@
 import { resolve } from 'node:path';
-import { defineConfig } from 'vite';
+import { defineConfig } from 'vite-plus';
 
 /**
  * Browser E2E bundle: unlike the production config it bundles React instead of externalizing it to

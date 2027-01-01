@@ -81,7 +81,12 @@ export interface IndeterminateIntent {
 
 /** Freshness/availability discriminant of remote administration state. */
 export type SystemRemoteKind =
-  'loading' | 'fresh' | 'stale' | 'incompatible' | 'disconnected' | 'indeterminate';
+  | 'loading'
+  | 'fresh'
+  | 'stale'
+  | 'incompatible'
+  | 'disconnected'
+  | 'indeterminate';
 
 /** Presentation metadata carried on a projected status so the view can describe freshness. */
 export interface SystemRemoteMeta {

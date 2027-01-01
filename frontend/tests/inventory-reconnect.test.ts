@@ -1,11 +1,8 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from 'vite-plus/test';
 
 import type { PluginLoader } from '../src/decky/plugin-loader.ts';
 import type { WSRouter } from '../src/wsrouter.ts';
-import { registerTsxLoader } from './ui/tsx-loader.ts';
-
-registerTsxLoader();
 
 const GLOBAL_KEYS = [
   'window',

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from 'vite-plus/test';
 
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -20,9 +20,7 @@ import type {
   SystemStatus,
 } from '../src/qam/system/types.ts';
 import { IndeterminateOutcomeError, LocalCallTimeoutError } from '../src/wsrouter.ts';
-import { registerTsxLoader } from './ui/tsx-loader.ts';
 
-registerTsxLoader();
 const { SystemPanel } = await import('../src/qam/system/panel.ts');
 
 const NOW_MS = 1_700_000_000_000;

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import test from 'node:test';
+import { test } from 'vite-plus/test';
 
 import { SystemApi } from '../src/qam/system/api.ts';
 import { SystemController } from '../src/qam/system/controller.ts';

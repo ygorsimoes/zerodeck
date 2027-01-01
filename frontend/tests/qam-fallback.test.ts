@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from 'vite-plus/test';
 import { type FallbackScope, renderFallback, showFallback } from '../src/fallback.ts';
 import type { QamContext } from '../src/qam/context.ts';
 

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from 'vite-plus/test';
 
 import {
   claimOwner,
@@ -9,9 +9,6 @@ import {
   takeOwnershipHandoff,
 } from '../src/steam/ownership.ts';
 import { installSteamGlobalsWithEsm } from '../src/steam-globals.ts';
-import { registerTsxLoader } from './ui/tsx-loader.ts';
-
-registerTsxLoader();
 
 class FakeComponent {}
 const fragment = Symbol('fragment');
@@ -268,6 +265,10 @@ test('bootstrap hands ownership to index and index teardown removes synthesized 
       (globalThis as Record<string, unknown>).addEventListener = () => {
         throw new Error('listener install failed');
       };
+      // Vitest's module runner normalizes import.meta.url and drops query strings, so mirror the
+      // URL-carried mount into the page fallback that readInjection() also reads.
+      (scope.__zerodeckCef as { mount?: string }).mount =
+        scriptUrl.searchParams.get('cef_mount') ?? undefined;
       const indexUrl = new URL('../src/index.ts', import.meta.url);
       indexUrl.search = scriptUrl.search;
       await import(indexUrl.href);

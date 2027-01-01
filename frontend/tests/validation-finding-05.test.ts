@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from 'vite-plus/test';
 
 import { createLoaderApi, installDeckyApi, type RouterLike } from '../src/decky/api.ts';
 import { PluginLoader, type PluginSummary } from '../src/decky/plugin-loader.ts';

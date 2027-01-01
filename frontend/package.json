@@ -8,11 +8,14 @@
     "node": ">=26"
   },
   "scripts": {
-    "build": "vite build && node scripts/check-bundle.mjs",
-    "build:e2e": "vite build --config vite.e2e.config.ts",
+    "build": "vp build && node scripts/check-bundle.mjs",
+    "build:e2e": "vp build --config vite.e2e.config.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.node.json",
-    "lint": "biome check .",
-    "test": "node --test tests/",
+    "lint": "vp lint",
+    "format": "vp fmt --write",
+    "format:check": "vp fmt --check",
+    "check": "vp check",
+    "test": "vp test",
     "test:e2e": "playwright test"
   },
   "devDependencies": {
@@ -25,6 +28,6 @@
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "typescript": "catalog:",
-    "vite": "^8.4.5"
+    "vite-plus": "1.12.0"
   }
 }

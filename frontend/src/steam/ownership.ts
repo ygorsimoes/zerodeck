@@ -98,10 +98,10 @@ function sameOwnerIdentity(left: OwnerMark, right: OwnerMark): boolean {
   if (left.mount !== undefined || right.mount !== undefined) {
     return Boolean(
       left.mount &&
-        right.mount &&
-        left.mount === right.mount &&
-        left.instance === right.instance &&
-        left.context === right.context,
+      right.mount &&
+      left.mount === right.mount &&
+      left.instance === right.instance &&
+      left.context === right.context,
     );
   }
   return sameMark(left, right);
@@ -152,7 +152,9 @@ function hasBlockingLoaderArtifact(scope: object): boolean {
 }
 
 type OwnerMarkerRead =
-  { state: 'absent' } | { state: 'present'; value: unknown } | { state: 'unknown' };
+  | { state: 'absent' }
+  | { state: 'present'; value: unknown }
+  | { state: 'unknown' };
 
 function readOwnerMarker(scope: object, key: string): OwnerMarkerRead {
   let descriptor: PropertyDescriptor | undefined;
@@ -319,12 +321,12 @@ function matchesPublication(
   const published = identity.descriptor;
   return Boolean(
     published &&
-      'value' in published &&
-      'value' in current &&
-      current.value === identity.value &&
-      current.writable === published.writable &&
-      current.enumerable === published.enumerable &&
-      current.configurable === published.configurable,
+    'value' in published &&
+    'value' in current &&
+    current.value === identity.value &&
+    current.writable === published.writable &&
+    current.enumerable === published.enumerable &&
+    current.configurable === published.configurable,
   );
 }
 

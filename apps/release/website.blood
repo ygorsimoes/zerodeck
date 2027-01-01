@@ -1,5 +1,5 @@
-/// Native Blood ports of the website build/verification helpers (EXT-16):
-/// `website/scripts/generate-badge.mjs`, `sync-docs.mjs`, and `check-dist.mjs`.
+/// Blood implementation of the website build/verification helpers (EXT-16):
+/// badge rendering, docs sync and `dist` link/fragment checks.
 ///
 /// Zero new workspace dependencies are required: everything uses `std.sys.Fs`, `std.json`,
 /// `std.text`, and `pin_workspace_toolchain_value` from `apps/release/pin.blood`.
@@ -186,7 +186,7 @@ priv fn ws_escape_xml(value: str) -> str {
 
 // ─── generate-badge ───────────────────────────────────────────────────────────────────────────
 
-/// Renders `docs/assets/badge-blood.svg` with exact byte-for-byte parity with `generate-badge.mjs`.
+/// Renders `docs/assets/badge-blood.svg`; this Blood implementation is the single badge source.
 priv fn render_blood_badge(version: str) -> str {
     let label: str = ws_escape_xml(version.clone())
     let left_width: u64 = 45u64
@@ -1249,7 +1249,7 @@ priv fn ws_find_doc(docs: [HtmlDoc], file: str) -> Option<HtmlDoc> {
 }
 
 /// Validates all internal links, assets, `/zerodeck` prefixes and HTML fragment targets under
-/// `dist_dir` (exact parity with `website/scripts/check-dist.mjs`).
+/// `dist_dir`; this Blood implementation is the single dist checker.
 priv fn website_collect_dist_issues(dist_dir: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
     let issues: Vec<str> = []
     let html_files: Vec<str> = []

@@ -107,7 +107,7 @@ If you have not completed setup yet, start with the [Contributor quickstart](qui
   - Pass `--no-frontend` for a backend-only run (HTTP/WS endpoints work, `/frontend/*` returns
     `404`).
   - Pass `--docker` if Docker is available to build `frontend/dist` in the lightweight
-    `zerodeck-frontend-build:local` image (`~456 MB`).
+    `zerodeck-frontend-build:local` image.
   - Or install Node `>= 26` and `pnpm@12.29.0` on `PATH` and rerun `./scripts/dev`.
 
 ## Daemon not reachable
@@ -187,8 +187,9 @@ curl -fsS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
     `${XDG_DATA_HOME:-$HOME/.local/share}/zerodeck`. See the copy-paste user-space recipe in
     [`tools/blood/README.md`](../../tools/blood/README.md#native-blood-linux-x86_64).
   - **Option B — Docker on another machine (prebuilt bundle path):** build on a Linux `x86_64`
-    host with Docker and copy the payload (`~7.74 MB` binaries: `zerodeckd`, `zerodeck`, `zerodeckctl`,
-    `hosts/python`, and `frontend/dist`) to `~/.local/share/zerodeck/` on the Deck. Note
+    host with Docker and copy the payload (`zerodeckd`, `zerodeck`, `zerodeckctl`, `hosts/python`,
+    and `frontend/dist`) to `~/.local/share/zerodeck/` on the Deck; see
+    [Performance budgets](../architecture/performance-budget.md) for measured binary sizes. Note
     `./scripts/dev` has no Podman fallback, and the Blood Docker images are `linux/amd64` only.
 
 ## Dubious git ownership (`fatal: detected dubious ownership`)
@@ -297,15 +298,15 @@ curl -fsS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
 ## High disk or RAM usage
 
 - **Observed footprint:** `./scripts/dev` frontend builds in Docker use the lightweight
-  `zerodeck-frontend-build:local` image (`~456 MB` displayed / `~115 MB` content) with a persistent
-  pnpm store (`~108 MB` after first build), not `zerodeck-dev:local`. `just setup` builds
-  `zerodeck-dev:local` (~4.03 GB) and `zerodeck-blood-dev:0.0.28` (~1.51 GB) — about **5.5 GB**
-  combined before Docker build cache and named volumes. Blood `0.0.28` `blood check` uses about
-  **1269 MiB (1.24 GiB) RSS** and took ~19.0 s on a cold workspace cache (~0.1 s on a warm cache
-  hit), measured in `zerodeck-blood-dev:0.0.28`.
+  `zerodeck-frontend-build:local` image with a persistent pnpm store, not `zerodeck-dev:local`.
+  `just setup` builds `zerodeck-dev:local` and `zerodeck-blood-dev:0.0.29`; expect multi-gigabyte
+  images and named volumes before build cache. See
+  [Performance budgets](../architecture/performance-budget.md) for measured build and runtime
+  numbers, and use `docker system df` for sizes on your host.
 - **Fix:**
   - On tight storage (such as a 64 GB Steam Deck), prefer native Blood `0.0.29`, a prebuilt runtime
-    payload (`~7.74 MB` binaries plus Python host and frontend), or pass `--no-frontend` to `./scripts/dev` to skip building
+    payload (sizes in [Performance budgets](../architecture/performance-budget.md) plus the Python
+    host and frontend), or pass `--no-frontend` to `./scripts/dev` to skip building
     `zerodeck-frontend-build:local`.
   - Clean local state and compose volumes with `just clean` or `./scripts/dev clean --yes`.
   - Remove bootstrapped user-space caches with `rm -rf ~/.local/share/zerodeck ~/.cache/zerodeck`.
@@ -348,8 +349,9 @@ curl -fsS -H "X-Decky-Auth: ${TOKEN}" http://127.0.0.1:1337/cef/status
   was not caught.
 - **Fix:**
   - Fix every path/heading failure reported by `zerodeck-release docs-links check . --require README.md --require docs/README.md --require docs/guides/steamdeck.md`.
-  - Keep in mind what `apps/release/docs_links.blood` intentionally ignores: fenced code blocks,
-    inline code, HTML comments, absolute URLs (`https://...`), and **bare `#anchor` links**. Use
-    relative Markdown links instead of hardcoded `github.com/.../blob/main/` URLs so both
-    `docs-links` and the website link rewriter validate them, and verify in-page `#anchor` links
-    manually.
+  - Keep in mind what `apps/release/docs_links.blood` intentionally skips: fenced code blocks,
+    inline code, HTML comments, absolute URLs (`https://...`) and ignored directories (build,
+    vendor and cache directories such as `website`, `.blood` and `node_modules`). Bare `#anchor`
+    fragments are checked against local headings. Use relative Markdown links instead of hardcoded
+    `github.com/.../blob/main/` URLs so both `docs-links` and the website link rewriter validate
+    them.

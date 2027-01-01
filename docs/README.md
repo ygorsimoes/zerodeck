@@ -7,7 +7,7 @@
 **Pick the path that matches what you need. Each topic has one canonical page here; other documents
 link to it instead of repeating procedures.**
 
-[Steam Deck guide](guides/steamdeck.md) · [Compatibility](architecture/compatibility-matrix.md) · [Architecture](architecture/adr/README.md) · [Contributing](../CONTRIBUTING.md) · [Security policy](../SECURITY.md)
+[Steam Deck guide](guides/steamdeck.md) · [Compatibility](architecture/compatibility-matrix.md) · [Architecture](architecture/overview.md) · [Contributing](../CONTRIBUTING.md) · [Security policy](../SECURITY.md)
 
 </div>
 
@@ -46,6 +46,7 @@ link to it instead of repeating procedures.**
 | [Steam UI bridge](architecture/steam-ui-bridge.md) | Runtime discovery, QAM renderer contract, patch ownership and fallback. |
 | [QAM probe](architecture/qam-probe.md) | Development-only CDP capture, sanitization and fixtures. |
 | [QAM physical QA](architecture/qam-qa.md) | Acceptance matrix for a physical Steam Deck and Polkit prompt. |
+| [Blood catalog and language survey](architecture/blood-catalog.md) | Historical snapshot of Blood `std`/`pkg` usage and kept-custom boundaries; binding decisions live in the ADRs. |
 | [Architecture decision records](architecture/adr/README.md) | Durable records of decisions that shape the loader and its release process. |
 
 ## Operating and releasing
@@ -64,17 +65,21 @@ link to it instead of repeating procedures.**
 | [Contributor quickstart](guides/quickstart.md) | Linear clone, run, verify, and stop guide (Steam Deck first, then Docker). |
 | [Development guide](guides/development.md) | Runtime matrix, `./scripts/dev` reference, `just` recipes, policy tools, DTO regen, QAM probe, and plugins. |
 | [Troubleshooting](guides/troubleshooting.md) | Symptom-to-fix table for port 1337, frontend 404s, CEF states, Blood cache, SteamOS, and `docs-links`. |
+| [Plans](plans/README.md) | When and how to commit a multi-session plan, its required header, and where decisions belong. |
 | [AGENTS.md](../AGENTS.md) | Mandatory rules and invariants for AI coding agents and automated contributors. |
 | [Code of Conduct](../CODE_OF_CONDUCT.md) | Community expectations. |
 | [Architecture decisions](architecture/adr/README.md) | Context, decision and consequences for accepted designs. |
 
 ## Documentation rules
 
-- Every command shown to users must be exercised by a test or by the release smoke check.
+- Prefer `just` recipes for documented commands: recipe logic is tested and shared across Docker,
+  native and CI runs. Link canonical data pages (for example [performance budgets](architecture/performance-budget.md))
+  for numbers instead of copying volatile measurements.
+- Run `just docs-links` when adding, moving or renaming a page or heading; it checks relative
+  paths, local anchors and required pages.
 - A compatibility row must name the test suite that fails when the contract regresses.
 - The README is the landing page; the Steam Deck guide owns user procedures; the release runbook owns
   maintainer operations. Link to a canonical page instead of duplicating it.
 - Accepted ADRs are not rewritten. Add a new ADR when a design changes and update the reference page.
-- `just docs-links` checks relative paths, local anchors and required pages. The manual archive is
-  checked separately by `just test-release-package <archive>`, which runs the same link check on
-  the packaged documentation.
+- The manual archive is checked separately by `just test-release-package <archive>`, which runs
+  the same link check on the packaged documentation.

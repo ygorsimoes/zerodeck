@@ -1,10 +1,14 @@
 # Blood catalog and language survey
 
 > [!NOTE]
-> This page is a **dated snapshot**, not an enforced CI gate. The original survey (`B28-C-17` and
-> `B28-C-18`) was measured against `main` at `8906fe0` (Blood `0.0.26` tree, evaluated against the
-> `0.0.28` catalog, `2026-12-30`). Statuses and language counts below are refreshed against
-> `feat/blood-0.0.28` at `e8506a0` (`2026-12-31`).
+> This page is a **dated snapshot**, not an enforced CI gate and not a current inventory. The
+> original survey (`B28-C-17` and `B28-C-18`) was measured against `main` at `8906fe0`
+> (Blood `0.0.26` tree, evaluated against the `0.0.28` catalog, `2026-12-30`); the refreshed
+> survey was last collected on `feat/blood-0.0.28` at `e8506a0` (`2026-12-31`). Counts, statuses
+> and paths may have changed since then — do not cite them as current state. For current
+> workspace membership read `workspace.blood` and `package.blood`; for the current locked
+> packages read `package.lock` and `package-licenses.json`; for current test inventory use the
+> repository test files. The durable decisions live in the ADRs linked below.
 
 For binding architectural decisions on kept-external and kept-custom boundaries, see
 [ADR 0023](adr/0023-tls-and-crypto-boundary.md), [ADR 0024](adr/0024-native-dns-resolver.md), and
@@ -17,12 +21,12 @@ All `std.*` modules are permitted except `std.crypto`, which is banned across th
 Every `pkg/*` addition requires a `package.lock` entry (pinned via `blood pkg lock`), a reviewed
 `package-licenses.json` entry, and an `allowed_deps` edge in `apps/policy/graph.blood`.
 
-| Domain | ZeroDeck code | Blood `0.0.28` facility | Policy status | Snapshot status at `e8506a0` |
+| Domain | ZeroDeck code | Blood `0.0.28` catalog facility | Policy status | Survey status at `e8506a0` (historical) |
 |---|---|---|---|---|
 | JSON encoding | CLI/daemon/controller JSON output | `std.json.Writer`, `@derive(std.Json)` | Allowed (`std`) | **Adopted** (`apps/cli`, `apps/daemon/filepicker.blood`, `apps/controller/operations_logs.blood`, `apps/policy`) |
 | JSON decoding | Manual `std.json.Value` traversal | `std.json.decode<T>`, `Cursor`/`Pull` | Allowed (`std`) | **Partial** — typed decode adopted where DTOs are structured; dynamic wire args stay `std.json.Value` |
 | CLI parsing & completions | `apps/cli`, `apps/installer`, `apps/release`, `apps/controller`, `apps/signer`, `apps/policy`, `apps/recover`, `bench` | `std.cli` (`parse_spec`, `parse`, `run`, `report`, `complete` for Bash/Zsh/Fish) | Allowed (`std`) | **Adopted** across CLIs; Elvish/PowerShell completions remain custom because `std.cli.Shell` covers Bash/Zsh/Fish only |
-| Terminal / TUI | `packages/terminal/*` (`caps: []`) | `pkg/terminal`, `pkg/tui`, `pkg/ansi` | `pkg/terminal`/`pkg/tui` require `[Env, ffi]`; `packages/terminal` must stay `caps: []` | **Keep custom** ([ADR 0025](adr/0025-kept-custom-codecs-and-boundaries.md), `EXT-40`); `pkg/ansi` is locked only transitively via `pkg/md` |
+| Terminal / TUI | `packages/terminal` (`caps: []`) | `pkg/terminal`, `pkg/tui`, `pkg/ansi` | `pkg/terminal`/`pkg/tui` require `[Env, ffi]`; `packages/terminal` must stay `caps: []` | **Keep custom** ([ADR 0025](adr/0025-kept-custom-codecs-and-boundaries.md), `EXT-40`); `pkg/ansi` is locked only transitively via `pkg/md` |
 | Regex | None (explicit fail-closed parsers) | `pkg/regex` (no `std.regex`) | Not in `allowed_deps` or `package.lock` | **Not needed** |
 | OS / FS / Process / Time | Pervasive `std.sys.{Fs, Net, Clock, Process, Env, Stdio}`, `std.os`, `std.path`, `std.time` | Same | Allowed (`std`) | **Adopted**; exceptions documented in ADRs `0023`–`0025` |
 | Testing & properties | `*_tests.blood`, `*_property_tests.blood` at package root ([ADR 0027](adr/0027-test-placement.md)) | `std.test`, `pkg/verify` (`test_only: true`), `--fuzz`/`--seeds` | Allowed (`verify` is test-only in `package.lock`) | **Adopted** |
@@ -39,25 +43,26 @@ Every `pkg/*` addition requires a `package.lock` entry (pinned via `blood pkg lo
 | ELF symbol floor | `apps/policy/symbol_floor.blood` | `pkg/binfmt` (pure, `caps: []`) | In `package.lock`, allowed for `apps/policy` | **Adopted** (`be8783c`) |
 | URL parsing / SSRF policy | `packages/platform/network_policy/url.blood` | `std.url.{parse, parse_view, resolve, origin}` | Allowed (`std`) | **Keep custom** (strict SSRF rejection of credentials, zone IDs, non-canonical IPv4, control bytes) |
 
-### Locked `pkg/*` packages at `e8506a0`
+### Locked `pkg/*` packages at `e8506a0` (historical)
 
-All 12 entries in `package.lock` come from `https://github.com/anomalyco/blood.git` pinned to
-commit `c3b7430d145ebedb7248e0b92a86780d14c8c211` (`v0.0.28`):
+At the time of the refreshed survey, `package.lock` pinned packages from
+`https://github.com/anomalyco/blood.git` at commit
+`c3b7430d145ebedb7248e0b92a86780d14c8c211` (`v0.0.28`), with direct entries for `binfmt`,
+`http`, `md`, `semver`, `tar`, `tls`, `toml` and `verify`, and transitive entries including
+`ansi`, `html`, `schedule` and `tls.io`. That set has changed since (release tooling added
+`pkg/git` and its transitive packages, among others).
 
-- **Direct:** `binfmt` (`apps/policy`), `http` (`gateway_fetch`, `gateway_http`, `bench`), `md`
-  (`apps/release`), `semver` (`apps/release`), `tar` (`archives`, `apps/release`), `tls`
-  (`gateway_http`, `apps/daemon` — `tls.Tls` capability / `tls.Disabled` only), `toml`
-  (`apps/release`), `verify` (`test_only: true`).
-- **Transitive only:** `ansi` (via `md`), `html` (via `http` and `md`), `schedule` (via `http`),
-  `tls.io` (via `http`; blocked in source and direct deps by `zerodeck-policy graph`).
+Do not copy a count or package list from this snapshot. Read the current `package.lock` and
+`package-licenses.json`, and let `zerodeck-policy license` (run by `just check-policy` and the
+`blood` CI job via `just check-blood`) validate the locked set.
 
 ## 2. Language-construct survey (`B28-C-18`)
 
-Comparison between the original audit baseline (`8906fe0`, `2026-12-30`) and the refreshed line-based
-scan at `e8506a0` (`2026-12-31`, 516 `.blood` files across `apps/`, `packages/`, `tools/dto_gen/`,
-and `bench/`):
+Comparison between the original audit baseline (`8906fe0`, `2026-12-30`) and the refreshed
+line-based scan at `e8506a0` (`2026-12-31`). Both columns are historical snapshots; the `.blood`
+file set has grown since and is not counted here.
 
-| Construct | Audit `8906fe0` | Refreshed `e8506a0` | Notes |
+| Construct | Audit `8906fe0` (historical) | Refreshed `e8506a0` (historical) | Notes |
 |---|---:|---:|---|
 | `trait` declarations | 0 | 0 | Service interfaces use `needs`/`provide` layers instead of traits. |
 | `impl` blocks | 1 | 1 | `packages/contracts/wire.blood:155` (`impl std.Json for WsMessage`, integer `type` discriminator). |
@@ -73,7 +78,6 @@ and `bench/`):
 | `pub struct` / bare `struct` | 438 / 88 | 488 / 19 | Most internal structs are now explicitly `pub` or `priv`. |
 | `const` declarations | 695 | 881 | Limits and wire constants centralized in `packages/contracts/limits.blood`. |
 | `while` / `for` loops | 999 / 1,405 | 1,044 / 1,979 | `for` loops increased relative to index-based `while` loops. |
-| Test files / `test "…"` cases | 125 / 1,002 | 139 / 1,156 | Includes `*_tests.blood` files at package roots (line scan; does not execute tests). |
 | Attributes (`@target`, `@repr`, `@timeout`, `@overflow`, `@inline`, `@example`, `@name`) | 6 / 3 / 1 / 7 / 3 / 0 / 2 | 6 / 3 / 1 / 1 / 0 / 0 / 0 | Non-comment declarations; `@overflow` dropped after SHA-256/SHA-1 consolidation into `packages/platform/hash`. |
 
 Takeaway: ZeroDeck intentionally stays conservative with traits and `impl` blocks, relying on

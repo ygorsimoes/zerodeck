@@ -1,0 +1,271 @@
+/// Unit and optional integration coverage for the pinned Decky Loader v4.0.0 comparator.
+namespace bench
+
+/// Minimal test-harness skip primitive (same `BLOOD_TEST_SKIP_V1` marker contract as other suites).
+priv fn decky_test_skip(reason: str) {
+    let msg = "BLOOD_TEST_SKIP_V1 ${reason}"
+    let _ = dbg(msg)
+}
+
+priv fn env_has(entries: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i] == needle {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn env_count_key(entries: Vec<str>, key: str) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].starts_with("${key}=") {
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    count
+}
+
+test "rivals.json pins Decky Loader v4.0.0 with a valid sha256, url and launch env" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let text: str = std.sys.Fs.read_text("bench/rivals.json")?
+        let pin: RivalPin = parse_decky_pin_text(text)?
+        assert pin.schema_version == 1u64
+        assert pin.id == "decky-loader"
+        assert pin.target == "decky"
+        assert pin.display_name == "Decky Loader"
+        assert pin.version == "v4.0.0"
+        assert pin.repo == "SteamDeckHomebrew/decky-loader"
+        assert pin.asset_name == "PluginLoader"
+        assert pin.sha256 == "e8f10df8b2f7e213c70edf64567575bcffffe361518b03b5b023f1e9688560b5"
+        assert is_sha256_hex(pin.sha256.clone())
+        assert pin.size_bytes == 35324064u64
+        assert pin.license == "GPL-2.0"
+        assert pin.packaging == "pyinstaller-bundled-cpython"
+        assert pin.packaging_note.contains("PyInstaller")
+        assert pin.url == "https://github.com/SteamDeckHomebrew/decky-loader/releases/download/v4.0.0/PluginLoader"
+        assert pin.url == expected_rival_url(pin.repo.clone(), pin.version.clone(), pin.asset_name.clone())
+        assert pin.source_url == "https://github.com/SteamDeckHomebrew/decky-loader/releases/tag/v4.0.0"
+        assert pin.source_url == expected_rival_source_url(pin.repo.clone(), pin.version.clone())
+        assert pin.published_at == "2026-12-16T23:48:52Z"
+        assert pin.measured_date is .None
+        assert env_has(pin.launch_env.clone(), "CHOWN_PLUGIN_PATH=0".clone())
+        assert env_has(pin.launch_env.clone(), "LIVE_RELOAD=0".clone())
+        assert env_has(pin.launch_env.clone(), "LOG_LEVEL=WARNING".clone())
+        assert env_has(pin.launch_env, "SERVER_HOST=127.0.0.1".clone())
+
+        // The loader resolves the same committed pin from the repo root.
+        let loaded: RivalPin = load_decky_pin()?
+        assert loaded.sha256 == pin.sha256
+        assert loaded.size_bytes == pin.size_bytes
+    }
+}
+
+test "rivals pin validation rejects malformed sha256, wrong url and missing launch env" {
+    provide { std.sys.SystemFs } {
+        let base: str = std.sys.Fs.read_text("bench/rivals.json")?
+        let good = parse_decky_pin_text(base.clone())
+        assert good is .Ok { .. }
+        assert !is_sha256_hex("deadbeef".clone())
+        assert !is_sha256_hex("E8F10DF8B2F7E213C70EDF64567575BCFFFFE361518B03B5B023F1E9688560B5".clone())
+        assert is_sha256_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".clone())
+
+        let bad_sha: str = std.text.replace(
+            base.clone(),
+            "e8f10df8b2f7e213c70edf64567575bcffffe361518b03b5b023f1e9688560b5".clone(),
+            "not-a-sha256".clone(),
+        )
+        match parse_decky_pin_text(bad_sha) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.message.contains("64 lowercase hex"),
+        }
+
+        let bad_url: str = std.text.replace(
+            base.clone(),
+            "https://github.com/SteamDeckHomebrew/decky-loader/releases/download/v4.0.0/PluginLoader".clone(),
+            "https://github.com/SteamDeckHomebrew/decky-loader/releases/download/v4.0.1/PluginLoader".clone(),
+        )
+        match parse_decky_pin_text(bad_url) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.message.contains("url for 'decky-loader'"),
+        }
+
+        let bad_env: str = std.text.replace(base, "\"CHOWN_PLUGIN_PATH\": \"0\",".clone(), "".clone())
+        match parse_decky_pin_text(bad_env) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.message.contains("launch_env missing 'CHOWN_PLUGIN_PATH'"),
+        }
+    }
+}
+
+test "pure sha256 matches RFC vectors and streams files" {
+    assert sha256_bytes_hex(std.bytes.of_str("abc".clone()).view_of()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_bytes_hex(std.bytes.of_str("".clone()).view_of()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-decky-sha")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.r#test.TempDir.join(td, "abc.bin")?
+        std.sys.Fs.write(path.clone(), std.bytes.of_str("abc".clone()))?
+        match sha256_file_with_size(path) {
+            .Ok((hex, size)) => {
+                assert size == 3u64
+                assert hex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            }
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "rival cache dir resolution honors env override, XDG and HOME defaults" {
+    assert rivals_dir_from_values(.Some("/var/cache/zd-rivals/".clone()), .None, .None)
+        == .Ok("/var/cache/zd-rivals")
+    assert rivals_dir_from_values(.None, .Some("/var/cache/xdg".clone()), .Some("/home/u".clone()))
+        == .Ok("/var/cache/xdg/zerodeck-bench/rivals")
+    assert rivals_dir_from_values(.None, .None, .Some("/home/u".clone()))
+        == .Ok("/home/u/.cache/zerodeck-bench/rivals")
+    assert rivals_dir_from_values(.Some("relative/dir".clone()), .None, .None) is .Err(_)
+    assert rivals_dir_from_values(.None, .None, .None) is .Err(_)
+    assert rivals_dir_from_values(.Some("  ".clone()), .None, .None) is .Err(_)
+}
+
+test "decky launch env uses non-root defaults, scratch paths and overrides" {
+    let home: str = "/var/tmp/zd-decky-scratch"
+    let env: Vec<str> = decky_launch_env(home.clone(), 41234u16, [])
+    assert env_has(env.clone(), "HOME=${home}".clone())
+    assert env_has(env.clone(), "UNPRIVILEGED_PATH=${home}".clone())
+    assert env_has(env.clone(), "PRIVILEGED_PATH=${home}/homebrew".clone())
+    assert env_has(env.clone(), "TMPDIR=${home}/tmp".clone())
+    assert env_has(env.clone(), "XDG_CACHE_HOME=${home}/.cache".clone())
+    assert env_has(env.clone(), "XDG_CONFIG_HOME=${home}/.config".clone())
+    assert env_has(env.clone(), "XDG_DATA_HOME=${home}/.local/share".clone())
+    assert env_has(env.clone(), "XDG_STATE_HOME=${home}/.local/state".clone())
+    assert env_has(env.clone(), "CHOWN_PLUGIN_PATH=0".clone())
+    assert env_has(env.clone(), "LIVE_RELOAD=0".clone())
+    assert env_has(env.clone(), "LOG_LEVEL=WARNING".clone())
+    assert env_has(env.clone(), "SERVER_HOST=127.0.0.1".clone())
+    assert env_has(env.clone(), "SERVER_PORT=41234".clone())
+    assert env_has(env, "LANG=C.UTF-8".clone())
+
+    let overrides: Vec<str> = [
+        "LOG_LEVEL=INFO".clone(),
+        "LIVE_RELOAD=1".clone(),
+        "UNPRIVILEGED_USER=deck".clone(),
+    ]
+    let custom: Vec<str> = decky_launch_env(home.clone(), 42000u16, overrides)
+    assert env_has(custom.clone(), "LOG_LEVEL=INFO".clone())
+    assert !env_has(custom.clone(), "LOG_LEVEL=WARNING".clone())
+    assert env_has(custom.clone(), "LIVE_RELOAD=1".clone())
+    assert env_has(custom.clone(), "UNPRIVILEGED_USER=deck".clone())
+    assert env_has(custom.clone(), "SERVER_PORT=42000".clone())
+    assert env_count_key(custom, "LOG_LEVEL".clone()) == 1u64
+    assert env_count_key(env.clone(), "LOG_LEVEL".clone()) == 1u64
+
+    let as_dev: Vec<str> = decky_launch_env_for_user(home.clone(), 41234u16, .Some("dev".clone()), [])
+    assert env_has(as_dev.clone(), "UNPRIVILEGED_USER=dev".clone())
+    let override_user: Vec<str> = decky_launch_env_for_user(
+        home,
+        41234u16,
+        .Some("dev".clone()),
+        ["UNPRIVILEGED_USER=deck".clone()],
+    )
+    assert env_has(override_user.clone(), "UNPRIVILEGED_USER=deck".clone())
+    assert env_count_key(override_user, "UNPRIVILEGED_USER".clone()) == 1u64
+}
+
+test "rival cache path is deterministic and outside the repo contract" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let text: str = std.sys.Fs.read_text("bench/rivals.json")?
+        let pin: RivalPin = parse_decky_pin_text(text)?
+        assert rival_cache_path("/var/cache/zd/rivals/".clone(), pin.clone())
+            == "/var/cache/zd/rivals/decky-loader-v4.0.0-PluginLoader"
+    }
+}
+
+test "summary attaches both players and rival metadata when decky results are present" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let env_text: str = "{\"schema_version\":1,\"created_at\":\"2027-01-01T00:00:00Z\",\"profile\":\"quick\",\"build\":{\"commit\":\"0123456789abcdef0123456789abcdef01234567\",\"binary_size_bytes\":2201320},\"host\":{\"os\":\"Test OS\",\"kernel\":\"6.1.0-test\",\"arch\":\"x86_64\",\"cpus\":2,\"mem_total_kib\":8126108},\"toolchain\":{\"zerodeck_version\":\"0.1.0\",\"blood_version\":\"blood 0.0.29\"}}"
+        let results_text: str = "{\"schema_version\":1,\"results\":[{\"target\":\"zerodeck\",\"scenario\":\"startup\",\"profile\":\"quick\",\"status\":\"ok\",\"raw\":{\"startup_ns\":[10000000,11000000,12000000],\"startup_phases\":[],\"error_counts\":[]}},{\"target\":\"decky\",\"scenario\":\"startup\",\"profile\":\"quick\",\"status\":\"ok\",\"raw\":{\"startup_ns\":[90000000,95000000,100000000],\"startup_phases\":[],\"error_counts\":[]}},{\"target\":\"zerodeck\",\"scenario\":\"rpc\",\"profile\":\"quick\",\"status\":\"ok\",\"raw\":{\"ping_ns\":[190000,200000,210000],\"echo_ns\":[2600000,2700000,2800000],\"pipeline_echo_ns\":[2700000,2800000,2900000],\"pipeline_window_ns\":1000000000,\"pipeline_successes\":2500,\"pipeline_errors\":0,\"error_counts\":[]}},{\"target\":\"decky\",\"scenario\":\"rpc\",\"profile\":\"quick\",\"status\":\"ok\",\"raw\":{\"ping_ns\":[900000,950000,1000000],\"echo_ns\":[4000000,4100000,4200000],\"pipeline_echo_ns\":[4200000,4300000,4400000],\"pipeline_window_ns\":1000000000,\"pipeline_successes\":500,\"pipeline_errors\":0,\"error_counts\":[]}}]}"
+        let pin: RivalPin = load_decky_pin()?
+        let summary = build_summary_from_raw_with_rival(
+            env_text,
+            results_text,
+            .Some(.V2),
+            .Some(.Common),
+            .Some("shared-2vcpu".clone()),
+            .Some(pin),
+        )?
+        assert summary.rivals.len() == 1u64
+        assert summary.rivals[0u64].id == "decky-loader"
+        assert summary.rivals[0u64].version == "v4.0.0"
+        assert summary.rivals[0u64].binary_bytes == 35324064u64
+        let json: str = render_summary_json(summary.clone())
+        assert json.contains("\"rivals\": [")
+        assert json.contains("\"artifact_sha256\": \"e8f10df8b2f7e213c70edf64567575bcffffe361518b03b5b023f1e9688560b5\"")
+        assert json.contains("\"decky\": {")
+        let .Some(startup) = bg_find_metric(summary.metrics, "startup_ms_p50".clone()) else {
+            assert false
+            return
+        }
+        assert startup.median == 11.0
+        let .Some(decky) = startup.decky else {
+            assert false
+            return
+        }
+        assert decky.median == 95.0
+    }
+}
+
+test "decky comparator integration launches pinned binary and probes common contract" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+    } {
+        let bin: str = match resolve_decky_bin() {
+            .Ok(path) => path,
+            .Err(_) => {
+                decky_test_skip("missing optional pinned Decky Loader v4.0.0 binary")
+                return
+            }
+        }
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "zd-bench-decky")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = "${td.path()}/scratch"
+        prepare_scratch(home.clone())?
+        install_echo_fixtures("${home}/homebrew/plugins", 1u64)?
+        let log_path: str = "${home}/logs/daemon.log"
+        let launched = launch_target(
+            .Decky,
+            LaunchSpec {
+                home: home.clone(),
+                daemon_bin: bin,
+                log_path,
+            },
+            20000u64,
+        )?
+        let port: u16 = launched.port
+        let expected: Vec<str> = [ECHO_FIXTURE_PLUGIN.clone()]
+        match ready_probe_common(port, expected, 20000u64) {
+            .Ok(info) => {
+                assert info.plugins.len() == 1u64
+                assert info.plugins[0u64] == ECHO_FIXTURE_PLUGIN
+            }
+            .Err(err) => {
+                let _ = stop_target(move launched, 15000u64)
+                let _ = cleanup_scratch(home)
+                std.test.fail_msg("decky common probe failed (${err.class}): ${err.message}")
+                return
+            }
+        }
+        let _ = stop_target(move launched, 15000u64)?
+        cleanup_scratch(home)?
+    }
+}

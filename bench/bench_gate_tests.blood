@@ -210,6 +210,16 @@ priv fn bg_gate_summary_text(
     )
 }
 
+priv fn bg_timing_noise_summary(
+    startup: f64,
+    ping: f64,
+    echo: f64,
+    pipeline: f64,
+    rps: f64,
+) -> str {
+    "{\"schema_version\":2,\"protocol_version\":2,\"probe\":\"common-v1\",\"commit\":\"abc\",\"date\":\"2027-01-01T00:00:00Z\",\"runner\":{\"class\":\"shared-2vcpu\"},\"metrics\":[{\"id\":\"binary_bytes\",\"unit\":\"bytes\",\"direction\":\"lower_is_better\",\"median\":100000,\"min\":100000,\"max\":100000,\"cv\":0.0,\"n\":1,\"stability\":\"ok\"},{\"id\":\"startup_ms_p50\",\"unit\":\"ms\",\"direction\":\"lower_is_better\",\"median\":${startup},\"min\":${startup},\"max\":${startup},\"cv\":0.25,\"n\":9,\"stability\":\"noisy\"},{\"id\":\"pss_kib_p50\",\"unit\":\"KiB\",\"direction\":\"lower_is_better\",\"median\":25000,\"min\":25000,\"max\":25000,\"cv\":0.05,\"n\":15,\"stability\":\"ok\"},{\"id\":\"pss_kib_max\",\"unit\":\"KiB\",\"direction\":\"lower_is_better\",\"median\":25000,\"min\":25000,\"max\":25000,\"cv\":0.0,\"n\":1,\"stability\":\"ok\"},{\"id\":\"ping_ms_p50\",\"unit\":\"ms\",\"direction\":\"lower_is_better\",\"median\":${ping},\"min\":${ping},\"max\":${ping},\"cv\":0.25,\"n\":500,\"stability\":\"noisy\"},{\"id\":\"echo_ms_p50\",\"unit\":\"ms\",\"direction\":\"lower_is_better\",\"median\":${echo},\"min\":${echo},\"max\":${echo},\"cv\":0.25,\"n\":500,\"stability\":\"noisy\"},{\"id\":\"pipeline_echo_ms_p50\",\"unit\":\"ms\",\"direction\":\"lower_is_better\",\"median\":${pipeline},\"min\":${pipeline},\"max\":${pipeline},\"cv\":0.25,\"n\":500,\"stability\":\"noisy\"},{\"id\":\"throughput_rps\",\"unit\":\"req/s\",\"direction\":\"higher_is_better\",\"median\":${rps},\"min\":${rps},\"max\":${rps},\"cv\":0.25,\"n\":1,\"stability\":\"noisy\"},{\"id\":\"pipeline_errors\",\"unit\":\"count\",\"direction\":\"lower_is_better\",\"median\":0,\"min\":0,\"max\":0,\"cv\":0.0,\"n\":1,\"stability\":\"ok\"},{\"id\":\"errors_total\",\"unit\":\"count\",\"direction\":\"lower_is_better\",\"median\":0,\"min\":0,\"max\":0,\"cv\":0.0,\"n\":1,\"stability\":\"ok\"}]}"
+}
+
 priv fn bg_parse_summary(text: str) -> ParsedSummary {
     match parse_summary_json(text, "test summary") {
         .Ok(s) => s,
@@ -232,7 +242,18 @@ priv fn bg_clean_summary() -> ParsedSummary {
 }
 
 priv fn bg_test_budget_text() -> str {
-    "{\"schema_version\":1,\"measured_with\":{\"blood_version\":\"0.0.29\",\"commit\":\"abc\"},\"binaries\":{\"zerodeckd\":{\"baseline_bytes\":100000,\"limit_bytes\":165536},\"zerocli\":{\"baseline_bytes\":80000,\"limit_bytes\":145536}},\"total\":{\"baseline_bytes\":180000,\"limit_bytes\":245536}}"
+    "{\"schema_version\":1,\"measured_with\":{\"blood_version\":\"0.0.29\",\"commit\":\"abc\"},\"policy\":{\"headroom_percent\":5,\"headroom_floor_bytes\":65536},\"binaries\":{\"zerodeckd\":{\"baseline_bytes\":100000,\"limit_bytes\":165536},\"zerocli\":{\"baseline_bytes\":80000,\"limit_bytes\":145536}},\"total\":{\"baseline_bytes\":180000,\"limit_bytes\":245536}}"
+}
+
+priv fn bg_pss_noise_summary(
+    pss_p50: f64,
+    pss_max: f64,
+    p50_cv: f64,
+    p50_stability: str,
+    max_cv: f64,
+    max_stability: str,
+) -> str {
+    "{\"schema_version\":2,\"protocol_version\":2,\"probe\":\"common-v1\",\"commit\":\"abc\",\"date\":\"2027-01-01T00:00:00Z\",\"runner\":{\"class\":\"shared-2vcpu\"},\"metrics\":[{\"id\":\"binary_bytes\",\"unit\":\"bytes\",\"direction\":\"lower_is_better\",\"median\":100000,\"min\":100000,\"max\":100000,\"cv\":0.0,\"n\":1,\"stability\":\"ok\"},{\"id\":\"startup_ms_p50\",\"unit\":\"ms\",\"direction\":\"lower_is_better\",\"median\":100,\"min\":100,\"max\":100,\"cv\":0.05,\"n\":9,\"stability\":\"ok\"},{\"id\":\"pss_kib_p50\",\"unit\":\"KiB\",\"direction\":\"lower_is_better\",\"median\":${pss_p50},\"min\":${pss_p50},\"max\":${pss_p50},\"cv\":${p50_cv},\"n\":15,\"stability\":\"${p50_stability}\"},{\"id\":\"pss_kib_max\",\"unit\":\"KiB\",\"direction\":\"lower_is_better\",\"median\":${pss_max},\"min\":${pss_max},\"max\":${pss_max},\"cv\":${max_cv},\"n\":1,\"stability\":\"${max_stability}\"},{\"id\":\"ping_ms_p50\",\"unit\":\"ms\",\"direction\":\"lower_is_better\",\"median\":0.5,\"min\":0.5,\"max\":0.5,\"cv\":0.05,\"n\":500,\"stability\":\"ok\"},{\"id\":\"echo_ms_p50\",\"unit\":\"ms\",\"direction\":\"lower_is_better\",\"median\":2.5,\"min\":2.5,\"max\":2.5,\"cv\":0.05,\"n\":500,\"stability\":\"ok\"},{\"id\":\"pipeline_echo_ms_p50\",\"unit\":\"ms\",\"direction\":\"lower_is_better\",\"median\":3.0,\"min\":3.0,\"max\":3.0,\"cv\":0.05,\"n\":500,\"stability\":\"ok\"},{\"id\":\"throughput_rps\",\"unit\":\"req/s\",\"direction\":\"higher_is_better\",\"median\":2500,\"min\":2500,\"max\":2500,\"cv\":0.05,\"n\":1,\"stability\":\"ok\"},{\"id\":\"pipeline_errors\",\"unit\":\"count\",\"direction\":\"lower_is_better\",\"median\":0,\"min\":0,\"max\":0,\"cv\":0.0,\"n\":1,\"stability\":\"ok\"},{\"id\":\"errors_total\",\"unit\":\"count\",\"direction\":\"lower_is_better\",\"median\":0,\"min\":0,\"max\":0,\"cv\":0.0,\"n\":1,\"stability\":\"ok\"}]}"
 }
 
 priv fn bg_test_budget() -> BinaryBudget {
@@ -327,12 +348,11 @@ test "gate timing regressions are advisory unless --strict-timing" {
 }
 
 test "gate skips noisy CV > 20% tight comparisons" {
-    let base = bg_gate_summary_text(100.0, 25000.0, 5.0, 2.5, 3.0, 2500.0, 0u64, 0.25, "noisy")
-    let base_parsed = bg_parse_summary(base.clone())
-    let now = bg_parse_summary(bg_gate_summary_text(100.0, 25000.0, 6.0, 2.5, 3.0, 2500.0, 0u64, 0.25, "noisy"))
+    let base = bg_parse_summary(bg_timing_noise_summary(100.0, 5.0, 2.5, 3.0, 2500.0))
+    let now = bg_parse_summary(bg_timing_noise_summary(100.0, 6.0, 2.5, 3.0, 2500.0))
     let report = evaluate_gate(
         now,
-        base_parsed,
+        base,
         bg_test_budget(),
         bg_sizes(100000u64, 80000u64),
         true,
@@ -344,9 +364,54 @@ test "gate skips noisy CV > 20% tight comparisons" {
     assert bg_has_verdict(report, "SKIPPED")
 }
 
+test "gate noisy idle PSS hard gate fails closed instead of skipping" {
+    // Noisy baseline and current (+50% PSS): p50 fails on noise and max fails on regression.
+    let base = bg_parse_summary(bg_gate_summary_text(100.0, 25000.0, 0.5, 2.5, 3.0, 2500.0, 0u64, 0.25, "noisy"))
+    let regressed_now = bg_parse_summary(bg_gate_summary_text(100.0, 37500.0, 0.5, 2.5, 3.0, 2500.0, 0u64, 0.25, "noisy"))
+    let regressed = evaluate_gate(
+        regressed_now,
+        base.clone(),
+        bg_test_budget(),
+        bg_sizes(100000u64, 80000u64),
+        false,
+        true,
+    )
+    assert gate_hard_failures(regressed.clone()) >= 2u64
+    assert bg_row_verdict(regressed.clone(), "pss_kib_p50 (KiB)")
+        == "FAIL (noisy CV > 20% on a hard gate — re-run or raise n)"
+    assert bg_row_verdict(regressed, "pss_kib_max (KiB)") == "FAIL (+15% / 1 MiB floor)"
+
+    // Noisy p50 with an unchanged value still fails closed rather than passing silently.
+    let unchanged = evaluate_gate(
+        base,
+        base.clone(),
+        bg_test_budget(),
+        bg_sizes(100000u64, 80000u64),
+        false,
+        true,
+    )
+    assert gate_hard_failures(unchanged.clone()) == 1u64
+    assert bg_row_verdict(unchanged, "pss_kib_p50 (KiB)")
+        == "FAIL (noisy CV > 20% on a hard gate — re-run or raise n)"
+
+    // Stable p50 with a noisy but non-regressed pss_kib_max is evaluated (PASS), never skipped.
+    let stable_base = bg_parse_summary(bg_pss_noise_summary(25000.0, 25000.0, 0.05, "ok", 0.0, "ok"))
+    let noisy_max_now = bg_parse_summary(bg_pss_noise_summary(25000.0, 25000.0, 0.05, "ok", 0.25, "noisy"))
+    let noisy_max = evaluate_gate(
+        noisy_max_now,
+        stable_base,
+        bg_test_budget(),
+        bg_sizes(100000u64, 80000u64),
+        false,
+        true,
+    )
+    assert gate_hard_failures(noisy_max.clone()) == 0u64
+    assert bg_row_verdict(noisy_max, "pss_kib_max (KiB)") == "PASS"
+}
+
 test "gate noisy metrics still hit latency and throughput catastrophe backstops" {
-    let base = bg_parse_summary(bg_gate_summary_text(100.0, 25000.0, 5.0, 2.5, 3.0, 2500.0, 0u64, 0.25, "noisy"))
-    let latency_now = bg_parse_summary(bg_gate_summary_text(100.0, 25000.0, 7.5, 2.5, 3.0, 2500.0, 0u64, 0.25, "noisy"))
+    let base = bg_parse_summary(bg_timing_noise_summary(100.0, 5.0, 2.5, 3.0, 2500.0))
+    let latency_now = bg_parse_summary(bg_timing_noise_summary(100.0, 7.5, 2.5, 3.0, 2500.0))
     let latency_first = evaluate_gate(
         latency_now.clone(),
         base.clone(),
@@ -370,7 +435,7 @@ test "gate noisy metrics still hit latency and throughput catastrophe backstops"
     assert gate_hard_failures(latency_hard.clone()) >= 1u64
     assert bg_row_verdict(latency_hard, "ping_ms_p50 (ms)") == "FAIL (backstop +40%)"
 
-    let throughput_now = bg_parse_summary(bg_gate_summary_text(100.0, 25000.0, 5.0, 2.5, 3.0, 1250.0, 0u64, 0.25, "noisy"))
+    let throughput_now = bg_parse_summary(bg_timing_noise_summary(100.0, 5.0, 2.5, 3.0, 1250.0))
     let throughput_hard = evaluate_gate(
         throughput_now,
         base,
@@ -559,6 +624,42 @@ test "binary size budget derives limits from baseline and rejects inflated limit
         .Ok(_) => assert false,
         .Err(err) => assert err.message.contains("does not match policy"),
     }
+    let tampered_binary: str = std.text.replace(
+        bg_test_budget_text(),
+        "\"baseline_bytes\":100000,\"limit_bytes\":165536".clone(),
+        "\"baseline_bytes\":110000,\"limit_bytes\":175536".clone(),
+    )
+    match parse_binary_budget_json(tampered_binary, "tampered binary baseline") {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message.contains("does not equal sum of binaries baselines"),
+    }
+    let tampered_percent: str = std.text.replace(
+        bg_test_budget_text(),
+        "\"headroom_percent\":5".clone(),
+        "\"headroom_percent\":10".clone(),
+    )
+    match parse_binary_budget_json(tampered_percent, "tampered headroom percent") {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message.contains("headroom_percent"),
+    }
+    let tampered_floor: str = std.text.replace(
+        bg_test_budget_text(),
+        "\"headroom_floor_bytes\":65536".clone(),
+        "\"headroom_floor_bytes\":32768".clone(),
+    )
+    match parse_binary_budget_json(tampered_floor, "tampered headroom floor") {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message.contains("headroom_floor_bytes"),
+    }
+    let missing_policy: str = std.text.replace(
+        bg_test_budget_text(),
+        "\"policy\":{\"headroom_percent\":5,\"headroom_floor_bytes\":65536},".clone(),
+        "".clone(),
+    )
+    match parse_binary_budget_json(missing_policy, "missing policy") {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message.contains("missing 'policy'"),
+    }
 }
 
 test "committed binary size budget matches the headroom formula" {
@@ -573,6 +674,13 @@ test "committed binary size budget matches the headroom formula" {
             i = i + 1u64
         }
         assert budget.total_limit_bytes == binary_budget_limit(budget.total_baseline_bytes)
+        let sum_baselines: u64 = 0u64
+        let j: u64 = 0u64
+        while j < budget.entries.len() {
+            sum_baselines = sum_baselines + budget.entries[j].baseline_bytes
+            j = j + 1u64
+        }
+        assert budget.total_baseline_bytes == sum_baselines
     }
 }
 

@@ -1097,7 +1097,8 @@ pub const GATE_THROUGHPUT_FLOOR_RPS: f64 = 100.0
 pub const GATE_BACKSTOP_LATENCY_PERCENT: f64 = 40.0
 /// Advisory-mode catastrophe backstop for throughput (-35% after retry, R3 §3).
 pub const GATE_BACKSTOP_THROUGHPUT_PERCENT: f64 = 35.0
-/// CV above which a metric is marked noisy and skipped by the gate.
+/// CV above which a metric is marked noisy. Noisy timing comparisons are skipped by the gate;
+/// noisy hard-gate PSS metrics fail closed instead of skipping.
 pub const GATE_CV_NOISE_LIMIT: f64 = 0.20
 /// Binary-size budget headroom policy: 5% or 64 KiB, whichever is larger.
 pub const GATE_BINARY_HEADROOM_PERCENT: u64 = 5u64
@@ -1558,7 +1559,31 @@ pub fn parse_binary_budget_json(text: str, label: str) -> Result<BinaryBudget, B
         .Some(m) => m,
         .None => std.json.Value.Null,
     }
+    let .Some(policy_obj) = bg_json_obj_field(doc.clone(), "policy".clone()) else {
+        return .Err(BenchError.new(.Lifecycle, "${label}: missing 'policy' object"))
+    }
+    let headroom_percent: u64 = match bg_json_opt_u64(policy_obj.clone(), "headroom_percent".clone()) {
+        .Some(v) => v,
+        .None => return .Err(BenchError.new(.Lifecycle, "${label}: policy missing headroom_percent")),
+    }
+    if headroom_percent != GATE_BINARY_HEADROOM_PERCENT {
+        return .Err(BenchError.new(
+            .Lifecycle,
+            "${label}: policy headroom_percent ${headroom_percent} does not match policy ${GATE_BINARY_HEADROOM_PERCENT}",
+        ))
+    }
+    let headroom_floor: u64 = match bg_json_opt_u64(policy_obj, "headroom_floor_bytes".clone()) {
+        .Some(v) => v,
+        .None => return .Err(BenchError.new(.Lifecycle, "${label}: policy missing headroom_floor_bytes")),
+    }
+    if headroom_floor != GATE_BINARY_HEADROOM_FLOOR_BYTES {
+        return .Err(BenchError.new(
+            .Lifecycle,
+            "${label}: policy headroom_floor_bytes ${headroom_floor} does not match policy ${GATE_BINARY_HEADROOM_FLOOR_BYTES}",
+        ))
+    }
     let entries: Vec<BinaryBudgetEntry> = []
+    let sum_baseline_bytes: u64 = 0u64
     let .Some(bin_obj) = bg_json_field(doc.clone(), "binaries".clone()) else {
         return .Err(BenchError.new(.Lifecycle, "${label}: missing 'binaries' object"))
     }
@@ -1583,6 +1608,7 @@ pub fn parse_binary_budget_json(text: str, label: str) -> Result<BinaryBudget, B
                         "${label}: binaries.${name} limit_bytes ${limit_bytes} does not match policy ${expected_limit} for baseline ${base_bytes}",
                     ))
                 }
+                sum_baseline_bytes = sum_baseline_bytes + base_bytes
                 entries.push(BinaryBudgetEntry { name, baseline_bytes: base_bytes, limit_bytes })
                 i = i + 1u64
             }
@@ -1598,6 +1624,12 @@ pub fn parse_binary_budget_json(text: str, label: str) -> Result<BinaryBudget, B
     let total_baseline: u64 = match bg_json_opt_u64(total_obj.clone(), "baseline_bytes".clone()) {
         .Some(v) => v,
         .None => return .Err(BenchError.new(.Lifecycle, "${label}: total missing baseline_bytes")),
+    }
+    if total_baseline != sum_baseline_bytes {
+        return .Err(BenchError.new(
+            .Lifecycle,
+            "${label}: total baseline_bytes ${total_baseline} does not equal sum of binaries baselines ${sum_baseline_bytes}",
+        ))
     }
     let total_limit: u64 = match bg_json_opt_u64(total_obj, "limit_bytes".clone()) {
         .Some(v) => v,
@@ -1953,17 +1985,20 @@ pub fn evaluate_gate(
         }
 
         if id == "pss_kib_p50" || id == "pss_kib_max" {
-            if is_noisy {
+            // Idle PSS is a HARD GATE. Never skip it on noise: pss_kib_max is n=1/cv=0 by
+            // construction and is always evaluated, while a noisy pss_kib_p50 fails closed so a
+            // real leak cannot hide behind a noisy CV.
+            if id == "pss_kib_p50" && is_noisy {
                 rows.push(make_row(
                     label,
                     base_text,
                     now_text,
                     delta_text,
-                    "SKIPPED (noisy CV > 20%)".clone(),
-                    false,
-                    false,
-                    false,
+                    "FAIL (noisy CV > 20% on a hard gate — re-run or raise n)".clone(),
                     true,
+                    false,
+                    false,
+                    false,
                 ))
                 ri = ri + 1u64
                 continue

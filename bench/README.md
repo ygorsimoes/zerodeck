@@ -34,7 +34,8 @@ In scope for v1:
 - Honest Linux metrics: PSS via `/proc/<pid>/smaps_rollup` only for a validated target process
   tree; CPU via a validated dedicated cgroup v2 only, otherwise `N/A` with an explicit reason.
 - `just bench` / `just bench-smoke` recipes that build the release binaries and run them as a
-  non-root container user, plus a `blood` CI smoke step with no thresholds.
+  non-root container user, plus `blood` CI smoke (`just bench-smoke`, no thresholds) and gate
+  (`just bench-gate`) steps.
 - Additive `summarize` (schema_version 2 `latest.json`) and `gate` (committed baseline + binary
   size budget, hard deterministic gates, CV-guarded advisory timing) subcommands.
 - `--protocol v2` (1 discarded startup warmup + odd `N = 9` reps) and `--probe common`
@@ -184,11 +185,11 @@ The initial entry is Decky Loader `v4.0.0` (`id: "decky-loader"`, target `decky`
   `${XDG_CACHE_HOME:-$HOME/.cache}/zerodeck-bench/rivals`. The cache must stay outside the
   repository checkout (inside-repo paths are refused). The deterministic filename is
   `decky-loader-v4.0.0-PluginLoader`.
-- **Follow-on recipe contract (for H2):** run `fetch-rival decky` in the pinned image with the
-  external cache bind-mounted (for example `-e ZERODECK_BENCH_RIVALS_DIR=/rivals -v
-  "${ZERODECK_BENCH_RIVALS_DIR}:${ZERODECK_BENCH_RIVALS_DIR}"`), then run the comparison with the
-  same mount and `--targets zerodeck,decky --protocol v2 --probe common`; `summarize` reads
-  `bench/rivals.json` and emits both players for publishing.
+- **Rival fetch and comparison recipes:** `just _bench-fetch-decky` runs `fetch-rival decky` in the
+  pinned image with the external cache bind-mounted at the same absolute path; `just bench-vs-decky`
+  runs the comparison with the same mount (`quick`, `--protocol v2`, `--probe common`,
+  `--targets zerodeck,decky`) and summarizes into `bench/results/latest.json` (`summarize` reads
+  `bench/rivals.json` and emits both players for publishing).
 
 Decky qualification and launch rules:
 
@@ -275,7 +276,8 @@ sample count `n` and errors; high quantiles at small `n` are shown honestly as s
   (coefficient of variation), and `n`. Summaries mark any metric with `cv > 0.20` as
   `"stability": "noisy"`; the gate skips the tight `+15%` timing comparison for noisy metrics
   instead of falsely failing on shared-runner variance, while the `+40%` latency / `-35%`
-  throughput catastrophe backstop still applies.
+  throughput catastrophe backstop still applies. Noisy hard-gate PSS never skips: `pss_kib_p50`
+  fails closed and `pss_kib_max` is always evaluated.
 
 ## Gate thresholds and rationale (R3 §3)
 
@@ -286,7 +288,7 @@ in `bench/bench_gate.blood`; the exact policy:
 |---|---|---:|---:|---|
 | Deterministic | Shipped binary sizes (7 binaries, including `zerodeckd`, plus total) | +5% or +64 KiB headroom (whichever larger) in `bench/binary-size-budget.json` | 64 KiB | HARD GATE |
 | Deterministic | Error counts (`errors_total`, `pipeline_errors`) | `> 0` | 0 | HARD GATE |
-| Memory | Idle PSS (`pss_kib_p50`, `pss_kib_max`) | +15% | 1 MiB (1,024 KiB) | HARD GATE; compared against the selected runner-class baseline |
+| Memory | Idle PSS (`pss_kib_p50`, `pss_kib_max`) | +15% | 1 MiB (1,024 KiB) | HARD GATE; compared against the selected runner-class baseline; never skipped on noisy CV |
 | Timing (startup) | `startup_ms_p50` | +15% (CV ≤ 20% guard) | 600 ms delta floor | ADVISORY; hard only with `--strict-timing` or > +40% backstop after retry (floors always apply) |
 | Timing (RPC) | `ping_ms_p50`, `echo_ms_p50`, `pipeline_echo_ms_p50` | +15% (CV ≤ 20% guard) | 0.5 ms delta floor | ADVISORY; hard only with `--strict-timing` or > +40% backstop after retry (floors always apply) |
 | Throughput | `throughput_rps` | -15% (CV ≤ 20% guard) | 100 req/s | ADVISORY; hard only with `--strict-timing` or < -35% backstop after retry (floors always apply) |
@@ -302,14 +304,18 @@ in `bench/bench_gate.blood`; the exact policy:
   `idle_plugin_count` (`docs/architecture/performance-budget.md:94-95` shows `5,608 / 5,608` KiB with
   zero spread!). +15% catches genuine leaks or bundled bloat with practically zero false positives
   even on `ubuntu-latest`.
-- **+15% / absolute floor (0.5–15 ms) for timing:** `docs/architecture/performance-budget.md:81-83`
-  observed **125–200 ms** startup spread (~±23%) and a > 750 ms outlier on a shared 2-vCPU VPS.
-  Making a tight `+15%` timing gate **hard** on `ubuntu-latest` **will** cause flaky PR blocks and
-  train contributors to re-run CI blindly. Keep tight `+15%` timing **advisory** on `ubuntu-latest`
-  (with a generous catastrophe backstop at `+40%` after retry), and enable **hard `+15%` timing
-  gates** only when a pinned self-hosted runner is attached (label e.g. `zerodeck-bench`, dedicated
-  bare-metal/pinned VM, isolated CPU cores, no concurrent jobs, `perf_event_paranoid <= 1` for
-  hardware counters).
+- **+15% / absolute floors for timing (600 ms startup, 0.5 ms RPC, 100 req/s throughput):**
+  `docs/architecture/performance-budget.md:81-83` observed **125–200 ms** startup spread (~±23%)
+  and a > 750 ms outlier on a shared 2-vCPU VPS. The startup floor is deliberately large
+  (`GATE_STARTUP_FLOOR_MS = 600 ms`) so startup deltas below 600 ms are ignored as shared-runner
+  noise, while larger startup changes still enter the `+15%` comparison and the `+40%` backstop;
+  RPC floors are `GATE_RPC_FLOOR_MS = 0.5 ms` and the throughput floor is
+  `GATE_THROUGHPUT_FLOOR_RPS = 100 req/s`. Making a tight `+15%` timing gate **hard** on
+  `ubuntu-latest` **will** cause flaky PR blocks and train contributors to re-run CI blindly. Keep
+  tight `+15%` timing **advisory** on `ubuntu-latest` (with a generous catastrophe backstop at
+  `+40%` after retry), and enable **hard `+15%` timing gates** only when a pinned self-hosted runner
+  is attached (label e.g. `zerodeck-bench`, dedicated bare-metal/pinned VM, isolated CPU cores, no
+  concurrent jobs, `perf_event_paranoid <= 1` for hardware counters).
 
 **Idle PSS definition and environment-sensitive runner classes:**
 
@@ -338,21 +344,29 @@ in `bench/bench_gate.blood`; the exact policy:
   `bench/bench_gate.blood`); larger values are rejected on load. The committed
   `github-ubuntu-latest` entry (`29634 KiB`) is +16.7% over the local `25380 KiB` median and was
   calibrated from the measured CI run above, not from a guessed passing number.
-- **CI contract:** CI must pass `ZERODECK_BENCH_RUNNER_CLASS=github-ubuntu-latest` (flag:
-  `gate --runner-class github-ubuntu-latest`). The current `justfile` `_bench-gate` wrapper does
-  not forward that variable into the pinned container, so wiring it belongs to the workflow /
-  recipe owner; without it the gate defaults to `local-docker` and fails closed on a runner
-  whose measured PSS differs beyond the hard threshold.
+- **CI contract:** the `just` `_bench-gate` wrapper forwards `ZERODECK_BENCH_RUNNER_CLASS` into
+  the pinned container, and the `blood` job in `.github/workflows/ci.yml` sets it to
+  `github-ubuntu-latest` before running `just bench-gate` (the explicit CLI alternative is
+  `gate --runner-class github-ubuntu-latest`). Fail-closed warning: a future workflow or recipe
+  edit that drops that forwarding or job-scoped value makes the gate fall back to `local-docker`,
+  where a runner whose measured PSS differs beyond the hard threshold fails the gate; keep the
+  variable forwarded and the CI job setting intact.
 
 **Gate semantics implemented here:**
 
 - Hard failures (exit `1`): binary size over budget (per binary or total), idle PSS regression over
-  +15% with more than 1 MiB absolute increase, any `errors_total`/`pipeline_errors > 0`, a required
-  metric missing from baseline or current summary, or a `binary_bytes` value that does not match
-  the measured `zerodeckd` file size.
-- `bench/binary-size-budget.json` is validated on load: every per-binary and total `limit_bytes`
-  must equal `baseline_bytes + max(ceil(baseline_bytes * 5 / 100), 65536)`; an inflated or stale
-  limit is rejected with a hard error instead of being trusted verbatim.
+  +15% with more than 1 MiB absolute increase, noisy `pss_kib_p50` (`FAIL (noisy CV > 20% on a hard
+  gate — re-run or raise n)`), any `errors_total`/`pipeline_errors > 0`, a required metric missing
+  from baseline or current summary, or a `binary_bytes` value that does not match the measured
+  `zerodeckd` file size.
+- `bench/binary-size-budget.json` is validated on load: `policy.headroom_percent` and
+  `policy.headroom_floor_bytes` must equal the hard-coded 5% / 65536 B policy, every per-binary and
+  total `limit_bytes` must equal `baseline_bytes + max(ceil(baseline_bytes * 5 / 100), 65536)`, and
+  `total.baseline_bytes` must equal the sum of per-binary `baseline_bytes`; inflated, stale, or
+  mismatched values are rejected with a hard error instead of being trusted verbatim.
+- Idle PSS hard-gate metrics never skip on noise: noisy `pss_kib_p50` fails closed with the message
+  above, and `pss_kib_max` (`n=1`, `cv=0` by construction) is always evaluated against the
+  `+15% / 1 MiB` threshold.
 - Timing comparisons are skipped (`SKIPPED (noisy CV > 20%)`) when either side has
   `stability: "noisy"` or `cv > 0.20`, but only for the tight `+15%`/`-15%` comparison; the
   catastrophe backstop is evaluated before the noisy skip.
@@ -602,17 +616,18 @@ Reasons:
 
 ## CI smoke
 
-The existing `blood` job in `.github/workflows/ci.yml` runs `just bench-smoke` after
-`just check-blood`. It reuses the pinned Blood image already built by the workflow's Blood image
-action, downloads no third-party binaries (only the cached workspace packages), runs the smoke
-profile (`smoke`, `zerodeck`, `all`) as a non-root user, and enforces no performance thresholds;
-only CLI/preflight/scenario success and artifact creation are checked. After the run, the job
-appends the latest `report.md` (when present) to the GitHub step summary and uploads
-`bench/results/**` as the `bench-smoke-results` artifact (`if: always()`, `if-no-files-found:
-ignore`, 14-day retention) so smoke outputs and sanitized failure logs remain inspectable without
-introducing pass/fail latency gates. Run the same step locally with `just bench-smoke`. The
-`summarize`/`gate` commands above are the intended PR gate wiring (recipes/workflow step are owned
-by the next harness block; this README documents the stable CLI contract).
+The `blood` job in `.github/workflows/ci.yml` runs `just bench-smoke` and then `just bench-gate`
+(with `ZERODECK_BENCH_RUNNER_CLASS=github-ubuntu-latest`) after `just check-blood` and
+`just docs-links`. Both reuse the pinned Blood image already built by the workflow's Blood image
+action and download no third-party binaries (only the cached workspace packages), running as a
+non-root user. `just bench-smoke` runs the smoke profile (`smoke`, `zerodeck`, `all`) with no
+performance thresholds and only checks CLI/preflight/scenario success and artifact creation; after
+the run, the job appends the latest `report.md` (when present) to the GitHub step summary and
+uploads `bench/results/**` as the `bench-smoke-results` artifact (`if: always()`,
+`if-no-files-found: ignore`, 14-day retention) so smoke outputs and sanitized failure logs remain
+inspectable. `just bench-gate` enforces the committed binary-size budget and baseline hard gates
+(PSS/errors/required metrics) with timing advisory, as described above. Run the same steps locally
+with `just bench-smoke` and `just bench-gate`.
 
 ## Local run as non-root
 

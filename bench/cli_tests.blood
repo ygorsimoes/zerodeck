@@ -204,6 +204,28 @@ test "protocol and probe options parse with defaults and reject invalid values" 
     expect_usage(["run", "--probe", "full", "--probe", "common"])
 }
 
+test "fetch-rival parses decky ids and rejects bad arity or unknown ids" {
+    match parse_ok(["fetch-rival", "decky"]) {
+        .FetchRival(args) => assert args.id == "decky",
+        _ => assert false,
+    }
+    match parse_ok(["fetch-rival", "decky-loader"]) {
+        .FetchRival(args) => assert args.id == "decky-loader",
+        _ => assert false,
+    }
+    match parse_ok(["--fetch-rival"]) {
+        .FetchRival(args) => assert args.id == "decky",
+        _ => assert false,
+    }
+    match parse_ok(["fetch-rival", "--help"]) {
+        .Help => {}
+        _ => assert false,
+    }
+    assert parse_err(["fetch-rival", "other"]).code == .Usage
+    assert parse_err(["fetch-rival", "decky", "extra"]).code == .Usage
+    assert help_text().contains("zerodeck-bench fetch-rival <decky|decky-loader>")
+}
+
 test "summarize and gate subcommands parse with defaults" {
     match parse_ok(["summarize", "--input", "bench/results/run"]) {
         .Summarize(args) => {

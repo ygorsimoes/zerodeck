@@ -848,3 +848,857 @@ pub fn write_summary_file(out: str, text: str) -> Result<(), BenchError> needs {
     }
     write_report_file(out, text, WRITE_MODE_RESULT)
 }
+
+// ---------------------------------------------------------------------------
+// Gate policy constants (R3 §3 thresholds + task backstop floors)
+// ---------------------------------------------------------------------------
+
+/// Hard idle-PSS regression threshold (+15% with a 1 MiB absolute floor).
+pub const GATE_PSS_REGRESSION_PERCENT: f64 = 15.0
+/// Hard idle-PSS absolute floor in KiB (1 MiB) ignored before failing.
+pub const GATE_PSS_FLOOR_KIB: f64 = 1024.0
+/// Advisory/strict timing regression threshold (+15% latency, -15% throughput).
+pub const GATE_TIMING_REGRESSION_PERCENT: f64 = 15.0
+/// Task startup latency absolute floor in ms.
+pub const GATE_STARTUP_FLOOR_MS: f64 = 600.0
+/// RPC latency absolute floor in ms.
+pub const GATE_RPC_FLOOR_MS: f64 = 0.5
+/// Throughput absolute floor in req/s (R3 §3 floor).
+pub const GATE_THROUGHPUT_FLOOR_RPS: f64 = 100.0
+/// Advisory-mode catastrophe backstop for latency (+40%) after one retry.
+pub const GATE_BACKSTOP_LATENCY_PERCENT: f64 = 40.0
+/// Advisory-mode catastrophe backstop for throughput (-35% after retry, R3 §3).
+pub const GATE_BACKSTOP_THROUGHPUT_PERCENT: f64 = 35.0
+/// CV above which a metric is marked noisy and skipped by the gate.
+pub const GATE_CV_NOISE_LIMIT: f64 = 0.20
+/// Binary-size budget headroom policy: 5% or 64 KiB, whichever is larger.
+pub const GATE_BINARY_HEADROOM_PERCENT: u64 = 5u64
+/// Binary-size budget absolute headroom floor in bytes (64 KiB).
+pub const GATE_BINARY_HEADROOM_FLOOR_BYTES: u64 = 65536u64
+
+/// Required gated metrics; absence in the baseline or current summary is a hard failure.
+pub const REQUIRED_GATE_METRICS: [str; 9] = [
+    "startup_ms_p50",
+    "pss_kib_p50",
+    "pss_kib_max",
+    "ping_ms_p50",
+    "echo_ms_p50",
+    "pipeline_echo_ms_p50",
+    "throughput_rps",
+    "pipeline_errors",
+    "errors_total",
+]
+
+// ---------------------------------------------------------------------------
+// Parsed summary and budget models
+// ---------------------------------------------------------------------------
+
+/// One metric parsed from a schema v2 summary (flat stats, with nested `zerodeck` fallback).
+@derive(Eq)
+pub struct ParsedMetric {
+    pub id: str
+    pub unit: str
+    pub direction: str
+    pub median: f64,
+    pub min: f64,
+    pub max: f64,
+    pub cv: f64,
+    pub n: u64,
+    pub stability: str
+}
+
+/// Parsed summary metadata and metrics needed by the gate.
+pub struct ParsedSummary {
+    pub protocol_version: Option<u64>,
+    pub probe: Option<str>,
+    pub runner_class: Option<str>,
+    pub commit: Option<str>,
+    pub date: Option<str>,
+    pub metrics: Vec<ParsedMetric>
+}
+
+/// One per-binary ceiling from `binary-size-budget.json`.
+@derive(Eq)
+pub struct BinaryBudgetEntry {
+    pub name: str,
+    pub baseline_bytes: u64,
+    pub limit_bytes: u64
+}
+
+/// Parsed `binary-size-budget.json` (per-binary entries + total ceiling).
+pub struct BinaryBudget {
+    pub measured_blood: Option<str>,
+    pub measured_commit: Option<str>,
+    pub entries: Vec<BinaryBudgetEntry>,
+    pub total_baseline_bytes: u64,
+    pub total_limit_bytes: u64
+}
+
+/// A measured binary size from the build output directory.
+@derive(Eq)
+pub struct NamedSize {
+    pub name: str,
+    pub bytes: u64
+}
+
+/// One gate table row.
+@derive(Eq)
+pub struct GateRow {
+    pub metric: str,
+    pub baseline: str,
+    pub now: str,
+    pub delta: str,
+    pub verdict: str,
+    pub hard_failure: bool,
+    pub advisory: bool,
+    pub backstop: bool,
+    pub skipped: bool
+}
+
+/// Complete gate evaluation (rows plus counters).
+pub struct GateReport {
+    pub rows: Vec<GateRow>
+}
+
+priv fn bg_json_num(v: std.json.Value, key: str) -> Option<f64> {
+    match bg_json_field(v, key.clone()) {
+        .Some(f) => match f.as_f64() {
+            .Some(x) => .Some(x),
+            .None => match f.as_u64() {
+                .Some(n) => .Some(n.to_f64()),
+                .None => .None,
+            },
+        },
+        .None => .None,
+    }
+}
+
+priv fn bg_json_metric_num(v: std.json.Value, key: str) -> Option<f64> {
+    match bg_json_num(v.clone(), key.clone()) {
+        .Some(x) => .Some(x),
+        .None => match bg_json_obj_field(v, "zerodeck".clone()) {
+            .Some(z) => bg_json_num(z, key),
+            .None => .None,
+        },
+    }
+}
+
+priv fn bg_json_metric_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match bg_json_opt_u64(v.clone(), key.clone()) {
+        .Some(n) => .Some(n),
+        .None => match bg_json_obj_field(v, "zerodeck".clone()) {
+            .Some(z) => bg_json_opt_u64(z, key),
+            .None => .None,
+        },
+    }
+}
+
+/// Parses a schema v2 summary JSON into gate metadata and metrics.
+pub fn parse_summary_json(text: str, label: str) -> Result<ParsedSummary, BenchError> {
+    let doc = parse_json_text(text, label)?
+    let metrics: Vec<ParsedMetric> = []
+    for m in bg_json_array(doc.clone(), "metrics") {
+        let .Some(id) = bg_json_opt_str(m.clone(), "id".clone()) else {
+            return .Err(BenchError.new(.Lifecycle, "${label}: metric entry missing string 'id'"))
+        }
+        let .Some(median) = bg_json_metric_num(m.clone(), "median".clone()) else {
+            continue
+        }
+        let unit: str = bg_json_opt_str(m.clone(), "unit".clone()) ?? "".clone()
+        let direction: str = bg_json_opt_str(m.clone(), "direction".clone()) ?? "neutral".clone()
+        let min_v: f64 = bg_json_metric_num(m.clone(), "min".clone()) ?? median
+        let max_v: f64 = bg_json_metric_num(m.clone(), "max".clone()) ?? median
+        let cv: f64 = bg_json_metric_num(m.clone(), "cv".clone()) ?? 0.0
+        let n: u64 = bg_json_metric_u64(m.clone(), "n".clone()) ?? 1u64
+        let stability: str = match bg_json_opt_str(m.clone(), "stability".clone()) {
+            .Some(s) => s,
+            .None => match bg_json_obj_field(m, "zerodeck".clone()) {
+                .Some(z) => match bg_json_opt_str(z, "stability".clone()) {
+                    .Some(s) => s,
+                    .None => if cv > GATE_CV_NOISE_LIMIT { "noisy".clone() } else { "ok".clone() },
+                },
+                .None => if cv > GATE_CV_NOISE_LIMIT { "noisy".clone() } else { "ok".clone() },
+            },
+        }
+        metrics.push(ParsedMetric {
+            id,
+            unit,
+            direction,
+            median,
+            min: min_v,
+            max: max_v,
+            cv,
+            n,
+            stability,
+        })
+    }
+    let runner_class: Option<str> = match bg_json_obj_field(doc.clone(), "runner".clone()) {
+        .Some(r) => bg_json_opt_str(r, "class".clone()),
+        .None => .None,
+    }
+    .Ok(ParsedSummary {
+        protocol_version: bg_json_opt_u64(doc.clone(), "protocol_version".clone()),
+        probe: bg_json_opt_str(doc.clone(), "probe".clone()),
+        runner_class,
+        commit: bg_json_opt_str(doc.clone(), "commit".clone()),
+        date: bg_json_opt_str(doc, "date".clone()),
+        metrics,
+    })
+}
+
+/// Converts an in-memory `BenchmarkSummary` into the gate's parsed shape.
+pub fn parsed_from_summary(s: BenchmarkSummary) -> ParsedSummary {
+    let metrics: Vec<ParsedMetric> = []
+    let i: u64 = 0u64
+    while i < s.metrics.len() {
+        let m: SummaryMetric = s.metrics[i].clone()
+        metrics.push(ParsedMetric {
+            id: m.id.clone(),
+            unit: m.unit.clone(),
+            direction: m.direction.clone(),
+            median: m.median,
+            min: m.min,
+            max: m.max,
+            cv: m.cv,
+            n: m.n,
+            stability: m.stability,
+        })
+        i = i + 1u64
+    }
+    ParsedSummary {
+        protocol_version: .Some(s.protocol_version),
+        probe: .Some(s.probe.clone()),
+        runner_class: .Some(s.runner_class.clone()),
+        commit: s.commit.clone(),
+        date: .Some(s.date.clone()),
+        metrics,
+    }
+}
+
+/// Parses `bench/binary-size-budget.json` with per-binary and total ceilings.
+pub fn parse_binary_budget_json(text: str, label: str) -> Result<BinaryBudget, BenchError> {
+    let doc = parse_json_text(text, label)?
+    let measured_with = match bg_json_obj_field(doc.clone(), "measured_with".clone()) {
+        .Some(m) => m,
+        .None => std.json.Value.Null,
+    }
+    let entries: Vec<BinaryBudgetEntry> = []
+    let .Some(bin_obj) = bg_json_field(doc.clone(), "binaries".clone()) else {
+        return .Err(BenchError.new(.Lifecycle, "${label}: missing 'binaries' object"))
+    }
+    match bin_obj {
+        std.json.Value.Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let name: str = keys[i].clone()
+                let entry: std.json.Value = values[i].clone()
+                let base_bytes: u64 = match bg_json_opt_u64(entry.clone(), "baseline_bytes".clone()) {
+                    .Some(v) => v,
+                    .None => return .Err(BenchError.new(.Lifecycle, "${label}: binaries.${name} missing baseline_bytes")),
+                }
+                let limit_bytes: u64 = match bg_json_opt_u64(entry.clone(), "limit_bytes".clone()) {
+                    .Some(v) => v,
+                    .None => return .Err(BenchError.new(.Lifecycle, "${label}: binaries.${name} missing limit_bytes")),
+                }
+                entries.push(BinaryBudgetEntry { name, baseline_bytes: base_bytes, limit_bytes })
+                i = i + 1u64
+            }
+        }
+        _ => return .Err(BenchError.new(.Lifecycle, "${label}: 'binaries' must be an object")),
+    }
+    if entries.len() == 0u64 {
+        return .Err(BenchError.new(.Lifecycle, "${label}: 'binaries' must not be empty"))
+    }
+    let .Some(total_obj) = bg_json_obj_field(doc, "total".clone()) else {
+        return .Err(BenchError.new(.Lifecycle, "${label}: missing 'total' object"))
+    }
+    let total_baseline: u64 = match bg_json_opt_u64(total_obj.clone(), "baseline_bytes".clone()) {
+        .Some(v) => v,
+        .None => return .Err(BenchError.new(.Lifecycle, "${label}: total missing baseline_bytes")),
+    }
+    let total_limit: u64 = match bg_json_opt_u64(total_obj, "limit_bytes".clone()) {
+        .Some(v) => v,
+        .None => return .Err(BenchError.new(.Lifecycle, "${label}: total missing limit_bytes")),
+    }
+    .Ok(BinaryBudget {
+        measured_blood: bg_json_opt_str(measured_with.clone(), "blood_version".clone()),
+        measured_commit: bg_json_opt_str(measured_with, "commit".clone()),
+        entries,
+        total_baseline_bytes: total_baseline,
+        total_limit_bytes: total_limit,
+    })
+}
+
+/// Reads `stat.len` for each budgeted binary present under `bin_dir` (missing binaries omitted so
+/// the gate reports them as hard missing required sizes).
+pub fn read_binary_sizes(bin_dir: str, budget: BinaryBudget) -> Vec<NamedSize> needs { std.sys.Fs } {
+    let sizes: Vec<NamedSize> = []
+    let i: u64 = 0u64
+    while i < budget.entries.len() {
+        let name: str = budget.entries[i].name.clone()
+        let path: str = path_join(bin_dir.clone(), name.clone())
+        let res: Result<std.sys.Stat, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.lstat(path.clone())?)
+        } catch {
+            err => .Err(err)
+        }
+        match res {
+            .Err(_) => {
+                i = i + 1u64
+                continue
+            }
+            .Ok(st) => {
+                if st.kind is .File {
+                    sizes.push(NamedSize { name: name.clone(), bytes: st.len })
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    sizes
+}
+
+priv fn find_named_size(sizes: Vec<NamedSize>, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < sizes.len() {
+        if sizes[i].name == name {
+            return .Some(sizes[i].bytes)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn find_parsed_metric(metrics: Vec<ParsedMetric>, id: str) -> Option<ParsedMetric> {
+    let i: u64 = 0u64
+    while i < metrics.len() {
+        if metrics[i].id == id {
+            return .Some(metrics[i].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Formatting helpers
+// ---------------------------------------------------------------------------
+
+priv fn pow10_u64(exp: u64) -> u64 {
+    let out: u64 = 1u64
+    let i: u64 = 0u64
+    while i < exp {
+        out = out * 10u64
+        i = i + 1u64
+    }
+    out
+}
+
+/// Formats a finite f64 with fixed decimal places (half away from zero).
+pub fn format_fixed(value: f64, decimals: u64) -> str {
+    let p: f64 = pow10_f64(decimals)
+    let scaled: f64 = value * p
+    let scaled_i: i64 = if scaled >= 0.0 {
+        (scaled + 0.5).to_i64()
+    } else {
+        (scaled - 0.5).to_i64()
+    }
+    let neg: bool = scaled_i < 0i64
+    let abs_i: i64 = if neg { -scaled_i } else { scaled_i }
+    let abs: u64 = abs_i.to_u64()
+    let sign: str = if neg { "-" } else { "" }
+    if decimals == 0u64 {
+        return "${sign}${abs}"
+    }
+    let div: u64 = pow10_u64(decimals)
+    let ip: u64 = abs / div
+    let fp: u64 = abs % div
+    let frac: str = "${fp}"
+    let frac_pad: str = frac.clone()
+    while frac_pad.len < decimals {
+        frac_pad = "0${frac_pad}"
+    }
+    let _ = frac
+    "${sign}${ip}.${frac_pad}"
+}
+
+/// Formats a numeric value according to its metric unit (ms/rates to 2 decimals, counts/bytes 0).
+pub fn format_unit_value(unit: str, value: f64) -> str {
+    if unit == "ms" || unit == "req/s" || unit == "percent" {
+        format_fixed(value, 2u64)
+    } else {
+        format_fixed(value, 0u64)
+    }
+}
+
+/// Formats a signed percentage delta (`+1.23%`, `-4.56%`) or `N/A` when undefined.
+pub fn format_signed_percent(delta: Option<f64>) -> str {
+    match delta {
+        .Some(d) => {
+            let sign: str = if d >= 0.0 { "+" } else { "" }
+            "${sign}${format_fixed(d, 2u64)}%"
+        }
+        .None => "N/A".clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gate evaluation
+// ---------------------------------------------------------------------------
+
+priv fn make_row(
+    metric: str,
+    baseline: str,
+    now: str,
+    delta: str,
+    verdict: str,
+    hard_failure: bool,
+    advisory: bool,
+    backstop: bool,
+    skipped: bool,
+) -> GateRow {
+    GateRow {
+        metric: metric.clone(),
+        baseline: baseline.clone(),
+        now: now.clone(),
+        delta: delta.clone(),
+        verdict: verdict.clone(),
+        hard_failure,
+        advisory,
+        backstop,
+        skipped,
+    }
+}
+
+priv fn metric_is_noisy(m: ParsedMetric) -> bool {
+    m.stability == "noisy" || m.cv > GATE_CV_NOISE_LIMIT
+}
+
+/// Evaluates a summary against baseline + binary budget. Pure (no capabilities).
+///
+/// `backstop_hard` controls whether an advisory-mode catastrophe backstop (latency >= +40%,
+/// throughput <= -35%) is immediately a hard failure (summary-input mode and retry confirmation)
+/// or should be surfaced as a retry trigger (first fresh run).
+pub fn evaluate_gate(
+    current: ParsedSummary,
+    baseline: ParsedSummary,
+    budget: BinaryBudget,
+    sizes: Vec<NamedSize>,
+    strict_timing: bool,
+    backstop_hard: bool,
+) -> GateReport {
+    let rows: Vec<GateRow> = []
+
+    // Binary size hard gates (per-binary and total).
+    let total_now: u64 = 0u64
+    let all_present: bool = true
+    let bi: u64 = 0u64
+    while bi < budget.entries.len() {
+        let e: BinaryBudgetEntry = budget.entries[bi].clone()
+        let label: str = "binary:${e.name} (bytes)"
+        let base_text: str = "${e.baseline_bytes}"
+        match find_named_size(sizes.clone(), e.name.clone()) {
+            .None => {
+                all_present = false
+                rows.push(make_row(
+                    label,
+                    base_text,
+                    "-".clone(),
+                    "N/A".clone(),
+                    "MISSING (binary file)".clone(),
+                    true,
+                    false,
+                    false,
+                    false,
+                ))
+            }
+            .Some(now) => {
+                total_now = total_now + now
+                let delta: Option<f64> = delta_percent(e.baseline_bytes.to_f64(), now.to_f64())
+                let over: bool = now > e.limit_bytes
+                let verdict: str = if over {
+                    "FAIL (over ${e.limit_bytes} B limit)".clone()
+                } else {
+                    "PASS (limit ${e.limit_bytes} B)".clone()
+                }
+                rows.push(make_row(
+                    label,
+                    base_text,
+                    "${now}",
+                    format_signed_percent(delta),
+                    verdict,
+                    over,
+                    false,
+                    false,
+                    false,
+                ))
+            }
+        }
+        bi = bi + 1u64
+    }
+    let total_label: str = "binary:total (bytes)"
+    let total_base_text: str = "${budget.total_baseline_bytes}"
+    if !all_present {
+        rows.push(make_row(
+            total_label,
+            total_base_text,
+            "-".clone(),
+            "N/A".clone(),
+            "MISSING (binary files)".clone(),
+            true,
+            false,
+            false,
+            false,
+        ))
+    } else {
+        let total_delta: Option<f64> = delta_percent(
+            budget.total_baseline_bytes.to_f64(),
+            total_now.to_f64(),
+        )
+        let over_total: bool = total_now > budget.total_limit_bytes
+        let total_verdict: str = if over_total {
+            "FAIL (over ${budget.total_limit_bytes} B limit)".clone()
+        } else {
+            "PASS (limit ${budget.total_limit_bytes} B)".clone()
+        }
+        rows.push(make_row(
+            total_label,
+            total_base_text,
+            "${total_now}",
+            format_signed_percent(total_delta),
+            total_verdict,
+            over_total,
+            false,
+            false,
+            false,
+        ))
+    }
+
+    // Required metrics: missing on either side is a hard failure.
+    let ri: u64 = 0u64
+    while ri < REQUIRED_GATE_METRICS.len() {
+        let id: str = REQUIRED_GATE_METRICS[ri].clone()
+        let base_opt: Option<ParsedMetric> = find_parsed_metric(baseline.metrics.clone(), id.clone())
+        let now_opt: Option<ParsedMetric> = find_parsed_metric(current.metrics.clone(), id.clone())
+        if base_opt is .None || now_opt is .None {
+            let missing_side: str = if base_opt is .None && now_opt is .None {
+                "baseline and current".clone()
+            } else if base_opt is .None {
+                "baseline".clone()
+            } else {
+                "current".clone()
+            }
+            rows.push(make_row(
+                id.clone(),
+                "-".clone(),
+                "-".clone(),
+                "N/A".clone(),
+                "MISSING (${missing_side})".clone(),
+                true,
+                false,
+                false,
+                false,
+            ))
+            ri = ri + 1u64
+            continue
+        }
+        let base: ParsedMetric = base_opt.clone().unwrap_or(ParsedMetric { id: id.clone(), unit: "".clone(), direction: "neutral".clone(), median: 0.0, min: 0.0, max: 0.0, cv: 0.0, n: 0u64, stability: "ok".clone() })
+        let now: ParsedMetric = now_opt.clone().unwrap_or(base.clone())
+        let unit: str = if now.unit.len > 0u64 { now.unit.clone() } else { base.unit.clone() }
+        let label: str = "${id} (${unit})"
+        let base_text: str = format_unit_value(unit.clone(), base.median)
+        let now_text: str = format_unit_value(unit.clone(), now.median)
+        let delta: Option<f64> = delta_percent(base.median, now.median)
+        let delta_text: str = format_signed_percent(delta)
+
+        if id == "errors_total" || id == "pipeline_errors" {
+            let failed: bool = now.median > 0.0
+            let verdict: str = if failed { "FAIL (errors > 0)".clone() } else { "PASS".clone() }
+            rows.push(make_row(label, base_text, now_text, delta_text, verdict, failed, false, false, false))
+            ri = ri + 1u64
+            continue
+        }
+
+        if metric_is_noisy(base.clone()) || metric_is_noisy(now.clone()) {
+            rows.push(make_row(
+                label,
+                base_text,
+                now_text,
+                delta_text,
+                "SKIPPED (noisy CV > 20%)".clone(),
+                false,
+                false,
+                false,
+                true,
+            ))
+            ri = ri + 1u64
+            continue
+        }
+
+        let delta_value: f64 = delta ?? 0.0
+        let abs_delta: f64 = now.median - base.median
+
+        if id == "pss_kib_p50" || id == "pss_kib_max" {
+            let regressed: bool = delta_value > GATE_PSS_REGRESSION_PERCENT && abs(abs_delta) > GATE_PSS_FLOOR_KIB
+            let verdict: str = if regressed {
+                "FAIL (+15% / 1 MiB floor)".clone()
+            } else {
+                "PASS".clone()
+            }
+            rows.push(make_row(label, base_text, now_text, delta_text, verdict, regressed, false, false, false))
+            ri = ri + 1u64
+            continue
+        }
+
+        if id == "throughput_rps" {
+            let floor: f64 = GATE_THROUGHPUT_FLOOR_RPS
+            let regressed: bool = delta_value < (0.0 - GATE_TIMING_REGRESSION_PERCENT) && abs(abs_delta) > floor
+            let backstop: bool = delta_value <= (0.0 - GATE_BACKSTOP_THROUGHPUT_PERCENT)
+            if regressed && backstop && !strict_timing {
+                if backstop_hard {
+                    rows.push(make_row(label, base_text, now_text, delta_text, "FAIL (backstop -35%)".clone(), true, false, true, false))
+                } else {
+                    rows.push(make_row(label, base_text, now_text, delta_text, "RETRY (backstop -35%)".clone(), false, false, true, false))
+                }
+            } else if regressed && strict_timing {
+                rows.push(make_row(label, base_text, now_text, delta_text, "FAIL (-15% strict)".clone(), true, false, backstop, false))
+            } else if regressed {
+                rows.push(make_row(label, base_text, now_text, delta_text, "WARN (-15% advisory)".clone(), false, true, false, false))
+            } else {
+                rows.push(make_row(label, base_text, now_text, delta_text, "PASS".clone(), false, false, false, false))
+            }
+            ri = ri + 1u64
+            continue
+        }
+
+        // Latency metrics: startup_ms_p50 / ping_ms_p50 / echo_ms_p50 / pipeline_echo_ms_p50.
+        let floor: f64 = if id == "startup_ms_p50" { GATE_STARTUP_FLOOR_MS } else { GATE_RPC_FLOOR_MS }
+        let regressed: bool = delta_value > GATE_TIMING_REGRESSION_PERCENT && abs(abs_delta) > floor
+        let backstop: bool = delta_value >= GATE_BACKSTOP_LATENCY_PERCENT
+        if regressed && backstop && !strict_timing {
+            if backstop_hard {
+                rows.push(make_row(label, base_text, now_text, delta_text, "FAIL (backstop +40%)".clone(), true, false, true, false))
+            } else {
+                rows.push(make_row(label, base_text, now_text, delta_text, "RETRY (backstop +40%)".clone(), false, false, true, false))
+            }
+        } else if (regressed || backstop) && strict_timing {
+            let verdict: str = if backstop { "FAIL (backstop +40%)".clone() } else { "FAIL (+15% strict)".clone() }
+            rows.push(make_row(label, base_text, now_text, delta_text, verdict, true, false, backstop, false))
+        } else if regressed {
+            rows.push(make_row(label, base_text, now_text, delta_text, "WARN (+15% advisory)".clone(), false, true, false, false))
+        } else {
+            rows.push(make_row(label, base_text, now_text, delta_text, "PASS".clone(), false, false, false, false))
+        }
+        ri = ri + 1u64
+    }
+
+    GateReport { rows }
+}
+
+priv fn abs(value: f64) -> f64 {
+    if value < 0.0 { 0.0 - value } else { value }
+}
+
+/// Counts hard failures in a gate report.
+pub fn gate_hard_failures(report: GateReport) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < report.rows.len() {
+        if report.rows[i].hard_failure {
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    count
+}
+
+/// Counts advisory warnings in a gate report.
+pub fn gate_advisories(report: GateReport) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < report.rows.len() {
+        if report.rows[i].advisory {
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    count
+}
+
+/// Counts noisy-skipped comparisons in a gate report.
+pub fn gate_skipped(report: GateReport) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < report.rows.len() {
+        if report.rows[i].skipped {
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    count
+}
+
+/// True when an advisory backstop row requires one fresh-run retry before failing hard.
+pub fn gate_needs_retry(report: GateReport) -> bool {
+    let i: u64 = 0u64
+    while i < report.rows.len() {
+        let r: GateRow = report.rows[i].clone()
+        if r.backstop && !r.hard_failure && !r.advisory {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Renders the compact Markdown table plus the one-line final verdict.
+pub fn render_gate_markdown(report: GateReport) -> str {
+    let lines: Vec<str> = []
+    lines.push("| metric | baseline | now | Δ% | verdict |")
+    lines.push("|---|---:|---:|---:|---|")
+    let i: u64 = 0u64
+    while i < report.rows.len() {
+        let r: GateRow = report.rows[i].clone()
+        lines.push("| ${r.metric} | ${r.baseline} | ${r.now} | ${r.delta} | ${r.verdict} |")
+        i = i + 1u64
+    }
+    let hf: u64 = gate_hard_failures(report.clone())
+    let adv: u64 = gate_advisories(report.clone())
+    let skip: u64 = gate_skipped(report)
+    let status: str = if hf > 0u64 { "FAIL" } else { "PASS" }
+    lines.push("gate: ${status} (hard_failures=${hf} advisories=${adv} skipped=${skip})")
+    std.text.join(lines, "\n")
+}
+
+// ---------------------------------------------------------------------------
+// Gate CLI execution
+// ---------------------------------------------------------------------------
+
+priv fn load_summary_from_raw_path(
+    input: str,
+    runner_override: Option<str>,
+) -> Result<ParsedSummary, BenchError> needs { std.sys.Fs, std.sys.Env } {
+    let (env_text, results_text) = read_raw_input(input)?
+    let resolved_runner: Option<str> = match runner_override {
+        .Some(v) => .Some(v.clone()),
+        .None => runner_class_env_override(),
+    }
+    let summary: BenchmarkSummary = build_summary_from_raw(env_text, results_text, .None, .None, resolved_runner)?
+    .Ok(parsed_from_summary(summary))
+}
+
+priv fn load_current_parsed(input: str) -> Result<ParsedSummary, BenchError> needs { std.sys.Fs, std.sys.Env } {
+    if path_is_dir(input.clone()) {
+        return load_summary_from_raw_path(input, .None)
+    }
+    let text: str = read_text_or_error(input.clone(), "summary")?
+    let doc = parse_json_text(text.clone(), "summary")?
+    let schema_version: u64 = bg_json_opt_u64(doc.clone(), "schema_version".clone()) ?? 0u64
+    if schema_version == 2u64 && bg_json_field(doc, "results".clone()) is .None {
+        return parse_summary_json(text, input.clone())
+    }
+    load_summary_from_raw_path(input, .None)
+}
+
+priv fn run_fresh_quick(output_dir: str) -> Result<ParsedSummary, BenchError> needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+} {
+    let targets: Vec<TargetId> = [.Zerodeck]
+    let config = Config {
+        profile: .Quick,
+        targets,
+        scenario: .All,
+        output: output_dir.clone(),
+        protocol: .V2,
+        probe: .Common,
+    }
+    let outcome: RunOutcome = run_scenarios(config)?
+    let env_json: str = render_environment_json(outcome.environment.clone())
+    let results_json: str = render_results_json(
+        outcome.environment.clone(),
+        outcome.results.clone(),
+    )
+    let summary: BenchmarkSummary = build_summary_from_raw(
+        env_json,
+        results_json,
+        .Some(.V2),
+        .Some(.Common),
+        runner_class_env_override(),
+    )?
+    let json: str = render_summary_json(summary.clone())
+    let summary_path: str = path_join(outcome.paths.run_dir.clone(), "latest.json".clone())
+    let _ = write_summary_file(summary_path, json)
+    .Ok(parsed_from_summary(summary))
+}
+
+/// Runs the `gate` subcommand: returns `(stdout_markdown, exit_code)`; exit code is 1 only on
+/// hard failures (0 on pass or advisory warnings). Usage/I/O problems return a `BenchError`.
+pub fn run_gate_cli(args: GateArgs) -> Result<(str, u8), BenchError> needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+} {
+    let budget_text: str = read_text_or_error(args.budget.clone(), "binary size budget")?
+    let budget: BinaryBudget = parse_binary_budget_json(budget_text, args.budget.clone())?
+    let baseline_text: str = read_text_or_error(args.baseline.clone(), "baseline")?
+    let baseline: ParsedSummary = parse_summary_json(baseline_text, args.baseline.clone())?
+    let sizes: Vec<NamedSize> = read_binary_sizes(args.bin_dir.clone(), budget.clone())
+
+    if args.fresh {
+        let first_cur: ParsedSummary = run_fresh_quick(args.output.clone())?
+        let first: GateReport = evaluate_gate(
+            first_cur,
+            baseline.clone(),
+            budget.clone(),
+            sizes.clone(),
+            args.strict_timing,
+            false,
+        )
+        if !args.strict_timing && gate_needs_retry(first.clone()) {
+            let second_cur: ParsedSummary = run_fresh_quick(args.output.clone())?
+            let second: GateReport = evaluate_gate(
+                second_cur,
+                baseline,
+                budget,
+                sizes,
+                args.strict_timing,
+                true,
+            )
+            let text: str = render_gate_markdown(second.clone())
+            let code: u8 = if gate_hard_failures(second) > 0u64 { 1u8 } else { 0u8 }
+            return .Ok((text, code))
+        }
+        let text: str = render_gate_markdown(first.clone())
+        let code: u8 = if gate_hard_failures(first) > 0u64 { 1u8 } else { 0u8 }
+        return .Ok((text, code))
+    }
+
+    let current: ParsedSummary = match args.run_dir.clone() {
+        .Some(dir) => load_summary_from_raw_path(dir, .None)?,
+        .None => {
+            let input: str = args.input.clone() ?? "bench/results/latest.json".clone()
+            load_current_parsed(input)?
+        }
+    }
+    let report: GateReport = evaluate_gate(
+        current,
+        baseline,
+        budget,
+        sizes,
+        args.strict_timing,
+        true,
+    )
+    let text: str = render_gate_markdown(report.clone())
+    let code: u8 = if gate_hard_failures(report) > 0u64 { 1u8 } else { 0u8 }
+    .Ok((text, code))
+}
